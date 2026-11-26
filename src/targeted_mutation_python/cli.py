@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .campaign import GAPS, Campaign, Options
+from .forkserver import supported as forkserver_supported
 from .report import clean, render
 from .scope import select
 
@@ -72,6 +73,12 @@ def analysis_parser():
         help="pytest path or node ID (repeatable)",
     )
     parser.add_argument("-j", "--jobs", type=int, default=1)
+    parser.add_argument(
+        "--runner",
+        choices=["spawn", "forkserver"],
+        default="spawn",
+        help="trial process runner (forkserver is experimental and Linux-only)",
+    )
     parser.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS")
     parser.add_argument(
         "--deterministic",
@@ -152,6 +159,8 @@ def run_analyze(arguments):
     options = parser.parse_intermixed_args(arguments)
     if not options.root.is_dir():
         parser.error("--root must be a directory")
+    if options.runner == "forkserver" and not forkserver_supported():
+        parser.error("--runner forkserver is supported on Linux only")
     if options.jobs < 1 or not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error("--jobs and --timeout must be positive")
     if options.undo_changes and not options.since:
@@ -210,9 +219,15 @@ def run_analyze(arguments):
             undo_changes=options.undo_changes,
             check_weakened=not options.no_weakened_tests,
             verify_witnesses=options.verify_witnesses,
+            runner=options.runner,
         ),
     )
     report = campaign.list() if options.list else campaign.run()
+    if report.forkserver_warning:
+        print(
+            f"targeted-mutation-python: using fresh subprocesses ({clean(report.forkserver_warning)})",
+            file=sys.stderr,
+        )
     if previous:
         report.results = [
             replace(result, suppression=result.suppression or "baseline")

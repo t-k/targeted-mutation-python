@@ -1,0 +1,5 @@
+Signature	Digest	Audit	Execution
+match	match	match	passed
+match	differ	match	passed
+match	match	differ	passed
+differ	match	match	passed

@@ -324,6 +324,7 @@ def remap_paths(root, original):
 
 
 def main():
+    startup_hooks = bool({"sitecustomize", "usercustomize"} & sys.modules.keys())
     request_path, response_path = map(Path, sys.argv[1:])
     request = json.loads(request_path.read_text())
     root = Path.cwd()
@@ -458,6 +459,8 @@ def main():
         "failure_after_activation": plugin.failure_after_activation,
         "outside": sorted(set(outside)),
         "observations": taps.output(),
+        "startup_hooks": startup_hooks,
+        "pytest_origin": str(Path(pytest.__file__).resolve()),
         "spawned": spawned,
         "bypassed": bypassed,
         "activation_known": (

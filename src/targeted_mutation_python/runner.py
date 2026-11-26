@@ -18,10 +18,11 @@ from pathlib import Path
 from time import monotonic
 
 from .discovery import load_source
+from .forkserver import ForkServer, ForkServers, suite_import_roots
 from .model import Edit, Observation
 from .workspace import Workspace
 
-LAUNCH = """
+BOOTSTRAP = """
 import importlib.util
 import sys
 from pathlib import Path
@@ -32,9 +33,8 @@ spec = importlib.util.spec_from_file_location(
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-from _targeted_mutation_worker.worker import main
-main()
 """
+LAUNCH = BOOTSTRAP + "from _targeted_mutation_worker.worker import main\nmain()\n"
 
 
 def unpack(value):
@@ -61,6 +61,9 @@ class Trial:
     bypassed: bool = False
     activation_known: bool = True
     observation_digest: str = ""
+    startup_hooks: bool = False
+    pytest_origin: str = ""
+    transport_error: bool = False
 
     @property
     def signature(self):
@@ -75,6 +78,19 @@ class Trial:
             and Counter(self.collected)
             == Counter(node for node, phase, _ in self.outcomes if phase == "setup")
         )
+
+
+def warm_matches(cold: Trial, warm: Trial) -> bool:
+    return (
+        warm.passed
+        and cold.signature == warm.signature
+        and cold.observation_digest == warm.observation_digest
+        and cold.spawned == warm.spawned
+        and cold.bypassed == warm.bypassed
+        and cold.pytest_origin == warm.pytest_origin
+        and not cold.startup_hooks
+        and not warm.startup_hooks
+    )
 
 
 def signal_group(pid: int, sig: signal.Signals) -> None:
@@ -140,10 +156,111 @@ class Runner:
         self.running = set()
         self.lock = threading.Lock()
         self.cancelled = False
+        self.forkservers = None
+        self.active_forkservers = set()
+        self.forkserver_runs = 0
+
+    def close(self):
+        if self.forkservers is not None:
+            self.forkservers.close()
+            self.forkservers = None
+
+    def enable_forkserver(self, baseline, observations):
+        if baseline.startup_hooks:
+            return "custom Python startup hooks"
+        environment = os.environ.copy()
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        entry = Path(__file__).with_name("__init__.py").resolve()
+        self.forkservers = ForkServers(
+            lambda: ForkServer(
+                BOOTSTRAP,
+                entry,
+                self.workspace.root,
+                self.workspace.storage,
+                environment,
+                max(1.0, min(10.0, self.timeout)),
+                suite_import_roots(self.workspace.root, baseline.collected),
+            )
+        )
+        warm = self.execute(observations=observations, use_forkserver=True)
+        self.forkserver_runs = 0
+        if not warm_matches(baseline, warm):
+            self.close()
+            return (
+                warm.detail
+                if warm.code is None
+                else "warm baseline did not match the fresh baseline"
+            )
+        return None
+
+    def _run_forked(self, project, request, response, log):
+        with self.forkservers.lane() as server:
+            server.prepare(project, request, response, log)
+            try:
+                with self.lock:
+                    if self.cancelled:
+                        raise OSError("cancelled before worker execution")
+                    self.active_forkservers.add(server)
+                    server.go()
+                    self.forkserver_runs += 1
+                try:
+                    return server.wait(self.timeout), False
+                except TimeoutError:
+                    server.timeout()
+                    return server.wait(2), True
+            finally:
+                with self.lock:
+                    self.active_forkservers.discard(server)
+
+    def _run_spawned(self, sandbox, project, request, response, log):
+        environment = os.environ.copy()
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
+        entry = Path(__file__).with_name("__init__.py").resolve()
+        with log.open("wb") as stream:
+            with self.lock:
+                if self.cancelled:
+                    raise OSError("cancelled before worker execution")
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        LAUNCH,
+                        str(entry),
+                        str(request),
+                        str(response),
+                    ],
+                    cwd=project,
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                self.running.add(process.pid)
+            timed_out = False
+            try:
+                wait_for_exit(process, self.timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                signal_group(process.pid, signal.SIGTERM)
+                try:
+                    wait_for_exit(process, 0.4)
+                except subprocess.TimeoutExpired:
+                    signal_group(process.pid, signal.SIGKILL)
+                    process.wait()
+            finally:
+                signal_group(process.pid, signal.SIGKILL)
+                process.wait()
+                with self.lock:
+                    self.running.discard(process.pid)
+        return process.returncode, timed_out
 
     def cancel(self):
         with self.lock:
             self.cancelled = True
+            for server in self.active_forkservers:
+                server.interrupt()
             for pid in self.running:
                 signal_group(pid, signal.SIGKILL)
 
@@ -154,7 +271,9 @@ class Runner:
         edit: Edit | None = None,
         extra_file=None,
         args=None,
+        use_forkserver=True,
     ):
+        forked = self.forkservers is not None and use_forkserver
         try:
             with self.workspace.trial() as (sandbox, project):
                 source_path = project / edit.path if edit else None
@@ -198,61 +317,29 @@ class Runner:
                         }
                     )
                 )
-                environment = os.environ.copy()
-                environment["PYTHONDONTWRITEBYTECODE"] = "1"
-                environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
-                entry = Path(__file__).with_name("__init__.py").resolve()
-                with log.open("wb") as stream:
-                    with self.lock:
-                        if self.cancelled:
-                            return Trial(detail="cancelled")
-                        process = subprocess.Popen(
-                            [
-                                sys.executable,
-                                "-c",
-                                LAUNCH,
-                                str(entry),
-                                str(request),
-                                str(response),
-                            ],
-                            cwd=project,
-                            env=environment,
-                            stdin=subprocess.DEVNULL,
-                            stdout=stream,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
-                        self.running.add(process.pid)
-                    timed_out = False
-                    try:
-                        wait_for_exit(process, self.timeout)
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
-                        signal_group(process.pid, signal.SIGTERM)
-                        try:
-                            wait_for_exit(process, 0.4)
-                        except subprocess.TimeoutExpired:
-                            signal_group(process.pid, signal.SIGKILL)
-                            process.wait()
-                    finally:
-                        signal_group(process.pid, signal.SIGKILL)
-                        process.wait()
-                        with self.lock:
-                            self.running.discard(process.pid)
-                with log.open("rb") as stream:
-                    stream.seek(max(0, log.stat().st_size - 6000))
-                    detail = stream.read().decode(errors="replace").strip()
+                if forked:
+                    status, timed_out = self._run_forked(
+                        project, request, response, log
+                    )
+                else:
+                    status, timed_out = self._run_spawned(
+                        sandbox, project, request, response, log
+                    )
+                if not log.exists():
+                    detail = ""
+                else:
+                    with log.open("rb") as stream:
+                        stream.seek(max(0, log.stat().st_size - 6000))
+                        detail = stream.read().decode(errors="replace").strip()
                 if timed_out:
                     return Trial(detail=detail or "pytest timed out", timed_out=True)
-                if process.returncode or not response.exists():
-                    return Trial(
-                        detail=detail
-                        or f"worker exited with status {process.returncode}"
-                    )
+                if status or not response.exists():
+                    return Trial(detail=detail or f"worker exited with status {status}")
                 result = json.loads(response.read_text())
                 if result["outside"]:
                     return Trial(
-                        detail=f"project modules imported outside the snapshot: {result['outside']}"
+                        detail=f"project modules imported outside the snapshot: {result['outside']}",
+                        transport_error=forked,
                     )
                 observed = {}
                 digest = hashlib.sha256(
@@ -280,6 +367,8 @@ class Runner:
                     result["bypassed"],
                     result["activation_known"],
                     digest,
+                    result["startup_hooks"],
+                    result["pytest_origin"],
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
-            return Trial(detail=str(error))
+            return Trial(detail=str(error), transport_error=forked)

@@ -111,3 +111,11 @@ tla2tools -workers 1 -config verification/tla/Campaign.cfg verification/tla/Camp
 ```
 
 The [design](docs/design/targeted-mutation-python.md) records the execution model and comparison criteria. Targeted Mutation Testing follows the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts) and [Go](https://github.com/t-k/targeted-mutation-go) implementations. Licensed under [Apache-2.0](LICENSE).
+
+### Try the Linux forkserver
+
+```sh
+tmtpy analyze --deterministic --runner forkserver
+```
+
+This experimental option preloads pytest in a separate Linux process and forks a clean trial worker for each replay. The ordinary and instrumented baselines and source audits run through fresh subprocesses. The tool checks a warm baseline against fresh results before using the forkserver. Python startup customization, import conflicts, and baseline disagreement can lead to a fresh-runner fallback with a reason on stderr. JSON reports include `counts.forkserver_runs` when the forkserver runs mutations. See the [design](docs/design/forkserver.md).

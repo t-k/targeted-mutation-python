@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -57,6 +57,7 @@ class Options:
     undo_changes: bool = False
     check_weakened: bool = True
     verify_witnesses: bool = False
+    runner: str = "spawn"
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,8 @@ class Report:
     avoided: int = 0
     audit_runs: int = 0
     resumed: int = 0
+    forkserver_runs: int = 0
+    forkserver_warning: str | None = None
 
     @property
     def exit_code(self):
@@ -177,7 +180,10 @@ class Campaign:
         )
 
     def run(self) -> Report:
-        with tempfile.TemporaryDirectory(prefix="tmt-python-") as directory:
+        with (
+            tempfile.TemporaryDirectory(prefix="tmt-python-") as directory,
+            ExitStack() as resources,
+        ):
             workspace = Workspace(
                 self.root,
                 Path(directory),
@@ -202,6 +208,7 @@ class Campaign:
                     ]
                     observe.setdefault(site.source.path, []).append((loc, site.id))
             runner = Runner(workspace, self.options.timeout, self.options.test_args)
+            resources.callback(runner.close)
             baseline = runner.execute()
             if not baseline.passed:
                 raise RuntimeError(
@@ -212,8 +219,11 @@ class Campaign:
                 raise RuntimeError(
                     f"instrumented pytest baseline differed\n{probe.detail}"
                 )
-            baseline.spawned = baseline.spawned or probe.spawned
-            baseline.bypassed = baseline.bypassed or probe.bypassed
+            baseline = replace(
+                baseline,
+                spawned=baseline.spawned or probe.spawned,
+                bypassed=baseline.bypassed or probe.bypassed,
+            )
             report.tests = len(baseline.collected)
             mutants = self._edits(sites, probe.observations, workspace.seed, previous)
             checkpoint_path = self.options.checkpoint
@@ -235,6 +245,11 @@ class Campaign:
             else:
                 journal = nullcontext()
             with journal as checkpoint:
+                if self.options.runner == "forkserver" and any(
+                    not checkpoint or edit.id not in checkpoint.records
+                    for edit in mutants
+                ):
+                    report.forkserver_warning = runner.enable_forkserver(probe, observe)
                 self._dispatch(
                     mutants, probe.observations, runner, baseline, report, checkpoint
                 )
@@ -242,6 +257,7 @@ class Campaign:
                 test_file(name) for name in previous
             ):
                 self._weakened(report, workspace, previous)
+            report.forkserver_runs = runner.forkserver_runs
             return report
 
     def _dispatch(self, mutants, observations, runner, baseline, report, checkpoint):
@@ -390,11 +406,16 @@ class Campaign:
             trial = runner.execute(storage, edit=edit)
             probe_runs += storage == "overlay"
             source_runs += storage == "physical"
-            if storage == "overlay" and (
-                trial.spawned
-                or trial.bypassed
-                or not trial.active
-                and trial.code in (0, 2, None)
+            if (
+                storage == "overlay"
+                and not trial.transport_error
+                and not trial.timed_out
+                and (
+                    trial.spawned
+                    or trial.bypassed
+                    or not trial.active
+                    and trial.code in (0, 2, None)
+                )
             ):
                 storage = "physical"
                 trial = runner.execute(storage, edit=edit)
@@ -419,7 +440,7 @@ class Campaign:
             detail = trial.detail if status in INCOMPLETE else ""
         audited = self.options.audit and storage_needed(pruned, evidence, status)
         if audited:
-            physical = runner.execute("physical", edit=edit)
+            physical = runner.execute("physical", edit=edit, use_forkserver=False)
             expected = "failed" if status == "killed" else "passed"
             if trial_status(physical, baseline) != expected or not physical.active:
                 status = "audit-disagreement"

@@ -35,7 +35,7 @@ def counts(report):
     killed = statuses["killed"]
     survivors = [r for r in report.results if r.status in GAPS]
     suppressed = sum(bool(result.suppression) for result in survivors)
-    return {
+    result = {
         "sites": report.sites,
         "tests": report.tests,
         "candidates": len(report.results),
@@ -54,6 +54,10 @@ def counts(report):
         "audit_runs": report.audit_runs,
         "resumed": report.resumed,
     }
+
+    if report.forkserver_runs:
+        result["forkserver_runs"] = report.forkserver_runs
+    return result
 
 
 def record(result):
