@@ -1,0 +1,45 @@
+{
+  "platform": "Linux-7.2.5-200.fc44.aarch64-aarch64-with-glibc2.41",
+  "python": "3.12.16",
+  "rounds": 3,
+  "campaigns": {
+    "two-comparisons": {
+      "seconds": {
+        "spawn": [
+          1.6410340539999986,
+          1.6333301040000023,
+          1.646254632999998
+        ],
+        "forkserver": [
+          1.1991101210000004,
+          1.2041040299999999,
+          1.199113913000005
+        ]
+      },
+      "median_seconds": {
+        "spawn": 1.6410340539999986,
+        "forkserver": 1.199113913000005
+      },
+      "reports_match": true
+    },
+    "comparison-loop": {
+      "seconds": {
+        "spawn": [
+          1.6808126170000008,
+          1.6843135040000021,
+          1.6855216639999995
+        ],
+        "forkserver": [
+          1.2503968600000022,
+          1.253779828000006,
+          1.2503038170000025
+        ]
+      },
+      "median_seconds": {
+        "spawn": 1.6843135040000021,
+        "forkserver": 1.2503968600000022
+      },
+      "reports_match": true
+    }
+  }
+}

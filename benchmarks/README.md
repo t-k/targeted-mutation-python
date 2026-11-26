@@ -40,3 +40,18 @@ Both campaigns produced identical JSON reports, including the same six candidate
 ```sh
 python benchmarks/replay_performance.py --reference d026a18 --rounds 3 --output replay.json
 ```
+
+## Experimental Linux forkserver
+
+The same implementation was run with `--runner spawn` and `--runner forkserver` under CPython 3.12.16 and pytest 9.2.0 on an arm64 Linux Podman guest. The experiment used one trial worker, a one-CPU and 384 MiB container limit, three alternating measurements and one warmup. It included all fresh baselines and, for the forkserver mode, the warm control and broker startup.
+
+| Workload | Spawn | Forkserver | Time reduction |
+| --- | ---: | ---: | ---: |
+| Two-comparison campaign | 1.641 s | 1.199 s | 27% |
+| Campaign with a 50,000-comparison test | 1.684 s | 1.250 s | 26% |
+
+Reports matched after excluding the forkserver-only run counter. The timings describe the guest and the fixture used in this run. See the [recorded timings](results/2026-11-26-linux-arm64-forkserver.json).
+
+```sh
+python benchmarks/forkserver.py --rounds 3
+```
