@@ -1,0 +1,137 @@
+"""Locked, crash-recoverable JSONL checkpoints bound to a complete campaign identity."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import importlib.metadata
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def identity(root, configuration, edits):
+    digest = hashlib.sha256()
+
+    def update(data):
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+
+    def text(value):
+        update(value.encode("utf-8", errors="surrogateescape"))
+
+    def file(path):
+        with path.open("rb") as handle:
+            update(
+                hashlib.file_digest(handle, "sha256").digest()
+                if hasattr(hashlib, "file_digest")
+                else chunks(handle)
+            )
+
+    def chunks(handle):
+        content = hashlib.sha256()
+        for data in iter(lambda: handle.read(128 * 1024), b""):
+            content.update(data)
+        return content.digest()
+
+    text(json.dumps(configuration, sort_keys=True))
+    text(json.dumps(sorted(os.environ.items())))
+    text(sys.version)
+    text(sys.executable)
+    file(Path(sys.executable).resolve())
+    distributions = sorted(
+        (dist.name, dist.version) for dist in importlib.metadata.distributions()
+    )
+    text(json.dumps(distributions))
+    for engine in sorted(Path(__file__).parent.glob("*.py")):
+        text(engine.name)
+        file(engine)
+    for path in sorted(root.rglob("*")):
+        text(path.relative_to(root).as_posix())
+        status = path.lstat()
+        text(str(stat.S_IMODE(status.st_mode)))
+        if path.is_symlink():
+            text("link")
+            text(os.readlink(path))
+        elif path.is_file():
+            text("file")
+            file(path)
+        else:
+            text("directory")
+    for edit in edits:
+        text(edit.id)
+        text(edit.expression)
+        text(edit.replacement)
+    return digest.hexdigest()
+
+
+class Checkpoint:
+    def __init__(self, path: Path, campaign_identity: str):
+        self.path = path
+        self.identity = campaign_identity
+        self.records = {}
+        self.handle = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = self.path.open("a+b")
+        try:
+            try:
+                fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError(f"checkpoint is locked: {self.path}") from error
+            self._recover()
+        except BaseException:
+            self.handle.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+
+    def _recover(self):
+        handle = self.handle
+        handle.seek(0)
+        header = {"schema": 1, "identity": self.identity}
+        first = handle.readline()
+        if not first.endswith(b"\n"):
+            handle.truncate(0)
+            self._append(header)
+            return
+        if self._decode(first) != header:
+            raise ValueError(f"checkpoint identity changed: {self.path}")
+        while True:
+            start = handle.tell()
+            line = handle.readline()
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                handle.truncate(start)
+                break
+            row = self._decode(line)
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"id", "result"}
+                or not isinstance(row["id"], str)
+                or not isinstance(row["result"], dict)
+                or row["id"] in self.records
+            ):
+                raise ValueError(f"corrupt checkpoint record: {self.path}")
+            self.records[row["id"]] = row["result"]
+
+    def _decode(self, line):
+        try:
+            return json.loads(line)
+        except (UnicodeError, ValueError) as error:
+            raise ValueError(f"corrupt checkpoint: {self.path}") from error
+
+    def _append(self, data):
+        self.handle.write(json.dumps(data, separators=(",", ":")).encode() + b"\n")
+        self.handle.flush()
+        os.fsync(self.handle.fileno())
+
+    def store(self, edit_id, result):
+        self._append({"id": edit_id, "result": result})
+        self.records[edit_id] = result

@@ -1,0 +1,284 @@
+"""Command line for local and CI mutation campaigns."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import signal
+import sys
+import tempfile
+from dataclasses import replace
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+from .campaign import GAPS, Campaign, Options
+from .report import clean, render
+from .scope import select
+
+
+def _version():
+    try:
+        return version("targeted-mutation-python")
+    except PackageNotFoundError:
+        return "0.1.0"
+
+
+def analysis_parser():
+    parser = argparse.ArgumentParser(prog="targeted-mutation-python analyze")
+    parser.add_argument(
+        "paths", nargs="*", help="Python files or directories relative to the project"
+    )
+    parser.add_argument(
+        "--root", type=Path, default=Path.cwd(), help="pytest project directory"
+    )
+    parser.add_argument(
+        "--lines", action="append", default=[], metavar="PATH:FIRST[-LAST]"
+    )
+    parser.add_argument(
+        "--since", metavar="REV", help="mutate lines changed since this Git revision"
+    )
+    parser.add_argument(
+        "--undo-changes", action="store_true", help="also revert changed Git hunks"
+    )
+    parser.add_argument("--no-weakened-tests", action="store_true")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB")
+    parser.add_argument(
+        "--copy-exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="exclude matching files or directories from the temporary workspace",
+    )
+    parser.add_argument("--exclude-rule", action="append", default=[])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--mutators", choices=["targeted", "full", "source-only", "conventional"]
+    )
+    group.add_argument("--full", dest="mutators", action="store_const", const="full")
+    group.add_argument(
+        "--source-only", dest="mutators", action="store_const", const="source-only"
+    )
+    group.add_argument(
+        "--conventional", dest="mutators", action="store_const", const="conventional"
+    )
+    parser.set_defaults(mutators="targeted")
+    parser.add_argument(
+        "--test",
+        default=[],
+        action="append",
+        metavar="SELECTOR",
+        help="pytest path or node ID (repeatable)",
+    )
+    parser.add_argument("-j", "--jobs", type=int, default=1)
+    parser.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="skip replay of exact comparison edits with identical observed outcomes",
+    )
+    parser.add_argument(
+        "--verify-survivors", action="store_true", help="replay predicted survivors"
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="check overlay and inferred results with physical edits",
+    )
+    parser.add_argument(
+        "--verify-witnesses", "--suggest-assertions", action="store_true"
+    )
+    parser.add_argument(
+        "--list", action="store_true", help="list static edits without running tests"
+    )
+    parser.add_argument("--show-unreached", action="store_true")
+    parser.add_argument("--shard", default="0/1", metavar="INDEX/COUNT")
+    parser.add_argument(
+        "--format", choices=["text", "json", "jsonl", "sarif"], default="text"
+    )
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--baseline", type=Path, help="suppress previously recorded finding IDs"
+    )
+    parser.add_argument(
+        "--write-baseline", type=Path, help="write finding IDs to a versioned JSON file"
+    )
+    parser.add_argument(
+        "--checkpoint", type=Path, help="resume an identical incomplete campaign"
+    )
+    return parser
+
+
+def atomic_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}-",
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def baseline_ids(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != 1
+        or not isinstance(data.get("findings"), list)
+        or any(not isinstance(item, str) for item in data["findings"])
+    ):
+        raise ValueError(f"invalid baseline file: {path}")
+    return set(data["findings"])
+
+
+def run_analyze(arguments):
+    parser = analysis_parser()
+    pytest_args = []
+    if "--" in arguments:
+        split = arguments.index("--")
+        pytest_args = arguments[split + 1 :]
+        arguments = arguments[:split]
+    options = parser.parse_intermixed_args(arguments)
+    if not options.root.is_dir():
+        parser.error("--root must be a directory")
+    if options.jobs < 1 or not math.isfinite(options.timeout) or options.timeout <= 0:
+        parser.error("--jobs and --timeout must be positive")
+    if options.undo_changes and not options.since:
+        parser.error("--undo-changes requires --since")
+    if options.list and (options.checkpoint or options.write_baseline):
+        parser.error("--list cannot write a checkpoint or baseline")
+    try:
+        index, count = map(int, options.shard.split("/"))
+        if not 0 <= index < count:
+            raise ValueError
+    except ValueError:
+        parser.error("--shard must use INDEX/COUNT with 0 <= INDEX < COUNT")
+    paths = tuple(
+        path.resolve()
+        for path in (
+            options.output,
+            options.checkpoint,
+            options.write_baseline,
+            options.baseline,
+        )
+        if path
+    )
+    writable = [
+        path.resolve()
+        for path in (options.output, options.checkpoint, options.write_baseline)
+        if path
+    ]
+    if len(set(writable)) != len(writable) or (
+        options.baseline
+        and options.baseline.resolve()
+        in {path.resolve() for path in (options.output, options.checkpoint) if path}
+    ):
+        parser.error("report, baseline and checkpoint paths must be distinct")
+    root = options.root.resolve()
+    selection = select(
+        root, options.paths, options.lines, options.since, tuple(options.exclude)
+    )
+    previous = baseline_ids(options.baseline) if options.baseline else set()
+    campaign = Campaign(
+        root,
+        selection,
+        Options(
+            profile=options.mutators,
+            jobs=options.jobs,
+            timeout=options.timeout,
+            deterministic=options.deterministic,
+            verify_survivors=options.verify_survivors,
+            audit=options.audit,
+            test_args=(*options.test, *pytest_args),
+            shard=(index, count),
+            excluded_rules=tuple(options.exclude_rule),
+            checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
+            output_files=paths,
+            copy_exclude=tuple(options.copy_exclude),
+            since=options.since,
+            undo_changes=options.undo_changes,
+            check_weakened=not options.no_weakened_tests,
+            verify_witnesses=options.verify_witnesses,
+        ),
+    )
+    report = campaign.list() if options.list else campaign.run()
+    if previous:
+        report.results = [
+            replace(result, suppression=result.suppression or "baseline")
+            if result.edit.id in previous and result.status in GAPS
+            else result
+            for result in report.results
+        ]
+    if options.write_baseline and report.exit_code != 3:
+        findings = sorted(
+            result.edit.id
+            for result in report.results
+            if result.status in GAPS and not result.edit.ignore
+        )
+        atomic_text(
+            options.write_baseline,
+            json.dumps({"schema": 1, "findings": findings}, indent=2) + "\n",
+        )
+    content = render(report, options.format, root, options.show_unreached)
+    if options.output:
+        atomic_text(options.output, content + "\n")
+    else:
+        print(content)
+    return report.exit_code
+
+
+def _terminate(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+def main(argv=None):
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments in (["version"], ["--version"]):
+        print(_version())
+        return 0
+    if not arguments or arguments in (["--help"], ["-h"]):
+        print(
+            "Usage: targeted-mutation-python {analyze,version}\n"
+            "Run targeted-mutation-python analyze --help for analysis options."
+        )
+        return 0
+    if arguments.pop(0) != "analyze":
+        print("targeted-mutation-python: expected analyze or version", file=sys.stderr)
+        return 1
+    if os.name != "posix":
+        print(
+            "targeted-mutation-python requires a POSIX process runner", file=sys.stderr
+        )
+        return 1
+    previous_signal = None
+    try:
+        if (
+            __import__("threading").current_thread()
+            is __import__("threading").main_thread()
+        ):
+            previous_signal = signal.signal(signal.SIGTERM, _terminate)
+        return run_analyze(arguments)
+    except SystemExit as exit:
+        return 1 if exit.code else 0
+    except BrokenPipeError:
+        return 1
+    except KeyboardInterrupt:
+        print("targeted-mutation-python: analysis interrupted", file=sys.stderr)
+        return 130
+    except (RuntimeError, ValueError, OSError, SyntaxError) as error:
+        print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
+        return 1
+    finally:
+        if previous_signal is not None:
+            signal.signal(signal.SIGTERM, previous_signal)

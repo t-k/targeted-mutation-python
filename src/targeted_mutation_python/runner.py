@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,6 +53,7 @@ class Trial:
     detail: str = ""
     timed_out: bool = False
     observations: dict[str, Observation] = field(default_factory=dict)
+    spawned: bool = False
 
     @property
     def signature(self):
@@ -59,7 +61,13 @@ class Trial:
 
     @property
     def passed(self):
-        return self.code == 0 and bool(self.collected) and self.started == self.collected
+        return (
+            self.code == 0
+            and bool(self.collected)
+            and self.started == self.collected
+            and Counter(self.collected)
+            == Counter(node for node, phase, _ in self.outcomes if phase == "setup")
+        )
 
 
 def signal_group(pid: int, sig: signal.Signals) -> None:
@@ -85,10 +93,16 @@ class Runner:
         with self.lock:
             self.cancelled = True
             for pid in self.running:
-                signal_group(pid, signal.SIGTERM)
+                signal_group(pid, signal.SIGKILL)
 
-    def execute(self, route="baseline", observations=None, edit: Edit | None = None,
-                extra_file=None, args=None):
+    def execute(
+        self,
+        route="baseline",
+        observations=None,
+        edit: Edit | None = None,
+        extra_file=None,
+        args=None,
+    ):
         try:
             with self.workspace.trial() as (sandbox, project):
                 source_path = project / edit.path if edit else None
@@ -96,20 +110,42 @@ class Runner:
                     source = load_source(source_path, project)
                     edited = edit.apply(source.text)
                     compile(edited, str(source_path), "exec", dont_inherit=True)
-                    source_path.write_bytes(edited.encode(source.encoding))
+                    source_path.write_bytes(source.encoded_edit(edit))
                 if extra_file:
                     path, text = extra_file
-                    (project / path).write_text(text, encoding="utf-8")
+                    with (project / path).open("x", encoding="utf-8") as handle:
+                        handle.write(text)
                 request = sandbox / "request.json"
                 response = sandbox / "response.json"
                 log = sandbox / "pytest.log"
-                data = {name: getattr(edit, name) for name in (
-                    "path", "start", "end", "expression", "replacement", "line", "column",
-                    "is_expression",
-                )} if edit else None
-                request.write_text(json.dumps({"original": str(self.workspace.root),
-                                               "observations": observations or {}, "edit": data,
-                                               "route": route, "args": self.args if args is None else args}))
+                data = (
+                    {
+                        name: getattr(edit, name)
+                        for name in (
+                            "path",
+                            "start",
+                            "end",
+                            "expression",
+                            "replacement",
+                            "line",
+                            "column",
+                            "is_expression",
+                        )
+                    }
+                    if edit
+                    else None
+                )
+                request.write_text(
+                    json.dumps(
+                        {
+                            "original": str(self.workspace.root),
+                            "observations": observations or {},
+                            "edit": data,
+                            "route": route,
+                            "args": self.args if args is None else args,
+                        }
+                    )
+                )
                 environment = os.environ.copy()
                 environment["PYTHONDONTWRITEBYTECODE"] = "1"
                 environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
@@ -119,9 +155,20 @@ class Runner:
                         if self.cancelled:
                             return Trial(detail="cancelled")
                         process = subprocess.Popen(
-                            [sys.executable, "-c", LAUNCH, str(entry), str(request), str(response)],
-                            cwd=project, env=environment, stdin=subprocess.DEVNULL, stdout=stream,
-                            stderr=subprocess.STDOUT, start_new_session=True,
+                            [
+                                sys.executable,
+                                "-c",
+                                LAUNCH,
+                                str(entry),
+                                str(request),
+                                str(response),
+                            ],
+                            cwd=project,
+                            env=environment,
+                            stdin=subprocess.DEVNULL,
+                            stdout=stream,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
                         )
                         self.running.add(process.pid)
                     timed_out = False
@@ -146,19 +193,35 @@ class Runner:
                 if timed_out:
                     return Trial(detail=detail or "pytest timed out", timed_out=True)
                 if process.returncode or not response.exists():
-                    return Trial(detail=detail or f"worker exited with status {process.returncode}")
+                    return Trial(
+                        detail=detail
+                        or f"worker exited with status {process.returncode}"
+                    )
                 result = json.loads(response.read_text())
                 if result["outside"]:
-                    return Trial(detail=f"project modules imported outside the snapshot: {result['outside']}")
+                    return Trial(
+                        detail=f"project modules imported outside the snapshot: {result['outside']}"
+                    )
                 observed = {}
                 for key, summary in result["observations"].items():
                     summary["nearest_below"] = unpack(summary["nearest_below"])
                     summary["nearest_above"] = unpack(summary["nearest_above"])
-                    summary["samples"] = {int(rel): (unpack(a), unpack(b), test)
-                                          for rel, (a, b, test) in summary["samples"].items()}
+                    summary["samples"] = {
+                        int(rel): (unpack(a), unpack(b), test)
+                        for rel, (a, b, test) in summary["samples"].items()
+                    }
                     observed[key] = Observation(**summary)
-                return Trial(result["code"], tuple(result["collected"]), tuple(result["started"]),
-                             tuple(map(tuple, result["outcomes"])), result["active"],
-                             result["failure_after_activation"], detail, False, observed)
+                return Trial(
+                    result["code"],
+                    tuple(result["collected"]),
+                    tuple(result["started"]),
+                    tuple(map(tuple, result["outcomes"])),
+                    result["active"],
+                    result["failure_after_activation"],
+                    detail,
+                    False,
+                    observed,
+                    result["spawned"],
+                )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             return Trial(detail=str(error))

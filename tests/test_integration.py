@@ -26,7 +26,9 @@ def test_input_and_assertion_gap_with_snapshot(tmp_path):
         "def test_high():\n"
         "    qualifies(5000)\n",
     )
-    report = Campaign(root, select(root, [], []), Options(jobs=2, deterministic=True)).run()
+    report = Campaign(
+        root, select(root, [], []), Options(jobs=2, deterministic=True)
+    ).run()
     results = {r.status: r for r in report.results}
     assert "assertion-gap" in results
     assert results["assertion-gap"].test == "test_demo.py::test_high"
@@ -54,7 +56,9 @@ def test_overloaded_comparison_keeps_caller_and_does_not_prune(tmp_path):
         "    assert qualifies(Value())\n",
     )
     options = Options(jobs=2, deterministic=True)
-    report = Campaign(root, select(root, ["src"], ["src/shipping.py:10"]), options).run()
+    report = Campaign(
+        root, select(root, ["src"], ["src/shipping.py:10"]), options
+    ).run()
     assert len(report.results) == 2
     assert {r.status for r in report.results} == {"killed"}
     assert {r.evidence for r in report.results} == {"replayed"}
@@ -73,5 +77,96 @@ def test_source_only_mutates_arithmetic(tmp_path):
         "from shipping import qualifies\n"
         "def test_price():\n    assert qualifies(3) == 6\n",
     )
-    report = Campaign(root, select(root, [], []), Options(profile="source-only", jobs=2)).run()
-    assert any(r.edit.rule == "arithmetic-operator" and r.status == "killed" for r in report.results)
+    report = Campaign(
+        root, select(root, [], []), Options(profile="source-only", jobs=2)
+    ).run()
+    assert any(
+        r.edit.rule == "arithmetic-operator" and r.status == "killed"
+        for r in report.results
+    )
+
+
+def test_failure_in_unactivated_test_is_not_killed(tmp_path):
+    root = project(
+        tmp_path,
+        "def qualifies(cost):\n    return cost >= 5000\n",
+        "from shipping import qualifies\n"
+        "from pathlib import Path\n"
+        "def test_calls():\n"
+        "    qualifies(5000)\n"
+        "def test_unrelated():\n"
+        "    assert '_tmt_observe_' not in str(qualifies.__globals__.keys()) or "
+        "'hit' not in qualifies.__code__.co_names\n",
+    )
+    report = Campaign(root, select(root, [], []), Options(jobs=2)).run()
+    assert {r.status for r in report.results} == {"error"}
+
+
+def test_subprocess_disables_observation_pruning(tmp_path):
+    child = "import sys; sys.path.insert(0, 'src'); from shipping import qualifies; assert not qualifies(4999)"
+    root = project(
+        tmp_path,
+        "def qualifies(cost):\n    return cost >= 5000\n",
+        "import subprocess, sys\nfrom shipping import qualifies\n"
+        "def test_local():\n"
+        "    qualifies(5000)\n"
+        f"    done = subprocess.run([sys.executable, '-c', {child!r}], capture_output=True)\n"
+        "    assert done.returncode == 0\n",
+    )
+    report = Campaign(root, select(root, [], []), Options(deterministic=True)).run()
+    mutation = next(r for r in report.results if r.edit.missing == 4999)
+    assert mutation.status in {"killed", "error"}
+    assert mutation.evidence == "source-replay"
+    assert report.avoided == 0
+
+
+def test_source_only_does_not_attribute_short_circuit_rhs(tmp_path):
+    root = project(
+        tmp_path,
+        "def qualifies(enabled, cost):\n    return enabled and cost >= 5000\n",
+        "from shipping import qualifies\n"
+        "def test_disabled(): assert not qualifies(False, 5000)\n",
+    )
+    report = Campaign(root, select(root, [], []), Options(profile="source-only")).run()
+    comparisons = [r for r in report.results if r.edit.rule == "comparison-operator"]
+    assert comparisons and {r.status for r in comparisons} == {"unreached"}
+
+
+def test_full_preserves_short_circuit_truth_context(tmp_path):
+    root = project(
+        tmp_path,
+        "def qualifies(a, b):\n    if a or b:\n        return True\n    return False\n",
+        "from shipping import qualifies\n"
+        "class State:\n"
+        "    hits = 0\n"
+        "    def __bool__(self):\n"
+        "        self.hits += 1\n"
+        "        return self.hits > 1\n"
+        "def test_once():\n"
+        "    state = State()\n"
+        "    assert qualifies(state, False) is False\n"
+        "    assert state.hits == 1\n",
+    )
+
+    def campaign():
+        selection = select(root, [], ["src/shipping.py:2"])
+        return Campaign(root, selection, Options(profile="full")).run()
+
+    result = next(r for r in campaign().results if r.edit.rule == "boolean-operator")
+    assert result.status == "source-survivor"
+
+
+def test_fixture_activates_mutation_before_call(tmp_path):
+    root = project(
+        tmp_path,
+        "def qualifies(cost):\n    return cost >= 5000\n",
+        "import pytest\nfrom shipping import qualifies\n"
+        "@pytest.fixture\n"
+        "def answer(): return qualifies(5000)\n"
+        "def test_price(answer): assert answer\n",
+    )
+    report = Campaign(root, select(root, [], []), Options(deterministic=True)).run()
+    assert (
+        next(r for r in report.results if "cost > 5000" in r.edit.replacement).status
+        == "killed"
+    )

@@ -2,7 +2,7 @@
 
 ## Product scope
 
-Ship an installable CLI for pytest projects on CPython 3.10–3.14 on Linux and macOS. Follow the Go CLI's exit and accounting contracts and the TypeScript implementation's explicit determinism contract. Support Python source selection, changed lines, hunk reversion, threshold and margin discovery, a Python-specific source mutator catalogue, checked suggestions, baseline suppression, sharding, checkpointing and CI reports. Support pytest's unittest integration through the same runner. The CLI runs trusted project code with the caller's permissions.
+Ship an installable CLI for pytest projects on CPython 3.11–3.14 on Linux and macOS. Follow the Go CLI's exit and accounting contracts and the TypeScript implementation's explicit determinism contract. Support Python source selection, changed lines, hunk reversion, threshold and margin discovery, a Python-specific source mutator catalogue, checked suggestions, baseline suppression, sharding, checkpointing and CI reports. Support pytest's unittest integration through the same runner. The CLI runs trusted project code with the caller's permissions.
 
 ## Execution design
 

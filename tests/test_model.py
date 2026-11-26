@@ -1,10 +1,9 @@
+import operator
 from itertools import combinations, product
 
-import operator
 import pytest
 
-from targeted_mutation_python.model import Observation, interval, step, difference_input
-
+from targeted_mutation_python.model import Observation, difference_input, interval, step
 
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 
@@ -13,21 +12,30 @@ OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 def test_interval_matches_brute_force(symbol):
     compare = OPS[symbol]
     for n in range(1, 5):
-        for observations, boundary in product(combinations(range(-3, 4), n), range(-3, 4)):
+        for observations, boundary in product(
+            combinations(range(-3, 4), n), range(-3, 4)
+        ):
             summary = Observation()
             for value in observations:
                 summary.add(value, boundary, "test")
             bounds = interval(summary, symbol, boundary)
             for mutant in range(-5, 6):
-                expected = all(compare(value, boundary) == compare(value, mutant)
-                               for value in observations)
+                expected = all(
+                    compare(value, boundary) == compare(value, mutant)
+                    for value in observations
+                )
                 assert bounds.contains(mutant) == expected
 
 
-@pytest.mark.parametrize(("symbol", "initial", "next_value", "example"), [
-    (">=", 5000, 4999, 4999), ("<", 5000, 4999, 4999),
-    (">", 5000, 4999, 5000), ("<=", 5000, 4999, 5000),
-])
+@pytest.mark.parametrize(
+    ("symbol", "initial", "next_value", "example"),
+    [
+        (">=", 5000, 4999, 4999),
+        ("<", 5000, 4999, 4999),
+        (">", 5000, 4999, 5000),
+        ("<=", 5000, 4999, 5000),
+    ],
+)
 def test_witness_and_adjacent_step(symbol, initial, next_value, example):
     assert step(initial, -1) == next_value
     assert difference_input(symbol, initial, next_value) == example

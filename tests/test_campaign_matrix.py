@@ -5,15 +5,16 @@ import pytest
 
 from targeted_mutation_python.campaign import classify
 
-
 DIRECTORY = Path(__file__).parents[1] / "verification" / "pict"
 FIELDS = ("Route", "Observation", "Run", "Deterministic", "Activation")
 
 
 def rows(name):
     with (DIRECTORY / name).open() as handle:
-        return [tuple(row[field] for field in FIELDS)
-                for row in csv.DictReader(handle, delimiter="\t")]
+        return [
+            tuple(row[field] for field in FIELDS)
+            for row in csv.DictReader(handle, delimiter="\t")
+        ]
 
 
 @pytest.mark.parametrize(FIELDS, rows("campaign.tsv"))

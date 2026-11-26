@@ -1,6 +1,6 @@
 import ast
 
-from targeted_mutation_python.discovery import discover, proposals, load_source
+from targeted_mutation_python.discovery import discover, load_source, proposals
 
 
 def test_locations_and_stable_move_id(tmp_path):
@@ -22,13 +22,15 @@ def test_directives_use_comments_and_preserve_reasons(tmp_path):
     path = tmp_path / "m.py"
     path.write_text(
         'example = "# tmt:ignore no"\n'
-        '# tmt:ignore invariant\n'
-        'left = a < b\n'
-        'right = a != b  # tmt:ignore output\n'
-        'normal = a == b\n'
+        "# tmt:ignore invariant\n"
+        "left = a < b\n"
+        "right = a != b  # tmt:ignore output\n"
+        "normal = a == b\n"
     )
     assert [s.ignore for s in discover(load_source(path, tmp_path), "targeted")] == [
-        "invariant", "output", None
+        "invariant",
+        "output",
+        None,
     ]
 
 
@@ -43,8 +45,13 @@ def f(a, b):
     source = load_source(path, tmp_path)
     sites = discover(source, "full")
     rules = {p.rule for s in sites for p in proposals(s)}
-    assert {"comparison-operator", "boolean-operator", "arithmetic-operator",
-            "integer-step", "return-value"} <= rules
+    assert {
+        "comparison-operator",
+        "boolean-operator",
+        "arithmetic-operator",
+        "integer-step",
+        "return-value",
+    } <= rules
     assert not discover(source, "targeted")
     for s in sites:
         for mutant in proposals(s):
@@ -55,3 +62,29 @@ def test_non_utf8_source(tmp_path):
     path = tmp_path / "m.py"
     path.write_bytes(b"# coding: latin-1\nx = caf\xe9 < 4\n")
     assert discover(load_source(path, tmp_path), "targeted")[0].expression == "café < 4"
+
+
+def test_physical_edit_preserves_other_newline_bytes(tmp_path):
+    path = tmp_path / "module.py"
+    path.write_bytes(b"# coding: latin-1\r\nx = caf\xe9 < 4\r\ny = 42\r\n")
+    source = load_source(path, tmp_path)
+    edit = proposals(discover(source, "targeted")[0])[0]
+    assert (
+        source.encoded_edit(edit)
+        == b"# coding: latin-1\r\nx = (caf\xe9 <= 4)\r\ny = 42\r\n"
+    )
+
+
+def test_float_threshold_uses_adjacent_representable_value(tmp_path):
+    from targeted_mutation_python.model import Observation
+
+    path = tmp_path / "module.py"
+    path.write_text("def f(x): return x >= 5.0\n")
+    site = discover(load_source(path, tmp_path), "targeted")[0]
+    summary = Observation()
+    summary.add(4.0, 5.0, "low")
+    summary.add(5.0, 5.0, "high")
+    (threshold,) = [
+        edit for edit in proposals(site, summary) if edit.rule == "comparison-threshold"
+    ]
+    assert threshold.missing == float.fromhex("0x1.3ffffffffffffp+2")

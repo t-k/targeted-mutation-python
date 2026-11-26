@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import shutil
 import subprocess
@@ -14,19 +15,35 @@ from .scope import OMIT
 
 
 class Workspace:
-    def __init__(self, root: Path, storage: Path):
+    def __init__(self, root: Path, storage: Path, excluded=(), patterns=()):
         self.root = root
-        self.storage = storage
-        self.seed = storage / "seed"
+        self.storage = storage.resolve()
+        self.seed = self.storage / "seed"
+        self.excluded = frozenset(excluded)
+        self.patterns = patterns
 
     def prepare(self) -> None:
         prefix = Path(sys.prefix).resolve()
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             parent = Path(directory)
-            return {name for name in names if name in OMIT or
-                    (parent / name == prefix and prefix != self.root) or
-                    (parent / name).is_symlink() and not (parent / name).resolve().is_relative_to(self.root)}
+            return {
+                name
+                for name in names
+                if name in OMIT
+                or name.endswith((".pyc", ".pyo"))
+                or (parent / name) in self.excluded
+                or (parent / name) == self.storage
+                or any(
+                    fnmatch.fnmatchcase(
+                        (parent / name).relative_to(self.root).as_posix(), pattern
+                    )
+                    for pattern in self.patterns
+                )
+                or (parent / name == prefix and prefix != self.root)
+                or (parent / name).is_symlink()
+                and not (parent / name).resolve().is_relative_to(self.root)
+            }
 
         shutil.copytree(self.root, self.seed, symlinks=True, ignore=ignore)
         for directory, dirs, files in os.walk(self.seed):

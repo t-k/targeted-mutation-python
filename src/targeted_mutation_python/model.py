@@ -13,8 +13,12 @@ Scalar = int | float | str | bytes | bool
 Sample = tuple[Scalar, Scalar, Optional[str]]
 
 OPERATORS = {
-    "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
-    "==": operator.eq, "!=": operator.ne,
+    "<": operator.lt,
+    "<=": operator.le,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "==": operator.eq,
+    "!=": operator.ne,
 }
 ORDERED = frozenset({"<", "<=", ">", ">="})
 
@@ -30,10 +34,10 @@ def stable_id(*parts: str) -> str:
 
 @dataclass(frozen=True)
 class Bounds:
-    lower: int | None
-    upper: int | None
+    lower: int | float | None
+    upper: int | float | None
 
-    def contains(self, value: int) -> bool:
+    def contains(self, value: int | float) -> bool:
         return (self.lower is None or self.lower <= value) and (
             self.upper is None or value <= self.upper
         )
@@ -44,6 +48,9 @@ class Observation:
     hits: int = 0
     unknown: bool = False
     integers: bool = True
+    floats: bool = True
+    float_below: float | None = None
+    float_above: float | None = None
     nearest_below: int | None = None
     nearest_above: int | None = None
     samples: dict[int, Sample] = field(default_factory=dict)
@@ -59,6 +66,11 @@ class Observation:
             return
         if kind is not int:
             self.integers = False
+        if kind is not float:
+            self.floats = False
+        if kind in (str, bytes) and max(len(left), len(right)) > 4096:
+            self.unknown = True
+            return
         relation = (left > right) - (left < right)
         if kind is int:
             delta = left - right
@@ -66,6 +78,11 @@ class Observation:
                 self.nearest_below = delta
             if delta > 0 and (self.nearest_above is None or delta < self.nearest_above):
                 self.nearest_above = delta
+        if kind is float:
+            if relation < 0 and (self.float_below is None or left > self.float_below):
+                self.float_below = left
+            if relation > 0 and (self.float_above is None or left < self.float_above):
+                self.float_above = left
         current = self.samples.get(relation)
         if current is None or (current[2] is None and test is not None):
             self.samples[relation] = (left, right, test)
@@ -96,6 +113,21 @@ def interval(summary: Observation, op: Op, boundary: int) -> Bounds | None:
     )
 
 
+def float_interval(summary: Observation, op: Op, boundary: float) -> Bounds | None:
+    if not summary.hits or summary.unknown or not summary.floats or op not in ORDERED:
+        return None
+    below, above = summary.float_below, summary.float_above
+    if op in {"<=", ">"}:
+        return Bounds(
+            boundary if 0 in summary.samples else below,
+            None if above is None else step(above, -1),
+        )
+    return Bounds(
+        None if below is None else step(below, 1),
+        boundary if 0 in summary.samples else above,
+    )
+
+
 def step(value: int | float, shift: int) -> int | float | None:
     if type(value) is int:
         return value + shift
@@ -105,8 +137,8 @@ def step(value: int | float, shift: int) -> int | float | None:
     return candidate if math.isfinite(candidate) else None
 
 
-def difference_input(op: Op, original: int, mutant: int) -> int:
-    return min(original, mutant) + (op in {"<=", ">"})
+def difference_input(op: Op, original: int | float, mutant: int | float) -> int | float:
+    return max(original, mutant) if op in {"<=", ">"} else min(original, mutant)
 
 
 @dataclass(frozen=True)
@@ -127,11 +159,23 @@ class Edit:
     new_op: Op | None = None
     shift: int = 0
     bounds: Bounds | None = None
-    missing: int | None = None
+    missing: int | float | None = None
+    threshold: float | None = None
     ignore: str | None = None
     is_expression: bool = True
 
     def apply(self, text: str) -> str:
-        if text[self.start:self.end] != self.expression:
+        if text[self.start : self.end] != self.expression:
             raise ValueError(f"source changed at {self.path}:{self.line}")
-        return text[:self.start] + self.replacement + text[self.end:]
+        return text[: self.start] + self.replacement + text[self.end :]
+
+
+def number_text(value: int | float | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return str(value)
+    except ValueError:
+        from decimal import Decimal
+
+        return str(Decimal(value))

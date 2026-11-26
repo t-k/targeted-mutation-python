@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextvars
+import dis
 import importlib.abc
 import importlib.machinery
 import json
@@ -29,17 +30,24 @@ class Taps:
         self.pending = {}
         self.observations = {}
         self.active = False
+        self.activated_tests = set()
+        self.phase = contextvars.ContextVar("phase", default=None)
         self.context = contextvars.ContextVar("test", default=None)
         self.lock = threading.Lock()
 
     def left(self, site, value):
         key = (id(sys._getframe(1)), site)
         with self.lock:
-            obs = self.observations.setdefault(site, Observation())
+            obs = self.observations.get(site)
+            if obs is None:
+                obs = self.observations[site] = Observation()
             if key in self.pending or len(self.pending) >= 4096:
                 obs.unknown = True
-            else:
-                self.pending[key] = value
+            if len(self.pending) < 4096:
+                if type(value) in (int, float, str, bytes):
+                    self.pending[key] = value
+                else:
+                    obs.unknown = True
         return value
 
     def right(self, site, value):
@@ -54,17 +62,27 @@ class Taps:
 
     def hit(self):
         self.active = True
+        node = self.context.get()
+        if node is not None:
+            self.activated_tests.add((node, self.phase.get()))
 
     def output(self):
         for _, site in self.pending:
             self.observations[site].unknown = True
         return {
             key: {
-                "hits": obs.hits, "unknown": obs.unknown, "integers": obs.integers,
+                "hits": obs.hits,
+                "unknown": obs.unknown,
+                "integers": obs.integers,
+                "floats": obs.floats,
+                "float_below": obs.float_below,
+                "float_above": obs.float_above,
                 "nearest_below": pack(obs.nearest_below),
                 "nearest_above": pack(obs.nearest_above),
-                "samples": {rel: [pack(a), pack(b), test]
-                            for rel, (a, b, test) in obs.samples.items()},
+                "samples": {
+                    rel: [pack(a), pack(b), test]
+                    for rel, (a, b, test) in obs.samples.items()
+                },
             }
             for key, obs in self.observations.items()
         }
@@ -82,30 +100,102 @@ class Instrument(ast.NodeTransformer):
         self.found = False
 
     def callback(self, method, *args):
-        return ast.Call(func=ast.Attribute(value=ast.Name(id=self.name, ctx=ast.Load()),
-                                           attr=method, ctx=ast.Load()),
-                        args=list(args), keywords=[])
+        return ast.Call(
+            func=ast.Attribute(
+                value=ast.Name(id=self.name, ctx=ast.Load()),
+                attr=method,
+                ctx=ast.Load(),
+            ),
+            args=list(args),
+            keywords=[],
+        )
 
     def visit_Compare(self, node):
         self.generic_visit(node)
         site = self.observations.get(project_location(node))
         if site is not None:
-            node.left = ast.copy_location(self.callback("left", ast.Constant(site), node.left),
-                                          node.left)
+            node.left = ast.copy_location(
+                self.callback("left", ast.Constant(site), node.left), node.left
+            )
             right = node.comparators[0]
-            node.comparators[0] = ast.copy_location(self.callback("right", ast.Constant(site), right),
-                                                   right)
+            node.comparators[0] = ast.copy_location(
+                self.callback("right", ast.Constant(site), right), right
+            )
         return node
 
     def visit(self, node):
         replacement = super().visit(node)
-        if (self.target is not None and isinstance(node, ast.expr)
-                and project_location(node) == self.target):
+        if (
+            self.target is not None
+            and isinstance(node, ast.expr)
+            and project_location(node) == self.target
+        ):
             self.found = True
-            sequence = ast.Tuple(elts=[self.callback("hit"), replacement], ctx=ast.Load())
-            return ast.copy_location(ast.Subscript(value=sequence, slice=ast.Constant(1),
-                                                   ctx=ast.Load()), node)
+            sequence = ast.Tuple(
+                elts=[self.callback("hit"), replacement], ctx=ast.Load()
+            )
+            return ast.copy_location(
+                ast.Subscript(value=sequence, slice=ast.Constant(1), ctx=ast.Load()),
+                node,
+            )
         return replacement
+
+
+def expression_span(edit, source):
+    outer = ast.parse(edit["replacement"], mode="eval").body
+    first_line = edit["line"]
+    column = len(source.lines[first_line - 1][: edit["column"] - 1].encode())
+    return (
+        first_line + outer.lineno - 1,
+        outer.col_offset + (column if outer.lineno == 1 else 0),
+        first_line + outer.end_lineno - 1,
+        outer.end_col_offset + (column if outer.end_lineno == 1 else 0),
+    )
+
+
+def physical_tracer(root, edit, taps):
+    path = root / edit["path"]
+    filename = str(path)
+    start = edit["line"]
+    end = start + edit["replacement"].count("\n")
+    target = (
+        expression_span(edit, load_source(path, root))
+        if edit["is_expression"]
+        else None
+    )
+    cache = {}
+
+    def trace(frame, event, arg):
+        if event == "call":
+            if frame.f_code.co_filename != filename:
+                return None
+            if target is not None:
+                code = frame.f_code
+                if code not in cache:
+                    first, last = target[:2], target[2:]
+                    cache[code] = {
+                        ins.offset
+                        for ins in dis.get_instructions(code)
+                        if ins.opname
+                        not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS", "NOP"}
+                        and ins.positions.lineno is not None
+                        and ins.positions.col_offset is not None
+                        and first <= (ins.positions.lineno, ins.positions.col_offset)
+                        and (ins.positions.end_lineno, ins.positions.end_col_offset)
+                        <= last
+                    }
+                if not cache[code]:
+                    return None
+                frame.f_trace_lines = False
+                frame.f_trace_opcodes = True
+            return trace
+        if target is None and event == "line" and start <= frame.f_lineno <= end:
+            taps.hit()
+        elif event == "opcode" and frame.f_lasti in cache[frame.f_code]:
+            taps.hit()
+        return trace
+
+    return trace
 
 
 class Loader(importlib.machinery.SourceFileLoader):
@@ -133,15 +223,7 @@ class Loader(importlib.machinery.SourceFileLoader):
             replacement = self.edit["replacement"]
             text = text[:start] + replacement + text[end:]
             if self.edit["is_expression"]:
-                inner = replacement[1:-1]
-                # All expression replacements are wrapped in one pair of parentheses.
-                outer = ast.parse(replacement, mode="eval").body
-                first_line = self.edit["line"]
-                first_column = len(self.source.lines[first_line - 1][:self.edit["column"] - 1].encode())
-                target = (first_line + outer.lineno - 1,
-                          outer.col_offset + (first_column if outer.lineno == 1 else 0),
-                          first_line + outer.end_lineno - 1,
-                          outer.end_col_offset + (first_column if outer.end_lineno == 1 else 0))
+                target = expression_span(self.edit, self.source)
         tree = ast.parse(text, filename=self.path)
         instrument = Instrument(self.runtime_name, self.observations, target)
         tree = ast.fix_missing_locations(instrument.visit(tree))
@@ -159,18 +241,26 @@ class Overlay(importlib.abc.MetaPathFinder):
 
     def find_spec(self, fullname, path=None, target=None):
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-        if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
-            return None
+        if spec is None or not isinstance(
+            spec.loader, importlib.machinery.SourceFileLoader
+        ):
+            return spec
         candidate = Path(spec.origin)
         try:
             relative = candidate.relative_to(self.root).as_posix()
         except ValueError:
-            return None
+            return spec
         active = self.edit if self.edit and self.edit["path"] == relative else None
         if relative not in self.observations and active is None:
-            return None
-        spec.loader = Loader(fullname, candidate, self.root, self.taps,
-                             self.observations.get(relative, {}), active)
+            return spec
+        spec.loader = Loader(
+            fullname,
+            candidate,
+            self.root,
+            self.taps,
+            self.observations.get(relative, {}),
+            active,
+        )
         return spec
 
 
@@ -178,7 +268,9 @@ def remap_paths(root, original):
     updated = []
     for entry in sys.path:
         path = Path(entry).resolve()
-        if path.is_relative_to(original) and not path.is_relative_to(Path(sys.prefix).resolve()):
+        if path.is_relative_to(original) and not path.is_relative_to(
+            Path(sys.prefix).resolve()
+        ):
             entry = str(root / path.relative_to(original))
         updated.append(entry)
     sys.path[:] = [str(root), str(root / "src"), *updated]
@@ -190,35 +282,50 @@ def main():
     root = Path.cwd()
     remap_paths(root, Path(request["original"]))
     taps = Taps()
-    observations = {path: {tuple(loc): site for loc, site in sites}
-                    for path, sites in request.get("observations", {}).items()}
+    observations = {
+        path: {tuple(loc): site for loc, site in sites}
+        for path, sites in request.get("observations", {}).items()
+    }
     edit = request.get("edit")
-    overlay = Overlay(root, taps, observations, edit if request["route"] == "overlay" else None)
-    # Leave pytest's assertion rewriting and installed custom import hooks in charge.
-    index = sys.meta_path.index(importlib.machinery.PathFinder)
-    sys.meta_path.insert(index, overlay)
-    if request["route"] == "physical" and edit:
-        filename = str(root / edit["path"])
-        first = edit["line"]
-        last = first + edit["replacement"].count("\n")
+    if observations or request["route"] == "overlay":
+        overlay = Overlay(
+            root, taps, observations, edit if request["route"] == "overlay" else None
+        )
+        # Keep pytest's assertion rewriting and installed custom import hooks in charge.
+        index = sys.meta_path.index(importlib.machinery.PathFinder)
+        sys.meta_path[index] = overlay
 
-        def trace(frame, event, arg):
-            if event == "call":
-                return trace if frame.f_code.co_filename == filename else None
-            if event == "line" and first <= frame.f_lineno <= last:
-                taps.hit()
-            return trace
+    spawned = False
 
-        threading.settrace(trace)
-        sys.settrace(trace)
+    def audit(event, _args):
+        nonlocal spawned
+        if event in {
+            "subprocess.Popen",
+            "os.fork",
+            "os.forkpty",
+            "os.posix_spawn",
+            "os.system",
+            "os.exec",
+        }:
+            spawned = True
+
+    sys.addaudithook(audit)
 
     import pytest
 
+    if request["route"] == "physical" and edit:
+        trace = physical_tracer(root, edit, taps)
+        threading.settrace(trace)
+        # CPython 3.12 selects opcode tracing at installation time.
+        sys._getframe().f_trace_opcodes = True
+        sys.settrace(trace)
+
     class Plugin:
-        collected = ()
-        started = []
-        outcomes = []
-        failure_after_activation = False
+        def __init__(self):
+            self.collected = ()
+            self.started = []
+            self.outcomes = []
+            self.failure_after_activation = False
 
         def pytest_collection_finish(self, session):
             self.collected = [item.nodeid for item in session.items]
@@ -232,9 +339,35 @@ def main():
             finally:
                 taps.context.reset(token)
 
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_setup(self, item):
+            token = taps.phase.set("setup")
+            try:
+                return (yield)
+            finally:
+                taps.phase.reset(token)
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_call(self, item):
+            token = taps.phase.set("call")
+            try:
+                return (yield)
+            finally:
+                taps.phase.reset(token)
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_teardown(self, item):
+            token = taps.phase.set("teardown")
+            try:
+                return (yield)
+            finally:
+                taps.phase.reset(token)
+
         def pytest_runtest_logreport(self, report):
             self.outcomes.append([report.nodeid, report.when, report.outcome])
-            if report.failed and taps.active:
+            if report.failed and any(
+                node == report.nodeid for node, _ in taps.activated_tests
+            ):
                 self.failure_after_activation = True
 
     plugin = Plugin()
@@ -242,15 +375,27 @@ def main():
     outside = []
     original = Path(request["original"])
     prefix = Path(sys.prefix)
-    for module in tuple(sys.modules.values()):
+    for key, module in tuple(sys.modules.items()):
+        if key == __package__ or key.startswith(__package__ + "."):
+            continue
         name = getattr(module, "__file__", None)
         if isinstance(name, str) and os.path.isabs(name):
             candidate = Path(name)
-            if (candidate.is_relative_to(original) and not candidate.is_relative_to(prefix)
-                    and not candidate.is_relative_to(root)):
+            if (
+                candidate.is_relative_to(original)
+                and not candidate.is_relative_to(prefix)
+                and not candidate.is_relative_to(root)
+            ):
                 outside.append(name)
-    response = {"code": int(status), "collected": plugin.collected, "started": plugin.started,
-                "outcomes": plugin.outcomes, "active": taps.active,
-                "failure_after_activation": plugin.failure_after_activation,
-                "outside": sorted(set(outside)), "observations": taps.output()}
+    response = {
+        "code": int(status),
+        "collected": plugin.collected,
+        "started": plugin.started,
+        "outcomes": plugin.outcomes,
+        "active": taps.active,
+        "failure_after_activation": plugin.failure_after_activation,
+        "outside": sorted(set(outside)),
+        "observations": taps.output(),
+        "spawned": spawned,
+    }
     response_path.write_text(json.dumps(response), encoding="utf-8")

@@ -2,21 +2,41 @@
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from .checkpoint import Checkpoint, identity
 from .discovery import discover, load_source, proposals
 from .model import Edit, Observation, Sample
+from .revert import reversions
 from .runner import Runner, Trial
-from .scope import Selection
+from .scope import Selection, previous_files, test_file
+from .witness import suggestion, verify
 from .workspace import Workspace
 
-GAPS = frozenset({"input-gap", "assertion-gap", "source-survivor", "untested-change",
-                  "weakened-test"})
-INCOMPLETE = frozenset({"error", "timeout", "unstable", "audit-disagreement",
-                        "not-evaluated", "witness-error"})
+GAPS = frozenset(
+    {
+        "input-gap",
+        "assertion-gap",
+        "source-survivor",
+        "untested-change",
+        "weakened-test",
+    }
+)
+INCOMPLETE = frozenset(
+    {
+        "error",
+        "timeout",
+        "unstable",
+        "audit-disagreement",
+        "not-evaluated",
+        "witness-error",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +50,13 @@ class Options:
     test_args: tuple[str, ...] = ()
     shard: tuple[int, int] = (0, 1)
     excluded_rules: tuple[str, ...] = ()
+    checkpoint: Path | None = None
+    output_files: tuple[Path, ...] = ()
+    copy_exclude: tuple[str, ...] = ()
+    since: str | None = None
+    undo_changes: bool = False
+    check_weakened: bool = True
+    verify_witnesses: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,12 +80,17 @@ class Report:
     source_runs: int = 0
     avoided: int = 0
     audit_runs: int = 0
+    resumed: int = 0
 
     @property
     def exit_code(self):
         if any(r.status in INCOMPLETE for r in self.results):
             return 3
-        return 2 if any(r.status in GAPS and not r.suppression for r in self.results) else 0
+        return (
+            2
+            if any(r.status in GAPS and not r.suppression for r in self.results)
+            else 0
+        )
 
 
 def classify(route, observation, run, applied):
@@ -84,8 +116,10 @@ def trial_status(trial: Trial, baseline: Trial) -> str:
         return "invalid"
     if trial.code == 0:
         return "passed" if trial.signature == baseline.signature else "invalid"
-    if (not trial.failure_after_activation
-            or trial.started != baseline.started[:len(trial.started)]):
+    if (
+        not trial.failure_after_activation
+        or trial.started != baseline.started[: len(trial.started)]
+    ):
         return "invalid"
     return "failed"
 
@@ -97,87 +131,270 @@ class Campaign:
         self.options = options
 
     def _sites(self, root):
-        return [site for path in self.selection.paths
-                for site in discover(load_source(root / path, root), self.options.profile)
-                if self.selection.includes(path, site.line, site.end_line)]
-
-    def _edits(self, sites, summaries):
-        index, count = self.options.shard
         return [
-            edit for site in sites for edit in proposals(site, summaries.get(site.id))
-            if edit.rule not in self.options.excluded_rules and int(edit.id, 16) % count == index
+            site
+            for path in self.selection.paths
+            for site in discover(load_source(root / path, root), self.options.profile)
+            if self.selection.includes(path, site.line, site.end_line)
+        ]
+
+    def _edits(self, sites, summaries, root, previous):
+        index, count = self.options.shard
+        edits = [
+            edit
+            for site in sites
+            for edit in proposals(
+                site,
+                None
+                if self.options.profile == "conventional"
+                else summaries.get(site.id),
+            )
+        ]
+        if self.options.undo_changes:
+            edits.extend(reversions(root, self.selection, previous))
+        return [
+            edit
+            for edit in edits
+            if edit.rule not in self.options.excluded_rules
+            and int(edit.id, 16) % count == index
         ]
 
     def list(self):
         sites = self._sites(self.root)
-        return Report([Result(edit, "listed", "static", suppression=edit.ignore)
-                       for edit in self._edits(sites, {})], sites=len(sites))
+        previous = (
+            previous_files(self.root, self.options.since)
+            if self.options.undo_changes
+            else {}
+        )
+        return Report(
+            [
+                Result(edit, "listed", "static", suppression=edit.ignore)
+                for edit in self._edits(sites, {}, self.root, previous)
+            ],
+            sites=len(sites),
+        )
 
     def run(self) -> Report:
         with tempfile.TemporaryDirectory(prefix="tmt-python-") as directory:
-            workspace = Workspace(self.root, Path(directory))
+            workspace = Workspace(
+                self.root,
+                Path(directory),
+                self.options.output_files,
+                self.options.copy_exclude,
+            )
             workspace.prepare()
+            previous = (
+                previous_files(self.root, self.options.since)
+                if self.options.since
+                else {}
+            )
             sites = self._sites(workspace.seed)
             report = Report(sites=len(sites))
-            if not sites:
+            if not sites and not self.options.undo_changes:
                 return report
             observe = {}
             for site in sites:
                 if site.probe:
                     node = site.node
-                    loc = [node.lineno, node.col_offset, node.end_lineno, node.end_col_offset]
+                    loc = [
+                        node.lineno,
+                        node.col_offset,
+                        node.end_lineno,
+                        node.end_col_offset,
+                    ]
                     observe.setdefault(site.source.path, []).append((loc, site.id))
             runner = Runner(workspace, self.options.timeout, self.options.test_args)
             baseline = runner.execute()
             if not baseline.passed:
-                raise RuntimeError(f"ordinary pytest baseline did not pass\n{baseline.detail}")
+                raise RuntimeError(
+                    f"ordinary pytest baseline did not pass\n{baseline.detail}"
+                )
             probe = runner.execute(observations=observe) if observe else baseline
             if not probe.passed or probe.signature != baseline.signature:
-                raise RuntimeError(f"instrumented pytest baseline differed\n{probe.detail}")
+                raise RuntimeError(
+                    f"instrumented pytest baseline differed\n{probe.detail}"
+                )
+            baseline.spawned = baseline.spawned or probe.spawned
             report.tests = len(baseline.collected)
-            mutants = self._edits(sites, probe.observations)
-            pool = ThreadPoolExecutor(max_workers=self.options.jobs)
-            try:
-                jobs = {
-                    pool.submit(self._evaluate, edit, probe.observations.get(edit.site_id),
-                                runner, baseline): index
-                    for index, edit in enumerate(mutants)
+            mutants = self._edits(sites, probe.observations, workspace.seed, previous)
+            checkpoint_path = self.options.checkpoint
+            if checkpoint_path:
+                configuration = {
+                    key: value
+                    for key, value in asdict(self.options).items()
+                    if key not in {"checkpoint", "output_files"}
                 }
-                completed = {}
-                for future in as_completed(jobs):
-                    outcome, route, audited = future.result()
-                    completed[jobs[future]] = outcome
-                    report.probe_replays += route == "probe"
-                    report.source_runs += route == "source"
-                    report.avoided += route == "skipped" and outcome.status == "input-gap"
-                    report.audit_runs += audited
-                report.results = [completed[i] for i in range(len(mutants))]
-            except BaseException:
-                runner.cancel()
-                raise
-            finally:
-                pool.shutdown(wait=True, cancel_futures=True)
+                configuration["baseline"] = baseline.signature
+                journal = Checkpoint(
+                    checkpoint_path, identity(workspace.seed, configuration, mutants)
+                )
+            else:
+                journal = nullcontext()
+            with journal as checkpoint:
+                self._dispatch(
+                    mutants, probe.observations, runner, baseline, report, checkpoint
+                )
+            if self.options.check_weakened and any(
+                test_file(name) for name in previous
+            ):
+                self._weakened(report, workspace, previous)
             return report
 
-    def _evaluate(self, edit: Edit, obs: Observation | None, runner: Runner, baseline: Trial):
+    def _dispatch(self, mutants, observations, runner, baseline, report, checkpoint):
+        pool = ThreadPoolExecutor(max_workers=self.options.jobs)
+        try:
+            jobs = {}
+            completed = {}
+            for index, edit in enumerate(mutants):
+                obs = observations.get(edit.site_id)
+                cached = checkpoint.records.get(edit.id) if checkpoint else None
+                if cached is not None:
+                    if cached.get("status") not in GAPS | {"killed", "unreached"}:
+                        raise ValueError(f"invalid checkpoint verdict for {edit.id}")
+                    sample = (
+                        obs.infection(edit.old_op, edit.new_op, edit.shift)
+                        if obs
+                        else None
+                    )
+                    completed[index] = Result(
+                        edit,
+                        cached["status"],
+                        cached["evidence"],
+                        test=sample[2] if sample else None,
+                        observed_operands=sample,
+                        witness=cached.get("witness"),
+                        suppression=edit.ignore,
+                    )
+                    report.resumed += 1
+                else:
+                    jobs[pool.submit(self._evaluate, edit, obs, runner, baseline)] = (
+                        index
+                    )
+            for future in as_completed(jobs):
+                outcome, route, audited = future.result()
+                completed[jobs[future]] = outcome
+                report.probe_replays += route == "probe"
+                report.source_runs += route == "source"
+                report.avoided += route == "skipped" and outcome.status == "input-gap"
+                report.audit_runs += audited
+                if checkpoint and outcome.status not in INCOMPLETE:
+                    checkpoint.store(
+                        outcome.edit.id,
+                        {
+                            "status": outcome.status,
+                            "evidence": outcome.evidence,
+                            "witness": outcome.witness,
+                        },
+                    )
+            report.results = [completed[i] for i in range(len(mutants))]
+        except BaseException:
+            runner.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _weakened(self, report, workspace, previous):
+        candidates = [
+            r
+            for r in report.results
+            if r.status in GAPS | {"unreached"}
+            and r.edit.rule != "git-revert"
+            and not r.suppression
+        ]
+        if not candidates:
+            return
+        storage = workspace.storage / "previous"
+        storage.mkdir()
+        older = Workspace(workspace.root, storage)
+        shutil.copytree(workspace.seed, older.seed, symlinks=True)
+        for name, data in previous.items():
+            if not test_file(name):
+                continue
+            path = older.seed / name
+            if not path.resolve().is_relative_to(older.seed):
+                raise ValueError(f"test path escapes snapshot: {name}")
+            if path.is_symlink():
+                path.unlink()
+            if data is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            elif path.is_file():
+                path.unlink()
+        runner = Runner(older, self.options.timeout, self.options.test_args)
+        baseline = runner.execute()
+        replacements = {}
+        for current in candidates:
+            if not baseline.passed:
+                replacements[current.edit.id] = replace(
+                    current,
+                    status="error",
+                    evidence="previous-tests",
+                    detail=f"previous pytest baseline did not pass: {baseline.detail}",
+                )
+                continue
+            trial = runner.execute("physical", edit=current.edit)
+            report.source_runs += 1
+            verdict = trial_status(trial, baseline)
+            if verdict == "failed":
+                replacements[current.edit.id] = replace(
+                    current, status="weakened-test", evidence="previous-tests"
+                )
+            elif verdict != "passed":
+                replacements[current.edit.id] = replace(
+                    current,
+                    status="error",
+                    evidence="previous-tests",
+                    detail=trial.detail,
+                )
+        report.results = [replacements.get(r.edit.id, r) for r in report.results]
+
+    def _evaluate(
+        self, edit: Edit, obs: Observation | None, runner: Runner, baseline: Trial
+    ):
         route = "probe" if edit.site_id else "source"
         sample = None
         observation = "unknown"
-        if edit.site_id and obs is not None and not obs.unknown:
+        if (
+            edit.site_id
+            and obs is not None
+            and not obs.unknown
+            and not baseline.spawned
+        ):
             sample = obs.infection(edit.old_op, edit.new_op, edit.shift)
             observation = "changed" if sample else "same"
-        pruned = (observation == "same" and self.options.deterministic
-                  and not self.options.verify_survivors)
+        pruned = (
+            self.options.profile != "conventional"
+            and observation == "same"
+            and self.options.deterministic
+            and not self.options.verify_survivors
+        )
         if pruned:
             status, evidence, detail = "input-gap", "observed", ""
         else:
-            storage = "physical" if self.options.profile == "source-only" or not edit.is_expression else "overlay"
+            storage = (
+                "physical"
+                if baseline.spawned
+                or route == "source"
+                or self.options.profile == "source-only"
+                or not edit.is_expression
+                else "overlay"
+            )
             trial = runner.execute(storage, edit=edit)
-            if storage == "overlay" and not trial.active and trial.code in (0, 2, None):
+            if storage == "overlay" and (
+                trial.spawned or not trial.active and trial.code in (0, 2, None)
+            ):
                 storage = "physical"
                 trial = runner.execute(storage, edit=edit)
+            if trial.spawned:
+                observation = "unknown"
+                sample = None
             run = trial_status(trial, baseline)
-            if run == "passed" and not trial.active and edit.site_id and obs is None:
+            if (
+                run == "passed"
+                and not trial.active
+                and not baseline.spawned
+                and not trial.spawned
+            ):
                 status = "unreached"
             elif run == "failed" and observation == "same":
                 status = "unstable"
@@ -192,8 +409,25 @@ class Campaign:
             if trial_status(physical, baseline) != expected or not physical.active:
                 status = "audit-disagreement"
                 detail = physical.detail or "independent source replay disagreed"
-        return (Result(edit, status, evidence, detail, sample[2] if sample else None, sample,
-                       suppression=edit.ignore), "skipped" if pruned else route, audited)
+        if status == "source-survivor" and edit.rule == "git-revert":
+            status = "untested-change"
+        outcome = Result(
+            edit,
+            status,
+            evidence,
+            detail,
+            sample[2] if sample else None,
+            sample,
+            suppression=edit.ignore,
+        )
+        witness = suggestion(runner.workspace.seed, outcome) if status in GAPS else None
+        if witness and self.options.verify_witnesses and not outcome.suppression:
+            witness = verify(runner, outcome, witness)
+        return (
+            replace(outcome, witness=witness),
+            "skipped" if pruned else route,
+            audited,
+        )
 
 
 def storage_needed(pruned, evidence, status):
