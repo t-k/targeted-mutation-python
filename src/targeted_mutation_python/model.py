@@ -57,6 +57,8 @@ class Observation:
     floats: bool = True
     float_below: float | None = None
     float_above: float | None = None
+    float_right_below: float | None = None
+    float_right_above: float | None = None
     nearest_below: int | None = None
     nearest_above: int | None = None
     samples: dict[int, Sample] = field(default_factory=dict)
@@ -83,10 +85,16 @@ class Observation:
         elif kind is float and math.isfinite(left) and math.isfinite(right):
             self.integers = False
             relation = (left > right) - (left < right)
-            if relation < 0 and (self.float_below is None or left > self.float_below):
-                self.float_below = left
-            if relation > 0 and (self.float_above is None or left < self.float_above):
-                self.float_above = left
+            if relation < 0:
+                if self.float_below is None or left > self.float_below:
+                    self.float_below = left
+                if self.float_right_above is None or right < self.float_right_above:
+                    self.float_right_above = right
+            elif relation > 0:
+                if self.float_above is None or left < self.float_above:
+                    self.float_above = left
+                if self.float_right_below is None or right > self.float_right_below:
+                    self.float_right_below = right
         elif (kind is str or kind is bytes) and max(len(left), len(right)) <= 4096:
             self.integers = self.floats = False
             relation = (left > right) - (left < right)
@@ -97,7 +105,27 @@ class Observation:
         if current is None or (current[2] is None and test is not None):
             self.samples[relation] = (left, right, test)
 
-    def infection(self, old: Op, new: Op, shift: int = 0) -> Sample | None:
+    def mirror(self) -> Observation:
+        return Observation(
+            hits=self.hits,
+            unknown=self.unknown,
+            integers=self.integers,
+            floats=self.floats,
+            float_below=self.float_right_below,
+            float_above=self.float_right_above,
+            float_right_below=self.float_below,
+            float_right_above=self.float_above,
+            nearest_below=None if self.nearest_above is None else -self.nearest_above,
+            nearest_above=None if self.nearest_below is None else -self.nearest_below,
+            samples={
+                -rel: (right, left, test)
+                for rel, (left, right, test) in self.samples.items()
+            },
+        )
+
+    def infection(
+        self, old: Op, new: Op, shift: int = 0, shift_left: bool = False
+    ) -> Sample | None:
         if not shift:
             changes = OUTCOME_MASKS[old] ^ OUTCOME_MASKS[new]
             for relation, sample in self.samples.items():
@@ -107,7 +135,12 @@ class Observation:
         for left, right, test in self.samples.values():
             if type(left) is not int or type(right) is not int:
                 continue
-            if OPERATORS[old](left, right) != OPERATORS[new](left, right + shift):
+            mutated = (
+                OPERATORS[new](left + shift, right)
+                if shift_left
+                else OPERATORS[new](left, right + shift)
+            )
+            if OPERATORS[old](left, right) != mutated:
                 return left, right, test
         return None
 
@@ -173,6 +206,7 @@ class Edit:
     old_op: Op | None = None
     new_op: Op | None = None
     shift: int = 0
+    shift_left: bool = False
     bounds: Bounds | None = None
     missing: int | float | None = None
     threshold: float | None = None

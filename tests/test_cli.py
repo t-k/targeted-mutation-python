@@ -1,11 +1,18 @@
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 from test_integration import project
 
+SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+
 
 def run_cli(root, *args):
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing}" if existing else SRC_DIR
     return subprocess.run(
         [
             sys.executable,
@@ -19,6 +26,7 @@ def run_cli(root, *args):
         text=True,
         capture_output=True,
         check=False,
+        env=env,
     )
 
 

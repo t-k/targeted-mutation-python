@@ -2,11 +2,16 @@
 
 import difflib
 import io
+import re
 import tokenize
 from pathlib import Path
 
 from .discovery import load_source, suppressions
 from .model import Edit, stable_id
+
+
+def _split_lines(text: str) -> list[str]:
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
 
 
 def reversions(root: Path, selection, previous):
@@ -18,8 +23,8 @@ def reversions(root: Path, selection, previous):
         source = load_source(root / path, root)
         encoding, _ = tokenize.detect_encoding(io.BytesIO(original).readline)
         old = original.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-        current = source.text.splitlines(keepends=True)
-        past = old.splitlines(keepends=True)
+        current = _split_lines(source.text)
+        past = _split_lines(old)
         offsets = [0]
         for line in current:
             offsets.append(offsets[-1] + len(line))

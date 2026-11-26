@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from time import monotonic
 
 from .checkpoint import Checkpoint, identity
 from .discovery import discover, load_source, proposals
@@ -43,7 +45,7 @@ INCOMPLETE = frozenset(
 class Options:
     profile: str = "targeted"
     jobs: int = 1
-    timeout: float = 30.0
+    timeout: float | None = None
     deterministic: bool = False
     verify_survivors: bool = False
     audit: bool = False
@@ -133,12 +135,22 @@ class Campaign:
         self.selection = selection
         self.options = options
 
-    def _sites(self, root):
+    def _sites(self, root, *, include_unchanged=False):
+        if not include_unchanged:
+            return [
+                site
+                for path in self.selection.paths
+                for site in discover(
+                    load_source(root / path, root), self.options.profile
+                )
+                if self.selection.includes(path, site.line, site.end_line)
+            ]
+        paths = self.selection.all_paths or self.selection.paths
         return [
             site
-            for path in self.selection.paths
+            for path in paths
             for site in discover(load_source(root / path, root), self.options.profile)
-            if self.selection.includes(path, site.line, site.end_line)
+            if self.selection.includes_requested(path, site.line, site.end_line)
         ]
 
     def _edits(self, sites, summaries, root, previous):
@@ -192,8 +204,20 @@ class Campaign:
             )
             workspace.prepare()
             previous = self._previous(include_tests=self.options.check_weakened)
-            sites = self._sites(workspace.seed)
-            report = Report(sites=len(sites))
+            tests_changed = self.options.check_weakened and any(
+                test_file(name) for name in previous
+            )
+            changed_sites = self._sites(workspace.seed)
+            changed_site_ids = {site.id for site in changed_sites}
+            if tests_changed and self.options.since:
+                all_sites = self._sites(workspace.seed, include_unchanged=True)
+                sites = all_sites
+            else:
+                sites = changed_sites
+            unchanged_site_ids = {
+                site.id for site in sites if site.id not in changed_site_ids
+            }
+            report = Report(sites=len(changed_sites) if changed_sites else len(sites))
             if not sites and not self.options.undo_changes:
                 return report
             observe = {}
@@ -207,13 +231,20 @@ class Campaign:
                         node.end_col_offset,
                     ]
                     observe.setdefault(site.source.path, []).append((loc, site.id))
-            runner = Runner(workspace, self.options.timeout, self.options.test_args)
+            initial_timeout = (
+                300.0 if self.options.timeout is None else self.options.timeout
+            )
+            runner = Runner(workspace, initial_timeout, self.options.test_args)
             resources.callback(runner.close)
+            started = monotonic()
             baseline = runner.execute()
+            baseline_elapsed = monotonic() - started
             if not baseline.passed:
                 raise RuntimeError(
                     f"ordinary pytest baseline did not pass\n{baseline.detail}"
                 )
+            if self.options.timeout is None:
+                runner.timeout = max(5.0, 5.0 + 5.0 * baseline_elapsed)
             probe = runner.execute(observations=observe) if observe else baseline
             if not probe.passed or probe.signature != baseline.signature:
                 raise RuntimeError(
@@ -226,6 +257,16 @@ class Campaign:
             )
             report.tests = len(baseline.collected)
             mutants = self._edits(sites, probe.observations, workspace.seed, previous)
+            unchanged_edit_ids = {
+                edit.id
+                for edit in mutants
+                if edit.rule != "git-revert"
+                and not self.selection.includes(edit.path, edit.line, edit.end_line)
+            }
+            if unchanged_site_ids:
+                unchanged_edit_ids |= {
+                    edit.id for edit in mutants if edit.site_id in unchanged_site_ids
+                }
             checkpoint_path = self.options.checkpoint
             if checkpoint_path:
                 configuration = {
@@ -253,10 +294,15 @@ class Campaign:
                 self._dispatch(
                     mutants, probe.observations, runner, baseline, report, checkpoint
                 )
-            if self.options.check_weakened and any(
-                test_file(name) for name in previous
-            ):
-                self._weakened(report, workspace, previous)
+            if tests_changed:
+                self._weakened(
+                    report,
+                    workspace,
+                    previous,
+                    unchanged_edit_ids,
+                    has_source_changes=bool(changed_sites),
+                    timeout=runner.timeout,
+                )
             report.forkserver_runs = runner.forkserver_runs
             return report
 
@@ -271,9 +317,12 @@ class Campaign:
                 if cached is not None:
                     if cached.get("status") not in GAPS | {"killed", "unreached"}:
                         raise ValueError(f"invalid checkpoint verdict for {edit.id}")
+                    use_sample = cached.get("has_sample", True)
                     sample = (
-                        obs.infection(edit.old_op, edit.new_op, edit.shift)
-                        if obs
+                        obs.infection(
+                            edit.old_op, edit.new_op, edit.shift, edit.shift_left
+                        )
+                        if (obs and use_sample)
                         else None
                     )
                     completed[index] = Result(
@@ -304,6 +353,7 @@ class Campaign:
                             "status": outcome.status,
                             "evidence": outcome.evidence,
                             "witness": outcome.witness,
+                            "has_sample": outcome.observed_operands is not None,
                         },
                     )
             report.results = [completed[i] for i in range(len(mutants))]
@@ -313,7 +363,16 @@ class Campaign:
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
-    def _weakened(self, report, workspace, previous):
+    def _weakened(
+        self,
+        report,
+        workspace,
+        previous,
+        unchanged_edit_ids=frozenset(),
+        *,
+        has_source_changes=True,
+        timeout=30.0,
+    ):
         candidates = [
             r
             for r in report.results
@@ -322,6 +381,10 @@ class Campaign:
             and not r.suppression
         ]
         if not candidates:
+            if unchanged_edit_ids:
+                report.results = [
+                    r for r in report.results if r.edit.id not in unchanged_edit_ids
+                ]
             return
         storage = workspace.storage / "previous"
         storage.mkdir()
@@ -329,6 +392,14 @@ class Campaign:
         shutil.copytree(workspace.seed, older.seed, symlinks=True)
         for name, data in previous.items():
             if not test_file(name):
+                continue
+            rel_parts = Path(name)
+            candidates_rel = [name, *(p.as_posix() for p in rel_parts.parents if p.as_posix() != ".")]
+            if any(
+                fnmatch.fnmatchcase(part, pattern)
+                for part in candidates_rel
+                for pattern in self.options.copy_exclude
+            ):
                 continue
             path = older.seed / name
             if not path.resolve().is_relative_to(older.seed):
@@ -340,18 +411,33 @@ class Campaign:
                 path.write_bytes(data)
             elif path.is_file():
                 path.unlink()
-        runner = Runner(older, self.options.timeout, self.options.test_args)
+        runner = Runner(older, timeout, self.options.test_args)
         baseline = runner.execute()
         replacements = {}
-        for current in candidates:
-            if not baseline.passed:
+        if not baseline.passed:
+            incompatible = (
+                has_source_changes
+                and not baseline.timed_out
+                and baseline.code in (1, 2)
+            )
+            if incompatible:
+                # Production code changed incompatibly with previous tests;
+                # preserve current changed-line findings and drop unchanged-only extras.
+                if unchanged_edit_ids:
+                    report.results = [
+                        r for r in report.results if r.edit.id not in unchanged_edit_ids
+                    ]
+                return
+            for current in candidates:
                 replacements[current.edit.id] = replace(
                     current,
                     status="error",
                     evidence="previous-tests",
                     detail=f"previous pytest baseline did not pass: {baseline.detail}",
                 )
-                continue
+            report.results = [replacements.get(r.edit.id, r) for r in report.results]
+            return
+        for current in candidates:
             trial = runner.execute("physical", edit=current.edit)
             report.source_runs += 1
             verdict = trial_status(trial, baseline)
@@ -366,7 +452,16 @@ class Campaign:
                     evidence="previous-tests",
                     detail=trial.detail,
                 )
-        report.results = [replacements.get(r.edit.id, r) for r in report.results]
+        updated = []
+        for r in report.results:
+            item = replacements.get(r.edit.id, r)
+            if (
+                r.edit.id in unchanged_edit_ids
+                and item.status not in {"weakened-test"} | INCOMPLETE
+            ):
+                continue
+            updated.append(item)
+        report.results = updated
 
     def _evaluate(
         self, edit: Edit, obs: Observation | None, runner: Runner, baseline: Trial
@@ -374,6 +469,14 @@ class Campaign:
         route = "probe" if edit.site_id else "source"
         sample = None
         observation = "unknown"
+        unreached_probe = (
+            route == "probe"
+            and obs is None
+            and bool(baseline.collected)
+            and not baseline.spawned
+            and not baseline.bypassed
+            and not baseline.startup_hooks
+        )
         if (
             edit.site_id
             and obs is not None
@@ -381,8 +484,15 @@ class Campaign:
             and not baseline.spawned
             and not baseline.bypassed
         ):
-            sample = obs.infection(edit.old_op, edit.new_op, edit.shift)
+            sample = obs.infection(
+                edit.old_op, edit.new_op, edit.shift, edit.shift_left
+            )
             observation = "changed" if sample else "same"
+        pruned_unreached = (
+            unreached_probe
+            and self.options.deterministic
+            and not self.options.verify_survivors
+        )
         pruned = (
             self.options.profile != "conventional"
             and observation == "same"
@@ -390,7 +500,9 @@ class Campaign:
             and not self.options.verify_survivors
         )
         probe_runs = source_runs = 0
-        if pruned:
+        if pruned_unreached:
+            status, evidence, detail = "unreached", "observed", ""
+        elif pruned:
             status, evidence, detail = "input-gap", "observed", ""
         else:
             storage = (
@@ -459,6 +571,12 @@ class Campaign:
         witness = suggestion(runner.workspace.seed, outcome) if status in GAPS else None
         if witness and self.options.verify_witnesses and not outcome.suppression:
             witness = verify(runner, outcome, witness)
+            if witness["status"] == "error":
+                outcome = replace(
+                    outcome,
+                    status="witness-error",
+                    detail=witness.get("detail", "witness verification failed"),
+                )
         return (
             replace(outcome, witness=witness),
             probe_runs,

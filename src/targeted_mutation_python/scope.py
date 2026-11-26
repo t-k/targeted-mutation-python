@@ -36,6 +36,14 @@ class Selection:
     paths: tuple[str, ...]
     lines: dict[str, tuple[tuple[int, int], ...]] | None
     deletion_anchors: dict[str, tuple[int, ...]] | None = None
+    all_paths: tuple[str, ...] | None = None
+    requested_lines: dict[str, tuple[tuple[int, int], ...]] | None = None
+
+    def includes_requested(self, path: str, first: int, last: int) -> bool:
+        return self.requested_lines is None or any(
+            first <= high and last >= low
+            for low, high in self.requested_lines.get(path, ())
+        )
 
     def reverts(self, path: str, first: int, last: int) -> bool:
         anchors = (self.deletion_anchors or {}).get(path, ())
@@ -112,6 +120,7 @@ def select(
     since: str | None = None,
     exclude: tuple[str, ...] = (),
 ) -> Selection:
+    root = root.resolve()
     requested: dict[str, list[tuple[int, int]]] = {}
     for selector in lines:
         match = re.fullmatch(r"(.+):(\d+)(?:-(\d+))?", selector)
@@ -181,12 +190,17 @@ def select(
             ]
             for path, spans in requested.items()
         }
+    all_candidates = tuple(sorted(paths))
     if ranges is not None:
         paths &= ranges.keys() | deletions.keys()
     return Selection(
         tuple(sorted(paths)),
         None if ranges is None else {p: tuple(ranges.get(p, ())) for p in paths},
         {p: tuple(deletions[p]) for p in paths if p in deletions},
+        all_paths=all_candidates,
+        requested_lines={p: tuple(spans) for p, spans in requested.items()}
+        if requested
+        else None,
     )
 
 

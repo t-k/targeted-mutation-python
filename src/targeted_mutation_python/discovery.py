@@ -49,6 +49,68 @@ FLIP = {
     "is not": "is",
 }
 BOUNDARY = {"<": "<=", "<=": "<", ">": ">=", ">=": ">"}
+MIRROR = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
+
+def _needs_hex_int(value: int) -> bool:
+    try:
+        str(value)
+        return False
+    except ValueError:
+        return True
+
+
+def _replace_big_ints(
+    node: ast.AST, replacements: list[tuple[str, str]], prefix: str
+) -> ast.AST:
+    class Replacer(ast.NodeTransformer):
+        def visit_Constant(self, current: ast.Constant):
+            if type(current.value) is int and _needs_hex_int(current.value):
+                marker = f"{prefix}_{len(replacements)}__"
+                replacements.append((marker, hex(current.value)))
+                return ast.Name(id=marker, ctx=ast.Load())
+            return current
+
+    return Replacer().visit(copy.deepcopy(node))
+
+
+def _unique_prefix(node: ast.AST) -> str:
+    used = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            used.add(child.id)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            used.add(child.value)
+    prefix = "__tmt_bigint"
+    while any(prefix in item for item in used):
+        prefix += "_"
+    return prefix
+
+
+def safe_ast_dump(node: ast.AST) -> str:
+    try:
+        return ast.dump(node, include_attributes=False)
+    except ValueError:
+        replacements: list[tuple[str, str]] = []
+        sanitized = _replace_big_ints(node, replacements, _unique_prefix(node))
+        dumped = ast.dump(sanitized, include_attributes=False)
+        for marker, literal in replacements:
+            dumped = dumped.replace(
+                f"Name(id='{marker}', ctx=Load())", f"Constant(value={literal})"
+            )
+        return dumped
+
+
+def safe_unparse(node: ast.AST) -> str:
+    try:
+        return ast.unparse(node)
+    except ValueError:
+        replacements: list[tuple[str, str]] = []
+        sanitized = _replace_big_ints(node, replacements, _unique_prefix(node))
+        text = ast.unparse(sanitized)
+        for marker, literal in replacements:
+            text = text.replace(marker, literal)
+        return text
 BINARY = {
     ast.Add: (ast.Sub,),
     ast.Sub: (ast.Add,),
@@ -133,6 +195,7 @@ class Site:
     probe: bool
     full: bool
     condition: bool
+    while_condition: bool = False
 
     @property
     def expression(self) -> str:
@@ -192,8 +255,9 @@ def discover(source: Source, profile: str) -> list[Site]:
             and COMPARE[type(node.ops[0])] in ORDERED | {"==", "!="}
         )
         condition = (
-            isinstance(parent, (ast.If, ast.IfExp, ast.While)) and parent.test is node
+            isinstance(parent, (ast.If, ast.IfExp)) and parent.test is node
         )
+        while_condition = isinstance(parent, ast.While) and parent.test is node
         full = profile in {"full", "source-only"}
         selectable = probe or (
             full
@@ -211,6 +275,7 @@ def discover(source: Source, profile: str) -> list[Site]:
                 )
                 or (isinstance(parent, ast.Return) and parent.value is node)
                 or condition
+                or while_condition
             )
         )
         # Docstrings, annotations and f-string internals are not runtime mutation targets.
@@ -221,7 +286,7 @@ def discover(source: Source, profile: str) -> list[Site]:
                 node._tmt_return = True
             start, column = source.location(node.lineno, node.col_offset)
             end, end_column = source.location(node.end_lineno, node.end_col_offset)
-            key = (".".join(scope), ast.dump(node, include_attributes=False))
+            key = (".".join(scope), safe_ast_dump(node))
             instance = occurrences[key]
             occurrences[key] += 1
             site_id = stable_id(source.path, *key, str(instance))
@@ -248,6 +313,7 @@ def discover(source: Source, profile: str) -> list[Site]:
                     probe and profile != "source-only",
                     full,
                     condition,
+                    while_condition,
                 )
             )
         for name, value in ast.iter_fields(node):
@@ -281,15 +347,21 @@ def numeric_literal(node: ast.AST) -> int | float | None:
 
 
 def comparison_text(
-    node: ast.Compare, index: int, op: str, rhs: ast.expr | None = None
+    node: ast.Compare,
+    index: int,
+    op: str,
+    rhs: ast.expr | None = None,
+    lhs: ast.expr | None = None,
 ) -> str:
     amended = copy.copy(node)
     amended.ops = list(node.ops)
     amended.ops[index] = COMPARE_TYPES[op]()
+    if lhs is not None:
+        amended.left = lhs
     if rhs is not None:
         amended.comparators = list(node.comparators)
         amended.comparators[index] = rhs
-    return f"({ast.unparse(amended)})"
+    return f"({safe_unparse(amended)})"
 
 
 def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
@@ -325,13 +397,19 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
 
 
 def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Edit]:
+    lhs = site.node.left
     rhs = site.node.comparators[0]
-    constant = numeric_literal(rhs)
+    rhs_constant = numeric_literal(rhs)
+    lhs_constant = numeric_literal(lhs) if rhs_constant is None else None
+    shift_left = rhs_constant is None and lhs_constant is not None
+    constant = lhs_constant if shift_left else rhs_constant
+    eff_op = MIRROR[op] if shift_left else op
+    eff_obs = observation.mirror() if shift_left else observation
     origin = 0 if constant is None else constant
     if type(origin) is float:
-        bounds = float_interval(observation, op, origin)
+        bounds = float_interval(eff_obs, eff_op, origin)
     else:
-        bounds = interval(observation, op, origin)
+        bounds = interval(eff_obs, eff_op, origin)
     if bounds is None:
         return []
     edits = []
@@ -345,18 +423,22 @@ def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Ed
                 op=ast.Sub() if shift < 0 else ast.Add(),
                 right=ast.Constant(1),
             )
+            replacement = comparison_text(site.node, 0, op, rhs=amended)
+        elif shift_left:
+            replacement = comparison_text(site.node, 0, op, lhs=ast.Constant(candidate))
         else:
-            amended = ast.Constant(candidate)
+            replacement = comparison_text(site.node, 0, op, rhs=ast.Constant(candidate))
         edits.append(
             site.edit(
                 "comparison-margin" if constant is None else "comparison-threshold",
-                comparison_text(site.node, 0, op, amended),
+                replacement,
                 site_id=site.id,
                 old_op=op,
                 new_op=op,
                 shift=shift if type(origin) is int else 0,
+                shift_left=shift_left,
                 bounds=bounds,
-                missing=difference_input(op, origin, candidate),
+                missing=difference_input(eff_op, origin, candidate),
                 threshold=candidate if type(origin) is float else None,
             )
         )
@@ -368,8 +450,8 @@ def source_proposals(site: Site) -> list[Edit]:
     edits = []
 
     def add(rule: str, replacement: ast.expr) -> None:
-        if ast.dump(replacement) != ast.dump(node):
-            edits.append(site.edit(rule, f"({ast.unparse(replacement)})"))
+        if safe_ast_dump(replacement) != safe_ast_dump(node):
+            edits.append(site.edit(rule, f"({safe_unparse(replacement)})"))
 
     if isinstance(node, ast.BinOp):
         for op in BINARY.get(type(node.op), ()):
@@ -459,6 +541,8 @@ def source_proposals(site: Site) -> list[Edit]:
     if site.condition:
         for value in (True, False):
             add("condition-constant", ast.Constant(value))
+    elif site.while_condition:
+        add("condition-constant", ast.Constant(False))
     # Return-value candidates are restricted to actual return expressions.
     if getattr(node, "_tmt_return", False):
         for value in (None, True, False, 0):

@@ -126,7 +126,7 @@ SOURCE SURVIVOR src/shipping.py:5:29
 | **`WEAKENED TEST`** | `weakened-test` | With `--since REV`, conventional test files changed since `REV` let an unsuppressed mutation survive (or go unreached) that the restored `REV` tests killed on current production code. | Restore the lost assertion coverage from `REV` (or pass `--no-weakened-tests` when old tests no longer apply). |
 | **`KILLED`** | `killed` | A test that activated the mutation subsequently failed (included in JSON/JSONL; omitted from text and SARIF). | None—your suite caught the mutation. |
 | **`UNREACHED`** | `unreached` | No selected test executed the tracked edit (hidden in text unless `--show-unreached` is passed). | Add test coverage reaching that code path. |
-| **`ERROR` / `TIMEOUT` / `UNSTABLE` / `AUDIT DISAGREEMENT`** | `error`, `timeout`, `unstable`, `audit-disagreement` *(plus reserved `not-evaluated`, `witness-error`)* | Execution could not establish a sound verdict (e.g., unrelated test failure without activation, per-trial timeout, nondeterministic test inventory/failure on an unchanged comparison, or `--audit` mismatch). Increments `incomplete` and exits `3` even when inline-suppressed. | Fix test nondeterminism, raise `--timeout`, or inspect `detail`. |
+| **`ERROR` / `TIMEOUT` / `UNSTABLE` / `AUDIT DISAGREEMENT` / `WITNESS ERROR`** | `error`, `timeout`, `unstable`, `audit-disagreement`, `witness-error` *(plus reserved `not-evaluated`)* | Execution could not establish a sound verdict (e.g., unrelated test failure without activation, per-trial timeout, nondeterministic test inventory/failure on an unchanged comparison, `--audit` mismatch, or witness runner failure). Increments `incomplete` and exits `3` even when inline-suppressed, and is always shown in text and SARIF. | Fix test nondeterminism, raise `--timeout`, or inspect `detail`. |
 
 Each result carries an `evidence` tag (`[...]` in text):
 - `observed` — skipped under `--deterministic` because exact recorded operands prove identical comparison outcomes.
@@ -184,7 +184,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 | `boolean-operator` | `full`, `source-only` | `and` ↔ `or`. |
 | `boolean-operand` | `full`, `source-only` | Drops each individual operand in an `and` / `or` expression (`a and b` → `a`, `b`). |
 | `unary-operator` | `full`, `source-only` | Removes `not x` → `x` and `~x` → `x`; swaps unary `+x` ↔ `-x`. |
-| `condition-constant` | `full`, `source-only` | Replaces `if`, conditional expression (`a if cond else b`), and `while` conditions with `True` and `False`. |
+| `condition-constant` | `full`, `source-only` | Replaces `if` and conditional expression (`a if cond else b`) conditions with `True` and `False`, and `while` conditions with `False`. |
 | `integer-step` | `full`, `source-only` | Replaces `int` literals (excluding `bool`) with `n - 1` and `n + 1`. |
 | `float-step` | `full`, `source-only` | Replaces `float` literals with `x - 1.0` and `x + 1.0`. |
 | `boolean-literal` | `full`, `source-only` | Swaps `True` ↔ `False`. |
@@ -254,7 +254,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--test <SELECTOR>` | — | Pytest file path or node ID passed to baseline and mutation trials (repeatable; additional raw pytest flags follow `--`, while witness verification runs its own synthetic test file) |
 | `-j, --jobs <N>` | `1` | Concurrent mutation trial workers |
-| `--timeout <SECONDS>` | `30.0` | Timeout per pytest process execution |
+| `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest process execution |
 | `--runner <spawn\|forkserver>` | `spawn` | Trial process backend (`forkserver` is experimental and supported on Linux only) |
 | `--deterministic` | `false` | Enable observation-based replay pruning for equivalent comparisons and in-memory import overlays |
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |

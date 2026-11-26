@@ -6,12 +6,15 @@ import ast
 from pathlib import PurePosixPath
 
 from .discovery import load_source, numeric_literal
-from .model import OPERATORS, number_text
+from .model import OPERATORS
 
 
 def literal(value):
     if type(value) is int:
-        return number_text(value)
+        try:
+            return str(value)
+        except ValueError:
+            return hex(value)
     return repr(value)
 
 
@@ -44,25 +47,37 @@ def suggestion(root, result):
         comparison = body[0].value
         if not isinstance(comparison, ast.Compare) or comparison.lineno != edit.line:
             continue
-        if len(comparison.comparators) != 1 or not isinstance(
-            comparison.left, ast.Name
-        ):
+        if len(comparison.comparators) != 1:
+            continue
+        lhs = comparison.left
+        rhs = comparison.comparators[0]
+        if not (isinstance(lhs, ast.Name) or isinstance(rhs, ast.Name)):
             continue
         args = function.args
         if args.kwonlyargs or args.vararg or args.kwarg:
             continue
-        rhs = comparison.comparators[0]
         observed = result.observed_operands
         if observed:
             left, right, _ = observed
         elif edit.missing is not None:
             if edit.rule == "comparison-threshold":
-                left, right = edit.missing, numeric_literal(rhs)
+                if numeric_literal(rhs) is not None:
+                    left, right = edit.missing, numeric_literal(rhs)
+                else:
+                    left, right = numeric_literal(lhs), edit.missing
             else:
                 left, right = edit.missing, 0
         else:
             continue
-        parameters = {comparison.left.id: left}
+        parameters = {}
+        if isinstance(lhs, ast.Name):
+            parameters[lhs.id] = left
+        elif numeric_literal(lhs) != left and not (
+            isinstance(lhs, ast.Constant)
+            and type(lhs.value) is type(left)
+            and lhs.value == left
+        ):
+            continue
         if isinstance(rhs, ast.Name):
             if rhs.id in parameters and parameters[rhs.id] != right:
                 continue
@@ -77,10 +92,16 @@ def suggestion(root, result):
         if set(named) != set(parameters) or None in parameters.values():
             continue
         expected = OPERATORS[edit.old_op](left, right)
-        boundary = edit.threshold if edit.threshold is not None else right
-        if edit.shift:
-            boundary += edit.shift
-        mutated = OPERATORS[edit.new_op](left, boundary)
+        if isinstance(rhs, ast.Name) and not isinstance(lhs, ast.Name):
+            boundary = edit.threshold if edit.threshold is not None else left
+            if edit.shift:
+                boundary += edit.shift
+            mutated = OPERATORS[edit.new_op](boundary, right)
+        else:
+            boundary = edit.threshold if edit.threshold is not None else right
+            if edit.shift:
+                boundary += edit.shift
+            mutated = OPERATORS[edit.new_op](left, boundary)
         if expected == mutated:
             continue
         values = ", ".join(literal(parameters[name]) for name in named)
@@ -105,15 +126,32 @@ def verify(runner, result, witness):
     extra = (name, text)
     arguments = (name, "-o", "addopts=", "--tb=short")
     original = runner.execute(extra_file=extra, args=arguments)
-    if not original.passed or len(original.started) != 1:
+    if original.timed_out or original.code not in (0, 1):
+        return {
+            **witness,
+            "status": "error",
+            "detail": original.detail or "witness original run did not complete",
+        }
+    if (
+        not original.passed
+        or len(original.started) != 1
+        or original.called_outcome(original.started[0]) != "passed"
+    ):
         return {**witness, "status": "unverified"}
     mutant = runner.execute(
         "physical", edit=result.edit, extra_file=extra, args=arguments
     )
+    if mutant.timed_out or mutant.code not in (0, 1):
+        return {
+            **witness,
+            "status": "error",
+            "detail": mutant.detail or "witness mutant run did not complete",
+        }
     if (
         mutant.code != 1
         or mutant.collected != original.collected
         or mutant.started != original.started
+        or mutant.called_outcome(original.started[0]) != "failed"
         or not mutant.failure_after_activation
         or f"AssertionError: {marker}" not in mutant.detail
     ):

@@ -79,7 +79,13 @@ def analysis_parser():
         default="spawn",
         help="trial process runner (forkserver is experimental and Linux-only)",
     )
-    parser.add_argument("--timeout", type=float, default=30.0, metavar="SECONDS")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="per-trial timeout in seconds (default: adaptive 5s + 5x baseline)",
+    )
     parser.add_argument(
         "--deterministic",
         action="store_true",
@@ -161,7 +167,10 @@ def run_analyze(arguments):
         parser.error("--root must be a directory")
     if options.runner == "forkserver" and not forkserver_supported():
         parser.error("--runner forkserver is supported on Linux only")
-    if options.jobs < 1 or not math.isfinite(options.timeout) or options.timeout <= 0:
+    if options.jobs < 1 or (
+        options.timeout is not None
+        and (not math.isfinite(options.timeout) or options.timeout <= 0)
+    ):
         parser.error("--jobs and --timeout must be positive")
     if options.undo_changes and not options.since:
         parser.error("--undo-changes requires --since")

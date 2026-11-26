@@ -23,7 +23,7 @@ Fallback ==
 
 Ready ==
     /\ state = "waiting" /\ exited
-    /\ state' = "reaped" /\ result' = "exit"
+    /\ state' = "cleaning" /\ result' = "exit"
     /\ UNCHANGED <<backend, exited, cancelled>>
 
 Deadline ==
@@ -37,25 +37,30 @@ Cancel ==
     /\ cancelled' = TRUE
     /\ UNCHANGED <<backend, exited>>
 
-ReapStopped ==
+StopGroup ==
     /\ state = "stopping" /\ exited
-    /\ state' = "reaped"
+    /\ state' = "cleaning"
     /\ UNCHANGED <<backend, exited, result, cancelled>>
 
 CleanGroup ==
+    /\ state = "cleaning"
+    /\ state' = "reaped"
+    /\ UNCHANGED <<backend, exited, result, cancelled>>
+
+Finish ==
     /\ state = "reaped"
     /\ state' = "finished"
     /\ UNCHANGED <<backend, exited, result, cancelled>>
 
 Next ==
-    \/ Exit \/ Fallback \/ Ready \/ Deadline \/ Cancel \/ ReapStopped \/ CleanGroup
+    \/ Exit \/ Fallback \/ Ready \/ Deadline \/ Cancel \/ StopGroup \/ CleanGroup \/ Finish
     \/ state = "finished" /\ UNCHANGED Vars
 
 Spec == Init /\ [][Next]_Vars
 
 ReapedBeforeFinish == state \in {"reaped", "finished"} => exited
-SuccessUsesExit == result = "exit" => exited /\ state \in {"reaped", "finished"}
+SuccessUsesExit == result = "exit" => exited /\ state \in {"cleaning", "reaped", "finished"}
 NoExitAfterCancel == cancelled => result = "cancel"
 NoUnownedTimeout ==
-    result = "timeout" => state \in {"stopping", "reaped", "finished"}
+    result = "timeout" => state \in {"stopping", "cleaning", "reaped", "finished"}
 =============================================================================

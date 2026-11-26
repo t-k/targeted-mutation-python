@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 
+from .checkpoint import VOLATILE_ENV
 from .discovery import load_source
 from .forkserver import ForkServer, ForkServers, suite_import_roots
 from .model import Edit, Observation
@@ -79,6 +80,35 @@ class Trial:
             == Counter(node for node, phase, _ in self.outcomes if phase == "setup")
         )
 
+    def called_outcome(self, nodeid: str) -> str | None:
+        return next(
+            (
+                outcome
+                for node, phase, outcome in self.outcomes
+                if node == nodeid and phase == "call"
+            ),
+            None,
+        )
+
+
+def _remap_test_args(
+    args: tuple[str, ...], original_root: Path, snapshot_project: Path
+) -> list[str]:
+    original = original_root.resolve()
+    remapped = []
+    for arg in args:
+        head, sep, tail = arg.partition("::")
+        if head and os.path.isabs(head) and not head.startswith("-"):
+            candidate = Path(head).resolve()
+            if candidate.is_relative_to(original):
+                rel = candidate.relative_to(original)
+                remapped.append(f"{snapshot_project / rel}{sep}{tail}")
+                continue
+            if candidate.exists() or sep:
+                raise ValueError(f"pytest selector points outside project: {arg}")
+        remapped.append(arg)
+    return remapped
+
 
 def warm_matches(cold: Trial, warm: Trial) -> bool:
     return (
@@ -137,6 +167,23 @@ def _event_wait(pid: int, timeout: float) -> bool | None:
     return None
 
 
+def _wait_exited_nowait(pid: int, timeout: float) -> bool:
+    """Wait until pid exits without reaping it (keeps PID owned for killpg)."""
+    if timeout <= 0:
+        return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+    deadline = monotonic() + timeout
+    if _event_wait(pid, timeout) is True:
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return True
+    while True:
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return True
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        select.select([], [], [], min(0.02, remaining))
+
+
 def wait_for_exit(process: subprocess.Popen, timeout: float) -> int:
     if process.returncode is not None:
         return process.returncode
@@ -168,7 +215,9 @@ class Runner:
     def enable_forkserver(self, baseline, observations):
         if baseline.startup_hooks:
             return "custom Python startup hooks"
-        environment = os.environ.copy()
+        environment = {
+            k: v for k, v in os.environ.items() if k not in VOLATILE_ENV
+        }
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         entry = Path(__file__).with_name("__init__.py").resolve()
         self.forkservers = ForkServers(
@@ -193,67 +242,87 @@ class Runner:
             )
         return None
 
-    def _run_forked(self, project, request, response, log):
-        with self.forkservers.lane() as server:
-            server.prepare(project, request, response, log)
+    def _run_forked(self, sandbox, project, request, response, log):
+        dispatched = False
+        try:
+            with self.forkservers.lane() as server:
+                server.prepare(project, request, response, log)
+                try:
+                    with self.lock:
+                        if self.cancelled:
+                            raise OSError("cancelled before worker execution")
+                        self.active_forkservers.add(server)
+                        server.go()
+                        dispatched = True
+                        self.forkserver_runs += 1
+                    try:
+                        return server.wait(self.timeout), False
+                    except TimeoutError:
+                        server.timeout()
+                        return server.wait(2), True
+                finally:
+                    with self.lock:
+                        self.active_forkservers.discard(server)
+        except (OSError, ValueError):
+            if dispatched:
+                raise
+            return self._run_spawned(sandbox, project, request, response, log)
+
+    def _run_spawned(self, sandbox, project, request, response, log):
+        environment = {
+            k: v for k, v in os.environ.items() if k not in VOLATILE_ENV
+        }
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
+        entry = Path(__file__).with_name("__init__.py").resolve()
+        process = None
+        timed_out = False
+        with log.open("wb") as stream:
             try:
                 with self.lock:
                     if self.cancelled:
                         raise OSError("cancelled before worker execution")
-                    self.active_forkservers.add(server)
-                    server.go()
-                    self.forkserver_runs += 1
-                try:
-                    return server.wait(self.timeout), False
-                except TimeoutError:
-                    server.timeout()
-                    return server.wait(2), True
+                    process = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-c",
+                            LAUNCH,
+                            str(entry),
+                            str(request),
+                            str(response),
+                        ],
+                        cwd=project,
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    self.running.add(process.pid)
+                if hasattr(os, "waitid"):
+                    if not _wait_exited_nowait(process.pid, self.timeout):
+                        timed_out = True
+                        signal_group(process.pid, signal.SIGTERM)
+                        if not _wait_exited_nowait(process.pid, 0.4):
+                            signal_group(process.pid, signal.SIGKILL)
+                else:
+                    try:
+                        wait_for_exit(process, self.timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        signal_group(process.pid, signal.SIGTERM)
+                        try:
+                            wait_for_exit(process, 0.4)
+                        except subprocess.TimeoutExpired:
+                            signal_group(process.pid, signal.SIGKILL)
+                            process.wait()
             finally:
-                with self.lock:
-                    self.active_forkservers.discard(server)
-
-    def _run_spawned(self, sandbox, project, request, response, log):
-        environment = os.environ.copy()
-        environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
-        entry = Path(__file__).with_name("__init__.py").resolve()
-        with log.open("wb") as stream:
-            with self.lock:
-                if self.cancelled:
-                    raise OSError("cancelled before worker execution")
-                process = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-c",
-                        LAUNCH,
-                        str(entry),
-                        str(request),
-                        str(response),
-                    ],
-                    cwd=project,
-                    env=environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stream,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                self.running.add(process.pid)
-            timed_out = False
-            try:
-                wait_for_exit(process, self.timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                signal_group(process.pid, signal.SIGTERM)
-                try:
-                    wait_for_exit(process, 0.4)
-                except subprocess.TimeoutExpired:
+                if process is not None:
+                    with self.lock:
+                        self.running.discard(process.pid)
                     signal_group(process.pid, signal.SIGKILL)
-                    process.wait()
-            finally:
-                signal_group(process.pid, signal.SIGKILL)
-                process.wait()
-                with self.lock:
-                    self.running.discard(process.pid)
+                    if process.returncode is None:
+                        process.wait()
         return process.returncode, timed_out
 
     def cancel(self):
@@ -306,6 +375,11 @@ class Runner:
                     if edit
                     else None
                 )
+                effective_args = _remap_test_args(
+                    tuple(self.args if args is None else args),
+                    self.workspace.root,
+                    project,
+                )
                 request.write_text(
                     json.dumps(
                         {
@@ -313,13 +387,13 @@ class Runner:
                             "observations": observations or {},
                             "edit": data,
                             "route": route,
-                            "args": self.args if args is None else args,
+                            "args": effective_args,
                         }
                     )
                 )
                 if forked:
                     status, timed_out = self._run_forked(
-                        project, request, response, log
+                        sandbox, project, request, response, log
                     )
                 else:
                     status, timed_out = self._run_spawned(

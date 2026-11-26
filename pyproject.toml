@@ -15,8 +15,17 @@ classifiers = [
     "Environment :: Console",
     "Operating System :: POSIX",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
 ]
+
+[project.urls]
+Homepage = "https://github.com/t-k/targeted-mutation-python"
+Repository = "https://github.com/t-k/targeted-mutation-python"
+Issues = "https://github.com/t-k/targeted-mutation-python/issues"
 
 [project.scripts]
 targeted-mutation-python = "targeted_mutation_python.cli:main"
@@ -27,6 +36,7 @@ packages = ["src/targeted_mutation_python"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "tests"]
 
 [tool.ruff]
 target-version = "py311"

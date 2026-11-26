@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 import hashlib
 import importlib.metadata
 import json
@@ -10,6 +13,48 @@ import os
 import stat
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from .scope import OMIT
+
+VOLATILE_ENV = frozenset(
+    {
+        "SHLVL",
+        "OLDPWD",
+        "_",
+        "TERM_SESSION_ID",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "TMUX",
+        "TMUX_PANE",
+        "ITERM_SESSION_ID",
+    }
+)
+
+
+def _editable_roots(project_root: Path) -> list[Path]:
+    roots = []
+    resolved_project = project_root.resolve()
+    for dist in importlib.metadata.distributions():
+        raw = dist.read_text("direct_url.json")
+        if not raw:
+            continue
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            continue
+        if not info.get("dir_info", {}).get("editable"):
+            continue
+        url = info.get("url", "")
+        if not url.startswith("file://"):
+            continue
+        target = Path(unquote(urlparse(url).path)).resolve()
+        if target.is_dir() and not target.is_relative_to(resolved_project):
+            roots.append(target)
+    return sorted(set(roots))
 
 
 def identity(root, configuration, edits):
@@ -37,7 +82,10 @@ def identity(root, configuration, edits):
         return content.digest()
 
     text(json.dumps(configuration, sort_keys=True))
-    text(json.dumps(sorted(os.environ.items())))
+    stable_env = sorted(
+        (key, value) for key, value in os.environ.items() if key not in VOLATILE_ENV
+    )
+    text(json.dumps(stable_env))
     text(sys.version)
     text(sys.executable)
     file(Path(sys.executable).resolve())
@@ -45,6 +93,17 @@ def identity(root, configuration, edits):
         (dist.name, dist.version) for dist in importlib.metadata.distributions()
     )
     text(json.dumps(distributions))
+    for editable in _editable_roots(root):
+        text(f"editable:{editable}")
+        for directory, dirs, files in os.walk(editable):
+            dirs[:] = sorted(
+                d for d in dirs if d not in OMIT and not d.startswith(".")
+            )
+            for name in sorted(files):
+                if name.endswith(".py"):
+                    source = Path(directory, name)
+                    text(source.relative_to(editable).as_posix())
+                    file(source)
     for engine in sorted(Path(__file__).parent.glob("*.py")):
         text(engine.name)
         file(engine)

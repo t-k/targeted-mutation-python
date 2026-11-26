@@ -30,10 +30,15 @@ def pack(value):
 class Taps:
     def __init__(self):
         self.pending = {}
+        self.pending_by_site = {}
         self.observations = {}
         self.active = False
         self.instrumented_codes = weakref.WeakValueDictionary()
         self.activated_tests = set()
+        self.activated_scopes = set()
+        self.activated_globally = False
+        self.current_test = None
+        self.active_fixture_scope = None
         self.phase = contextvars.ContextVar("phase", default=None)
         self.context = contextvars.ContextVar("test", default=None)
         self.lock = threading.Lock()
@@ -43,8 +48,8 @@ class Taps:
             obs = self.observations.get(site)
             if obs is None:
                 obs = self.observations[site] = Observation()
-            if len(self.pending) < 4096 and is_observable_type(type(value)):
-                obs.add(value, literal, self.context.get())
+            if is_observable_type(type(value)):
+                obs.add(value, literal, self.context.get() or self.current_test)
             else:
                 obs.unknown = True
         return value
@@ -55,12 +60,18 @@ class Taps:
             obs = self.observations.get(site)
             if obs is None:
                 obs = self.observations[site] = Observation()
-            if key in self.pending or len(self.pending) >= 4096:
+            count = self.pending_by_site.get(site, 0)
+            if key in self.pending or count >= 256:
                 obs.unknown = True
-            if len(self.pending) < 4096:
+            if count < 256:
                 if is_observable_type(type(value)):
+                    if key not in self.pending:
+                        self.pending_by_site[site] = count + 1
                     self.pending[key] = value
                 else:
+                    if key in self.pending:
+                        del self.pending[key]
+                        self.pending_by_site[site] = max(0, count - 1)
                     obs.unknown = True
         return value
 
@@ -69,37 +80,68 @@ class Taps:
         with self.lock:
             obs = self.observations[site]
             if key in self.pending:
-                obs.add(self.pending.pop(key), value, self.context.get())
+                left_value = self.pending.pop(key)
+                self.pending_by_site[site] = max(
+                    0, self.pending_by_site.get(site, 1) - 1
+                )
+                obs.add(left_value, value, self.context.get() or self.current_test)
             else:
                 obs.unknown = True
         return value
 
     def hit(self):
-        self.active = True
-        node = self.context.get()
-        if node is not None:
-            self.activated_tests.add((node, self.phase.get()))
+        with self.lock:
+            self.active = True
+            node = self.context.get() or self.current_test
+            if self.active_fixture_scope is not None:
+                self.activated_scopes.add(self.active_fixture_scope)
+            if node is not None:
+                self.activated_tests.add((node, self.phase.get()))
+            else:
+                self.activated_globally = True
+
+    def is_activated_for(self, nodeid: str) -> bool:
+        with self.lock:
+            if self.activated_globally:
+                return True
+            if any(node == nodeid for node, _ in self.activated_tests):
+                return True
+            for scope_kind, scope_id in self.activated_scopes:
+                if scope_kind == "session":
+                    return True
+                if scope_kind == "module" and nodeid.startswith(scope_id + "::"):
+                    return True
+                if scope_kind == "class" and nodeid.startswith(scope_id + "::"):
+                    return True
+                if scope_kind == "package" and (
+                    not scope_id or nodeid.startswith(scope_id + "/")
+                ):
+                    return True
+            return False
 
     def output(self):
-        for _, site in self.pending:
-            self.observations[site].unknown = True
-        return {
-            key: {
-                "hits": obs.hits,
-                "unknown": obs.unknown,
-                "integers": obs.integers,
-                "floats": obs.floats,
-                "float_below": obs.float_below,
-                "float_above": obs.float_above,
-                "nearest_below": pack(obs.nearest_below),
-                "nearest_above": pack(obs.nearest_above),
-                "samples": {
-                    rel: [pack(a), pack(b), test]
-                    for rel, (a, b, test) in obs.samples.items()
-                },
+        with self.lock:
+            for _, site in self.pending:
+                self.observations[site].unknown = True
+            return {
+                key: {
+                    "hits": obs.hits,
+                    "unknown": obs.unknown,
+                    "integers": obs.integers,
+                    "floats": obs.floats,
+                    "float_below": obs.float_below,
+                    "float_above": obs.float_above,
+                    "float_right_below": obs.float_right_below,
+                    "float_right_above": obs.float_right_above,
+                    "nearest_below": pack(obs.nearest_below),
+                    "nearest_above": pack(obs.nearest_above),
+                    "samples": {
+                        rel: [pack(a), pack(b), test]
+                        for rel, (a, b, test) in obs.samples.items()
+                    },
+                }
+                for key, obs in self.observations.items()
             }
-            for key, obs in self.observations.items()
-        }
 
 
 def project_location(node):
@@ -186,16 +228,33 @@ def expression_span(edit, source):
 
 
 def physical_tracer(root, edit, taps):
-    path = root / edit["path"]
+    path = (root / edit["path"]).resolve()
     filename = str(path)
     start = edit["line"]
     end = start + edit["replacement"].count("\n")
+    is_deletion = (not edit["is_expression"]) and edit["replacement"] == ""
     target = (
         expression_span(edit, load_source(path, root))
         if edit["is_expression"]
         else None
     )
     cache = {}
+    filename_cache = {}
+
+    def matches_file(co_filename):
+        matched = filename_cache.get(co_filename)
+        if matched is None:
+            if co_filename == filename:
+                matched = True
+            elif co_filename.startswith("<"):
+                matched = False
+            else:
+                try:
+                    matched = os.path.realpath(os.path.abspath(co_filename)) == filename
+                except OSError:
+                    matched = False
+            filename_cache[co_filename] = matched
+        return matched
 
     def offsets(code):
         if code not in cache:
@@ -213,7 +272,10 @@ def physical_tracer(root, edit, taps):
 
     def trace(frame, event, arg):
         if event == "call":
-            if frame.f_code.co_filename != filename:
+            if not matches_file(frame.f_code.co_filename):
+                return None
+            if is_deletion:
+                taps.hit()
                 return None
             if target is not None:
                 if not offsets(frame.f_code):
@@ -240,6 +302,59 @@ def physical_tracer(root, edit, taps):
 
         return walk(compile(path.read_bytes(), filename, "exec", dont_inherit=True))
 
+    def install_monitoring():
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is None:
+            return None
+        tool_id = next(
+            (slot for slot in (4, 3, 2, 1, 0) if monitoring.get_tool(slot) is None),
+            None,
+        )
+        if tool_id is None:
+            return None
+        events = monitoring.events
+        monitoring.use_tool_id(tool_id, "targeted-mutation-python")
+
+        def on_start(code, _offset):
+            if not matches_file(code.co_filename):
+                return monitoring.DISABLE
+            if is_deletion:
+                taps.hit()
+                return None
+            if target is not None:
+                if not offsets(code):
+                    return monitoring.DISABLE
+                monitoring.set_local_events(tool_id, code, events.INSTRUCTION)
+                return monitoring.DISABLE
+            monitoring.set_local_events(tool_id, code, events.LINE)
+            return monitoring.DISABLE
+
+        def on_instruction(code, offset):
+            if offset in cache.get(code, ()):
+                taps.hit()
+
+        def on_line(_code, lineno):
+            if start <= lineno <= end:
+                taps.hit()
+
+        monitoring.register_callback(tool_id, events.PY_START, on_start)
+        if target is not None:
+            monitoring.register_callback(tool_id, events.INSTRUCTION, on_instruction)
+        elif not is_deletion:
+            monitoring.register_callback(tool_id, events.LINE, on_line)
+        monitoring.set_events(tool_id, events.PY_START)
+
+        def is_active():
+            return monitoring.get_tool(tool_id) == "targeted-mutation-python"
+
+        def cleanup():
+            if monitoring.get_tool(tool_id) == "targeted-mutation-python":
+                monitoring.set_events(tool_id, 0)
+                monitoring.free_tool_id(tool_id)
+
+        return is_active, cleanup
+
+    trace.install_monitoring = install_monitoring
     return trace, has_position
 
 
@@ -345,18 +460,24 @@ def main():
 
     spawned = False
     bypassed = False
-    observed_paths = {str(root / name) for name in observations}
+    observed_paths = {str((root / name).resolve()) for name in observations}
     if request["route"] == "overlay":
-        observed_paths.add(str(root / edit["path"]))
+        observed_paths.add(str((root / edit["path"]).resolve()))
 
     def audit(event, args):
         nonlocal spawned, bypassed
         if event == "exec" and observed_paths:
             code = args[0]
-            if (
-                code.co_filename in observed_paths
-                and taps.instrumented_codes.get(id(code)) is not code
-            ):
+            co_name = code.co_filename
+            matched = co_name in observed_paths
+            if not matched and isinstance(co_name, str) and not co_name.startswith("<"):
+                try:
+                    matched = (
+                        os.path.realpath(os.path.abspath(co_name)) in observed_paths
+                    )
+                except OSError:
+                    matched = False
+            if matched and taps.instrumented_codes.get(id(code)) is not code:
                 bypassed = True
         if event in {
             "subprocess.Popen",
@@ -373,12 +494,17 @@ def main():
     import pytest
 
     trace, has_position = None, None
+    monitor_check, monitor_cleanup = None, None
     if request["route"] == "physical" and edit:
         trace, has_position = physical_tracer(root, edit, taps)
-        threading.settrace(trace)
-        # CPython 3.12 selects opcode tracing at installation time.
-        sys._getframe().f_trace_opcodes = True
-        sys.settrace(trace)
+        installed = trace.install_monitoring()
+        if installed is not None:
+            monitor_check, monitor_cleanup = installed
+        else:
+            threading.settrace(trace)
+            if sys.version_info < (3, 13):
+                sys._getframe().f_trace_opcodes = True
+            sys.settrace(trace)
 
     class Plugin:
         def __init__(self):
@@ -392,14 +518,35 @@ def main():
             self.collected = [item.nodeid for item in session.items]
 
         @pytest.hookimpl(wrapper=True)
-        def pytest_runtest_protocol(self, item, nextitem):
-            self.started.append(item.nodeid)
-            if trace is not None and sys.gettrace() is not trace:
-                self.tracing_lost = True
-            token = taps.context.set(item.nodeid)
+        def pytest_fixture_setup(self, fixturedef, request):
+            scope = fixturedef.scope
+            previous = taps.active_fixture_scope
+            if scope != "function":
+                nodeid = getattr(request.node, "nodeid", "")
+                if scope == "package":
+                    scope_id = nodeid.rsplit("/", 1)[0] if "/" in nodeid else ""
+                else:
+                    scope_id = nodeid
+                taps.active_fixture_scope = (scope, scope_id)
             try:
                 return (yield)
             finally:
+                taps.active_fixture_scope = previous
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_protocol(self, item, nextitem):
+            self.started.append(item.nodeid)
+            if monitor_check is not None:
+                if not monitor_check():
+                    self.tracing_lost = True
+            elif trace is not None and sys.gettrace() is not trace:
+                self.tracing_lost = True
+            token = taps.context.set(item.nodeid)
+            taps.current_test = item.nodeid
+            try:
+                return (yield)
+            finally:
+                taps.current_test = None
                 taps.context.reset(token)
 
         @pytest.hookimpl(wrapper=True)
@@ -428,13 +575,15 @@ def main():
 
         def pytest_runtest_logreport(self, report):
             self.outcomes.append([report.nodeid, report.when, report.outcome])
-            if report.failed and any(
-                node == report.nodeid for node, _ in taps.activated_tests
-            ):
+            if report.failed and taps.is_activated_for(report.nodeid):
                 self.failure_after_activation = True
 
     plugin = Plugin()
-    status = pytest.main(["-q", *request["args"]], plugins=[plugin])
+    try:
+        status = pytest.main(["-q", *request["args"]], plugins=[plugin])
+    finally:
+        if monitor_cleanup is not None:
+            monitor_cleanup()
     outside = []
     original = Path(request["original"])
     prefix = Path(sys.prefix)

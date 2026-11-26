@@ -102,7 +102,9 @@ def sarif(report, root):
     entries = []
     files = {}
     for result in report.results:
-        if result.status not in GAPS | INCOMPLETE or result.suppression:
+        if result.status not in GAPS | INCOMPLETE:
+            continue
+        if result.suppression and result.status not in INCOMPLETE:
             continue
         edit = result.edit
         rules.setdefault(edit.rule, {"id": edit.rule, "name": edit.rule})
@@ -201,7 +203,9 @@ def render(report, format, root, show_unreached=False):
             | {"listed"}
             | ({"unreached"} if show_unreached else set())
         )
-        if result.status not in shown or result.suppression:
+        if result.status not in shown:
+            continue
+        if result.suppression and result.status not in INCOMPLETE:
             continue
         edit = result.edit
         label = result.status.upper().replace("-", " ")
