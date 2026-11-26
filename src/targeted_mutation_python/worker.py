@@ -436,7 +436,7 @@ def physical_tracer(root, edit, taps):
     def offsets(code):
         if code not in cache:
             first, last = target[:2], target[2:]
-            cache[code] = {
+            matched = {
                 ins.offset
                 for ins in dis.get_instructions(code)
                 if ins.opname not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}
@@ -445,6 +445,19 @@ def physical_tracer(root, edit, taps):
                 and first <= (ins.positions.lineno, ins.positions.col_offset)
                 and (ins.positions.end_lineno, ins.positions.end_col_offset) <= last
             }
+            if not matched:
+                # CPython 3.11 folds constant `if`/`while` conditions into a NOP
+                # whose source span encloses the folded condition expression.
+                matched = {
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname == "NOP"
+                    and ins.positions.lineno is not None
+                    and ins.positions.col_offset is not None
+                    and (ins.positions.lineno, ins.positions.col_offset) <= first
+                    and last <= (ins.positions.end_lineno, ins.positions.end_col_offset)
+                }
+            cache[code] = matched
         return cache[code]
 
     def trace(frame, event, arg):

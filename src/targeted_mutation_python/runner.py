@@ -131,6 +131,10 @@ def signal_group(pid: int, sig: signal.Signals) -> None:
         os.killpg(pid, sig)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # macOS can return EPERM when signaling an already-exited session leader.
+        if sys.platform != "darwin":
+            raise
     except OSError as error:
         if error.errno != errno.ESRCH:
             raise
@@ -234,7 +238,11 @@ class Runner:
                 suite_import_roots(self.workspace.root, baseline.collected),
             )
         )
-        warm = self.execute(observations=observations, use_forkserver=True)
+        warm = self.execute(
+            observations=observations,
+            use_forkserver=True,
+            forkserver_fallback=False,
+        )
         self.forkserver_runs = 0
         if not warm_matches(baseline, warm):
             self.close()
@@ -245,7 +253,9 @@ class Runner:
             )
         return None
 
-    def _run_forked(self, sandbox, project, request, response, log):
+    def _run_forked(
+        self, sandbox, project, request, response, log, *, allow_fallback=True
+    ):
         dispatched = False
         try:
             with self.forkservers.lane() as server:
@@ -267,7 +277,7 @@ class Runner:
                     with self.lock:
                         self.active_forkservers.discard(server)
         except (OSError, ValueError):
-            if dispatched:
+            if dispatched or not allow_fallback:
                 raise
             return self._run_spawned(sandbox, project, request, response, log)
 
@@ -345,6 +355,7 @@ class Runner:
         override_file=None,
         args=None,
         use_forkserver=True,
+        forkserver_fallback=True,
         coverage_paths=None,
     ):
         forked = self.forkservers is not None and use_forkserver
@@ -408,7 +419,12 @@ class Runner:
                 )
                 if forked:
                     status, timed_out = self._run_forked(
-                        sandbox, project, request, response, log
+                        sandbox,
+                        project,
+                        request,
+                        response,
+                        log,
+                        allow_fallback=forkserver_fallback,
                     )
                 else:
                     status, timed_out = self._run_spawned(
