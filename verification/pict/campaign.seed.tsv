@@ -1,0 +1,6 @@
+Route	Observation	Run	Deterministic	Activation
+probe	changed	passed	no	yes
+probe	same	skipped	yes	no
+probe	same	passed	no	yes
+source	unknown	failed	no	yes
+probe	changed	failed	no	no

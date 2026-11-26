@@ -1,0 +1,164 @@
+"""Run pytest in independent process groups with a structured worker protocol."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .discovery import load_source
+from .model import Edit, Observation
+from .workspace import Workspace
+
+LAUNCH = """
+import importlib.util
+import sys
+from pathlib import Path
+entry = Path(sys.argv.pop(1))
+spec = importlib.util.spec_from_file_location(
+    '_targeted_mutation_worker', entry, submodule_search_locations=[str(entry.parent)]
+)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+from _targeted_mutation_worker.worker import main
+main()
+"""
+
+
+def unpack(value):
+    kind, payload = value
+    if kind == "int":
+        return int(payload, 16)
+    if kind == "bytes":
+        return bytes.fromhex(payload)
+    return payload
+
+
+@dataclass
+class Trial:
+    code: int | None = None
+    collected: tuple[str, ...] = ()
+    started: tuple[str, ...] = ()
+    outcomes: tuple[tuple[str, ...], ...] = ()
+    active: bool = False
+    failure_after_activation: bool = False
+    detail: str = ""
+    timed_out: bool = False
+    observations: dict[str, Observation] = field(default_factory=dict)
+
+    @property
+    def signature(self):
+        return self.collected, self.started, self.outcomes
+
+    @property
+    def passed(self):
+        return self.code == 0 and bool(self.collected) and self.started == self.collected
+
+
+def signal_group(pid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ESRCH:
+            raise
+
+
+class Runner:
+    def __init__(self, workspace: Workspace, timeout: float, args: tuple[str, ...]):
+        self.workspace = workspace
+        self.timeout = timeout
+        self.args = args
+        self.running = set()
+        self.lock = threading.Lock()
+        self.cancelled = False
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            for pid in self.running:
+                signal_group(pid, signal.SIGTERM)
+
+    def execute(self, route="baseline", observations=None, edit: Edit | None = None,
+                extra_file=None, args=None):
+        try:
+            with self.workspace.trial() as (sandbox, project):
+                source_path = project / edit.path if edit else None
+                if route == "physical" and edit:
+                    source = load_source(source_path, project)
+                    edited = edit.apply(source.text)
+                    compile(edited, str(source_path), "exec", dont_inherit=True)
+                    source_path.write_bytes(edited.encode(source.encoding))
+                if extra_file:
+                    path, text = extra_file
+                    (project / path).write_text(text, encoding="utf-8")
+                request = sandbox / "request.json"
+                response = sandbox / "response.json"
+                log = sandbox / "pytest.log"
+                data = {name: getattr(edit, name) for name in (
+                    "path", "start", "end", "expression", "replacement", "line", "column",
+                    "is_expression",
+                )} if edit else None
+                request.write_text(json.dumps({"original": str(self.workspace.root),
+                                               "observations": observations or {}, "edit": data,
+                                               "route": route, "args": self.args if args is None else args}))
+                environment = os.environ.copy()
+                environment["PYTHONDONTWRITEBYTECODE"] = "1"
+                environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
+                entry = Path(__file__).with_name("__init__.py").resolve()
+                with log.open("wb") as stream:
+                    with self.lock:
+                        if self.cancelled:
+                            return Trial(detail="cancelled")
+                        process = subprocess.Popen(
+                            [sys.executable, "-c", LAUNCH, str(entry), str(request), str(response)],
+                            cwd=project, env=environment, stdin=subprocess.DEVNULL, stdout=stream,
+                            stderr=subprocess.STDOUT, start_new_session=True,
+                        )
+                        self.running.add(process.pid)
+                    timed_out = False
+                    try:
+                        process.wait(timeout=self.timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        signal_group(process.pid, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=0.4)
+                        except subprocess.TimeoutExpired:
+                            signal_group(process.pid, signal.SIGKILL)
+                            process.wait()
+                    finally:
+                        signal_group(process.pid, signal.SIGKILL)
+                        process.wait()
+                        with self.lock:
+                            self.running.discard(process.pid)
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 6000))
+                    detail = stream.read().decode(errors="replace").strip()
+                if timed_out:
+                    return Trial(detail=detail or "pytest timed out", timed_out=True)
+                if process.returncode or not response.exists():
+                    return Trial(detail=detail or f"worker exited with status {process.returncode}")
+                result = json.loads(response.read_text())
+                if result["outside"]:
+                    return Trial(detail=f"project modules imported outside the snapshot: {result['outside']}")
+                observed = {}
+                for key, summary in result["observations"].items():
+                    summary["nearest_below"] = unpack(summary["nearest_below"])
+                    summary["nearest_above"] = unpack(summary["nearest_above"])
+                    summary["samples"] = {int(rel): (unpack(a), unpack(b), test)
+                                          for rel, (a, b, test) in summary["samples"].items()}
+                    observed[key] = Observation(**summary)
+                return Trial(result["code"], tuple(result["collected"]), tuple(result["started"]),
+                             tuple(map(tuple, result["outcomes"])), result["active"],
+                             result["failure_after_activation"], detail, False, observed)
+        except (OSError, SyntaxError, UnicodeError, ValueError) as error:
+            return Trial(detail=str(error))

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "targeted-mutation-python"
+version = "0.1.0"
+description = "Observation-guided mutation testing for Python and pytest"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["pytest>=8,<10"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.scripts]
+targeted-mutation-python = "targeted_mutation_python.cli:main"
+tmtpy = "targeted_mutation_python.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/targeted_mutation_python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

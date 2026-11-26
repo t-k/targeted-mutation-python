@@ -1,0 +1,9 @@
+Route: probe, source
+Observation: changed, same, unknown, unreached
+Run: passed, failed, timeout, invalid, skipped
+Deterministic: yes, no
+Activation: yes, no
+IF [Run] = "skipped" THEN [Route] = "probe" AND ([Observation] = "same" AND [Deterministic] = "yes" OR [Observation] = "unreached");
+IF [Run] = "skipped" THEN [Activation] = "no";
+IF [Route] = "source" THEN [Observation] = "unknown";
+IF [Observation] = "unreached" THEN [Run] = "skipped";

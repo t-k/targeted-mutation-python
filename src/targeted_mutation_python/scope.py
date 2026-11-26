@@ -1,0 +1,103 @@
+"""Project-relative source selection and Git line scope."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+OMIT = frozenset({".git", ".hg", ".svn", ".venv", ".tox", ".nox", ".worktree",
+                  "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+                  "node_modules", "build", "dist", "docs.local"})
+TEST_DIRS = frozenset({"test", "tests", "testdata", "testing"})
+
+
+@dataclass(frozen=True)
+class Selection:
+    paths: tuple[str, ...]
+    lines: dict[str, tuple[tuple[int, int], ...]] | None
+
+    def includes(self, path: str, first: int, last: int) -> bool:
+        return self.lines is None or any(first <= high and last >= low
+                                        for low, high in self.lines.get(path, ()))
+
+
+def git(root: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "Git command failed")
+    return result.stdout
+
+
+def changed(root: Path, revision: str) -> dict[str, list[tuple[int, int]]]:
+    commit = git(root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").strip()
+    names = git(root, "diff", "--name-only", "-z", "--diff-filter=ACMR", commit.decode(), "--", ".")
+    result = {}
+    for name in names.split(b"\0"):
+        if not name:
+            continue
+        path = os.fsdecode(name)
+        diff = git(root, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-color",
+                   "--unified=0", commit.decode(), "--", path)
+        result[path] = []
+        for match in re.finditer(rb"(?m)^@@ .*? \+(\d+)(?:,(\d+))? @@", diff):
+            line = int(match[1])
+            count = int(match[2] or b"1")
+            if count:
+                result[path].append((line, line + count - 1))
+    for name in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0"):
+        if name:
+            result[os.fsdecode(name)] = [(1, 2**63 - 1)]
+    return result
+
+
+def select(root: Path, entries: list[str], lines: list[str], since: str | None = None,
+           exclude: tuple[str, ...] = ()) -> Selection:
+    requested: dict[str, list[tuple[int, int]]] = {}
+    for selector in lines:
+        match = re.fullmatch(r"(.+):(\d+)(?:-(\d+))?", selector)
+        if not match:
+            raise ValueError(f"expected FILE:LINE[-END], got {selector!r}")
+        name, low, high = match.groups()
+        first, last = int(low), int(high or low)
+        if not 1 <= first <= last:
+            raise ValueError(f"invalid line range: {selector!r}")
+        target = (root / name).resolve()
+        if not target.is_file():
+            raise ValueError(f"no such source file: {name}")
+        requested.setdefault(target.relative_to(root).as_posix(), []).append((first, last))
+    paths = set()
+    default = ["src"] if (root / "src").is_dir() else ["."]
+    for entry in entries or list(requested) or default:
+        path = (root / entry).resolve()
+        path.relative_to(root)
+        if path.is_file():
+            if path.suffix != ".py":
+                raise ValueError(f"expected a .py file: {entry}")
+            paths.add(path.relative_to(root).as_posix())
+        elif path.is_dir():
+            for directory, dirs, files in os.walk(path):
+                dirs[:] = [d for d in dirs if d not in OMIT | TEST_DIRS and not d.startswith(".")]
+                for file in files:
+                    current = Path(directory, file)
+                    if (file.endswith(".py") and file != "conftest.py" and not file.startswith("test_")
+                            and not file.endswith("_test.py") and not current.is_symlink()):
+                        paths.add(current.relative_to(root).as_posix())
+        else:
+            raise ValueError(f"source path does not exist: {entry}")
+    paths = {p for p in paths if not any(fnmatch.fnmatchcase(p, pattern) for pattern in exclude)}
+    revision = changed(root, since) if since else None
+    ranges = requested if requested else revision
+    if requested and revision is not None:
+        ranges = {
+            path: [(max(a, c), min(b, d)) for a, b in spans
+                   for c, d in revision.get(path, []) if max(a, c) <= min(b, d)]
+            for path, spans in requested.items()
+        }
+    if ranges is not None:
+        paths &= ranges.keys()
+    return Selection(tuple(sorted(paths)),
+                     None if ranges is None else {p: tuple(ranges[p]) for p in paths})

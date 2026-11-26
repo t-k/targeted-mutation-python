@@ -1,0 +1,256 @@
+"""Private pytest subprocess entry point and observation instrumentation."""
+
+from __future__ import annotations
+
+import ast
+import contextvars
+import importlib.abc
+import importlib.machinery
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+from .discovery import load_source
+from .model import Observation, stable_id
+
+
+def pack(value):
+    if type(value) is int:
+        return ["int", hex(value)]
+    if type(value) is bytes:
+        return ["bytes", value.hex()]
+    return [type(value).__name__, value]
+
+
+class Taps:
+    def __init__(self):
+        self.pending = {}
+        self.observations = {}
+        self.active = False
+        self.context = contextvars.ContextVar("test", default=None)
+        self.lock = threading.Lock()
+
+    def left(self, site, value):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            obs = self.observations.setdefault(site, Observation())
+            if key in self.pending or len(self.pending) >= 4096:
+                obs.unknown = True
+            else:
+                self.pending[key] = value
+        return value
+
+    def right(self, site, value):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            obs = self.observations[site]
+            if key in self.pending:
+                obs.add(self.pending.pop(key), value, self.context.get())
+            else:
+                obs.unknown = True
+        return value
+
+    def hit(self):
+        self.active = True
+
+    def output(self):
+        for _, site in self.pending:
+            self.observations[site].unknown = True
+        return {
+            key: {
+                "hits": obs.hits, "unknown": obs.unknown, "integers": obs.integers,
+                "nearest_below": pack(obs.nearest_below),
+                "nearest_above": pack(obs.nearest_above),
+                "samples": {rel: [pack(a), pack(b), test]
+                            for rel, (a, b, test) in obs.samples.items()},
+            }
+            for key, obs in self.observations.items()
+        }
+
+
+def project_location(node):
+    return node.lineno, node.col_offset, node.end_lineno, node.end_col_offset
+
+
+class Instrument(ast.NodeTransformer):
+    def __init__(self, name, observations, target):
+        self.name = name
+        self.observations = observations
+        self.target = target
+        self.found = False
+
+    def callback(self, method, *args):
+        return ast.Call(func=ast.Attribute(value=ast.Name(id=self.name, ctx=ast.Load()),
+                                           attr=method, ctx=ast.Load()),
+                        args=list(args), keywords=[])
+
+    def visit_Compare(self, node):
+        self.generic_visit(node)
+        site = self.observations.get(project_location(node))
+        if site is not None:
+            node.left = ast.copy_location(self.callback("left", ast.Constant(site), node.left),
+                                          node.left)
+            right = node.comparators[0]
+            node.comparators[0] = ast.copy_location(self.callback("right", ast.Constant(site), right),
+                                                   right)
+        return node
+
+    def visit(self, node):
+        replacement = super().visit(node)
+        if (self.target is not None and isinstance(node, ast.expr)
+                and project_location(node) == self.target):
+            self.found = True
+            sequence = ast.Tuple(elts=[self.callback("hit"), replacement], ctx=ast.Load())
+            return ast.copy_location(ast.Subscript(value=sequence, slice=ast.Constant(1),
+                                                   ctx=ast.Load()), node)
+        return replacement
+
+
+class Loader(importlib.machinery.SourceFileLoader):
+    def __init__(self, fullname, path, root, taps, observations, edit):
+        super().__init__(fullname, str(path))
+        self.taps = taps
+        self.source = load_source(path, root)
+        self.observations = observations
+        self.edit = edit
+        self.runtime_name = "_tmt_observe_" + stable_id(self.source.path)
+        while self.runtime_name in self.source.text:
+            self.runtime_name += "_"
+
+    def exec_module(self, module):
+        module.__dict__[self.runtime_name] = self.taps
+        super().exec_module(module)
+
+    def get_code(self, fullname):
+        text = self.source.text
+        target = None
+        if self.edit:
+            start, end = self.edit["start"], self.edit["end"]
+            if text[start:end] != self.edit["expression"]:
+                raise ValueError("mutation source does not match snapshot")
+            replacement = self.edit["replacement"]
+            text = text[:start] + replacement + text[end:]
+            if self.edit["is_expression"]:
+                inner = replacement[1:-1]
+                # All expression replacements are wrapped in one pair of parentheses.
+                outer = ast.parse(replacement, mode="eval").body
+                first_line = self.edit["line"]
+                first_column = len(self.source.lines[first_line - 1][:self.edit["column"] - 1].encode())
+                target = (first_line + outer.lineno - 1,
+                          outer.col_offset + (first_column if outer.lineno == 1 else 0),
+                          first_line + outer.end_lineno - 1,
+                          outer.end_col_offset + (first_column if outer.end_lineno == 1 else 0))
+        tree = ast.parse(text, filename=self.path)
+        instrument = Instrument(self.runtime_name, self.observations, target)
+        tree = ast.fix_missing_locations(instrument.visit(tree))
+        if self.edit and not instrument.found:
+            raise ValueError("could not locate replaced expression")
+        return compile(tree, self.path, "exec", dont_inherit=True)
+
+
+class Overlay(importlib.abc.MetaPathFinder):
+    def __init__(self, root, taps, observations, edit):
+        self.root = root
+        self.taps = taps
+        self.observations = observations
+        self.edit = edit
+
+    def find_spec(self, fullname, path=None, target=None):
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+            return None
+        candidate = Path(spec.origin)
+        try:
+            relative = candidate.relative_to(self.root).as_posix()
+        except ValueError:
+            return None
+        active = self.edit if self.edit and self.edit["path"] == relative else None
+        if relative not in self.observations and active is None:
+            return None
+        spec.loader = Loader(fullname, candidate, self.root, self.taps,
+                             self.observations.get(relative, {}), active)
+        return spec
+
+
+def remap_paths(root, original):
+    updated = []
+    for entry in sys.path:
+        path = Path(entry).resolve()
+        if path.is_relative_to(original) and not path.is_relative_to(Path(sys.prefix).resolve()):
+            entry = str(root / path.relative_to(original))
+        updated.append(entry)
+    sys.path[:] = [str(root), str(root / "src"), *updated]
+
+
+def main():
+    request_path, response_path = map(Path, sys.argv[1:])
+    request = json.loads(request_path.read_text())
+    root = Path.cwd()
+    remap_paths(root, Path(request["original"]))
+    taps = Taps()
+    observations = {path: {tuple(loc): site for loc, site in sites}
+                    for path, sites in request.get("observations", {}).items()}
+    edit = request.get("edit")
+    overlay = Overlay(root, taps, observations, edit if request["route"] == "overlay" else None)
+    # Leave pytest's assertion rewriting and installed custom import hooks in charge.
+    index = sys.meta_path.index(importlib.machinery.PathFinder)
+    sys.meta_path.insert(index, overlay)
+    if request["route"] == "physical" and edit:
+        filename = str(root / edit["path"])
+        first = edit["line"]
+        last = first + edit["replacement"].count("\n")
+
+        def trace(frame, event, arg):
+            if event == "call":
+                return trace if frame.f_code.co_filename == filename else None
+            if event == "line" and first <= frame.f_lineno <= last:
+                taps.hit()
+            return trace
+
+        threading.settrace(trace)
+        sys.settrace(trace)
+
+    import pytest
+
+    class Plugin:
+        collected = ()
+        started = []
+        outcomes = []
+        failure_after_activation = False
+
+        def pytest_collection_finish(self, session):
+            self.collected = [item.nodeid for item in session.items]
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_protocol(self, item, nextitem):
+            self.started.append(item.nodeid)
+            token = taps.context.set(item.nodeid)
+            try:
+                return (yield)
+            finally:
+                taps.context.reset(token)
+
+        def pytest_runtest_logreport(self, report):
+            self.outcomes.append([report.nodeid, report.when, report.outcome])
+            if report.failed and taps.active:
+                self.failure_after_activation = True
+
+    plugin = Plugin()
+    status = pytest.main(["-q", *request["args"]], plugins=[plugin])
+    outside = []
+    original = Path(request["original"])
+    prefix = Path(sys.prefix)
+    for module in tuple(sys.modules.values()):
+        name = getattr(module, "__file__", None)
+        if isinstance(name, str) and os.path.isabs(name):
+            candidate = Path(name)
+            if (candidate.is_relative_to(original) and not candidate.is_relative_to(prefix)
+                    and not candidate.is_relative_to(root)):
+                outside.append(name)
+    response = {"code": int(status), "collected": plugin.collected, "started": plugin.started,
+                "outcomes": plugin.outcomes, "active": taps.active,
+                "failure_after_activation": plugin.failure_after_activation,
+                "outside": sorted(set(outside)), "observations": taps.output()}
+    response_path.write_text(json.dumps(response), encoding="utf-8")
