@@ -17,7 +17,7 @@ from .model import Edit, Observation, Sample
 from .revert import reversions
 from .runner import Runner, Trial
 from .scope import Selection, previous_files, test_file
-from .witness import suggestion, verify
+from .witness import suggestion, synthesize_in_test_assertion, verify
 from .workspace import Workspace
 
 GAPS = frozenset(
@@ -129,6 +129,110 @@ def trial_status(trial: Trial, baseline: Trial) -> str:
     ):
         return "invalid"
     return "failed"
+
+
+def _filter_pytest_flags(args: tuple[str, ...]) -> list[str] | None:
+    """Keep known pytest option flags while dropping positional test selectors and -k.
+
+    Returns None when unknown option forms make safe reconstruction ambiguous.
+    """
+    flags: list[str] = []
+    simple_flags = {"-q", "-v", "-vv", "-s", "-x", "--exitfirst", "--no-header", "--tb=short", "--tb=line", "--tb=no"}
+    value_flags = {"-o", "-m", "-c", "-p", "--rootdir", "--confcutdir", "--basetemp", "--tb", "--maxfail"}
+    drop_with_value = {"-k"}
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token in drop_with_value:
+            index += 2
+            continue
+        if token.startswith("-k="):
+            index += 1
+            continue
+        if token in simple_flags or (token.startswith("--") and "=" in token):
+            flags.append(token)
+            index += 1
+            continue
+        if token in value_flags:
+            if index + 1 >= len(args):
+                return None
+            flags.extend([token, args[index + 1]])
+            index += 2
+            continue
+        if token.startswith("-"):
+            return None
+        # Positional test selector; drop because selected node IDs replace it.
+        index += 1
+    return flags
+
+
+def _with_failfast(args: tuple[str, ...]) -> tuple[str, ...]:
+    if any(
+        token in {"-x", "--exitfirst"} or token.startswith("--maxfail")
+        for token in args
+    ):
+        return args
+    return ("-x", *args)
+
+
+def _affected_tests(edit: Edit, baseline: Trial) -> tuple[str, ...] | None:
+    coverage = baseline.coverage
+    if (
+        not coverage
+        or baseline.bypassed
+        or baseline.startup_hooks
+        or baseline.spawned_globally
+        or edit.rule == "git-revert"
+        or not baseline.collected
+    ):
+        return None
+    mod_lines = set(coverage.get("module_lines", {}).get(edit.path, ()))
+    if any(lineno in mod_lines for lineno in range(edit.line, edit.end_line + 1)):
+        return None
+    file_lines = coverage.get("lines", {}).get(edit.path, {})
+    hits: set[str] = set()
+    for lineno in range(edit.line, edit.end_line + 1):
+        hits.update(file_lines.get(str(lineno), ()))
+    for scope_kind, scope_id in coverage.get("shared_scopes", {}).get(edit.path, ()):
+        for nodeid in baseline.collected:
+            if scope_kind == "session":
+                hits.add(nodeid)
+            elif scope_kind in {"module", "class"} and nodeid.startswith(
+                scope_id + "::"
+            ):
+                hits.add(nodeid)
+            elif scope_kind == "package" and (
+                not scope_id or nodeid.startswith(scope_id + "/")
+            ):
+                hits.add(nodeid)
+    if baseline.spawned:
+        if not baseline.spawned_tests:
+            return None
+        hits.update(baseline.spawned_tests)
+    if not hits:
+        # Avoid false unreached from constant folding inside an executed function/file:
+        # only report 0-hit unreached when the file itself had no test-time line hits
+        # or no executed code object starts on/before edit.line.
+        if file_lines:
+            starts = coverage.get("code_starts", {}).get(edit.path, ())
+            if any(start <= edit.line for start in starts):
+                # Check if any executed line exists within the enclosing function;
+                # if uncertain due to constant folding, fall back to full suite.
+                if any(
+                    int(ln) <= edit.line for ln in file_lines
+                ) and any(int(ln) >= edit.end_line for ln in file_lines):
+                    return None
+    return tuple(node for node in baseline.collected if node in hits)
+
+
+def _subset_baseline(baseline: Trial, selected: tuple[str, ...]) -> Trial:
+    allowed = set(selected)
+    return replace(
+        baseline,
+        collected=selected,
+        started=tuple(n for n in baseline.started if n in allowed),
+        outcomes=tuple(o for o in baseline.outcomes if o[0] in allowed),
+    )
 
 
 def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
@@ -266,7 +370,8 @@ class Campaign:
             runner = Runner(workspace, initial_timeout, self.options.test_args)
             resources.callback(runner.close)
             started = monotonic()
-            baseline = runner.execute()
+            target_paths = sorted({site.source.path for site in sites})
+            baseline = runner.execute(coverage_paths=target_paths)
             baseline_elapsed = monotonic() - started
             if not baseline.passed:
                 raise RuntimeError(
@@ -282,6 +387,10 @@ class Campaign:
             baseline = replace(
                 baseline,
                 spawned=baseline.spawned or probe.spawned,
+                spawned_globally=baseline.spawned_globally or probe.spawned_globally,
+                spawned_tests=tuple(
+                    sorted(set(baseline.spawned_tests) | set(probe.spawned_tests))
+                ),
                 bypassed=baseline.bypassed or probe.bypassed,
             )
             if self.options.deterministic and (baseline.spawned or baseline.bypassed):
@@ -544,8 +653,16 @@ class Campaign:
                 edit.old_op, edit.new_op, edit.shift, edit.shift_left
             )
             observation = "changed" if sample else "same"
+        selected = (
+            _affected_tests(edit, baseline)
+            if self.options.deterministic and not self.options.verify_survivors
+            else None
+        )
+        unreached_by_coverage = (
+            selected is not None and len(selected) == 0 and not baseline.spawned
+        )
         pruned_unreached = (
-            unreached_probe
+            (unreached_probe or unreached_by_coverage)
             and self.options.deterministic
             and not self.options.verify_survivors
         )
@@ -571,7 +688,26 @@ class Campaign:
                 or not edit.is_expression
                 else "overlay"
             )
-            trial = runner.execute(storage, edit=edit)
+            filtered_flags = (
+                _filter_pytest_flags(self.options.test_args)
+                if selected is not None
+                and 0 < len(selected) < len(baseline.collected)
+                else None
+            )
+            use_subset = filtered_flags is not None
+            if use_subset:
+                trial_args = ("-x", *selected, *filtered_flags)
+                expected_baseline = _subset_baseline(baseline, selected)
+            elif baseline.collected:
+                trial_args = _with_failfast(self.options.test_args)
+                expected_baseline = baseline
+            else:
+                trial_args = self.options.test_args
+                expected_baseline = baseline
+            exec_kwargs = {"edit": edit}
+            if trial_args != self.options.test_args:
+                exec_kwargs["args"] = trial_args
+            trial = runner.execute(storage, **exec_kwargs)
             probe_runs += storage == "overlay"
             source_runs += storage == "physical"
             if (
@@ -586,12 +722,27 @@ class Campaign:
                 )
             ):
                 storage = "physical"
-                trial = runner.execute(storage, edit=edit)
+                trial = runner.execute(storage, **exec_kwargs)
                 source_runs += 1
             if trial.spawned or trial.bypassed:
                 observation = "unknown"
                 sample = None
-            run = trial_status(trial, baseline)
+            run = trial_status(trial, expected_baseline)
+            # If a narrowed subset run survived, confirm on the full suite so
+            # cross-test shared-state assertions cannot be missed.
+            if use_subset and run == "passed":
+                full_args = _with_failfast(self.options.test_args)
+                full_kwargs = {"edit": edit}
+                if full_args != self.options.test_args:
+                    full_kwargs["args"] = full_args
+                trial = runner.execute(storage, **full_kwargs)
+                probe_runs += storage == "overlay"
+                source_runs += storage == "physical"
+                expected_baseline = baseline
+                if trial.spawned or trial.bypassed:
+                    observation = "unknown"
+                    sample = None
+                run = trial_status(trial, expected_baseline)
             if (
                 run == "passed"
                 and not trial.active
@@ -606,18 +757,31 @@ class Campaign:
                 status = classify(route, observation, run, trial.active)
             evidence = "source-replay" if storage == "physical" else "replayed"
             if status == "error":
-                detail = error_reason(trial, baseline, run)
+                detail = error_reason(trial, expected_baseline, run)
             elif status in INCOMPLETE:
                 detail = trial.detail
             else:
                 detail = ""
-        audited = self.options.audit and storage_needed(pruned, evidence, status)
+        audited = self.options.audit and (
+            storage_needed(pruned, evidence, status)
+            or (
+                self.options.deterministic
+                and selected is not None
+                and len(selected) < len(baseline.collected)
+                and status in GAPS | {"killed", "unreached"}
+            )
+        )
         if audited:
             physical = runner.execute("physical", edit=edit, use_forkserver=False)
-            expected = "failed" if status == "killed" else "passed"
-            if trial_status(physical, baseline) != expected or not physical.active:
-                status = "audit-disagreement"
-                detail = physical.detail or "independent source replay disagreed"
+            if status == "unreached":
+                if trial_status(physical, baseline) != "passed" or physical.active:
+                    status = "audit-disagreement"
+                    detail = physical.detail or "independent source replay disagreed"
+            else:
+                expected = "failed" if status == "killed" else "passed"
+                if trial_status(physical, baseline) != expected or not physical.active:
+                    status = "audit-disagreement"
+                    detail = physical.detail or "independent source replay disagreed"
         if status == "source-survivor" and edit.rule == "git-revert":
             status = "untested-change"
         outcome = Result(
@@ -638,6 +802,22 @@ class Campaign:
                     status="witness-error",
                     detail=witness.get("detail", "witness verification failed"),
                 )
+        elif (
+            witness is None
+            and self.options.verify_witnesses
+            and not outcome.suppression
+            and status in {"assertion-gap", "source-survivor"}
+        ):
+            candidate_nodes = (
+                (outcome.test,)
+                if outcome.test
+                else (selected[:2] if selected else baseline.collected[:2])
+            )
+            for nodeid in candidate_nodes:
+                in_place = synthesize_in_test_assertion(runner, outcome, nodeid)
+                if in_place is not None:
+                    witness = in_place
+                    break
         return (
             replace(outcome, witness=witness),
             probe_runs,

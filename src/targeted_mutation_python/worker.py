@@ -227,6 +227,183 @@ def expression_span(edit, source):
     )
 
 
+SAFE_NON_PYTHON_BINARIES = frozenset(
+    {"git", "hg", "svn", "cp", "mv", "rm", "ls", "cat", "diff", "echo", "true", "false"}
+)
+SAFE_GIT_SUBCOMMANDS = frozenset(
+    {"init", "add", "commit", "status", "diff", "rev-parse", "ls-files", "show", "log"}
+)
+
+
+def _is_benign_non_python_popen(audit_args, project_root: Path) -> bool:
+    if not audit_args or len(audit_args) < 2:
+        return False
+    executable, argv = audit_args[0], audit_args[1]
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return False
+    first = argv[0]
+    if not isinstance(first, str):
+        return False
+    exe_str = executable if isinstance(executable, str) else first
+    if os.path.sep in exe_str:
+        resolved_exe = Path(exe_str).resolve()
+    else:
+        found = __import__("shutil").which(exe_str)
+        if not found:
+            return False
+        resolved_exe = Path(found).resolve()
+    if resolved_exe.is_relative_to(project_root.resolve()):
+        return False
+    cmd = resolved_exe.name
+    if cmd not in SAFE_NON_PYTHON_BINARIES:
+        return False
+    if cmd == "git":
+        args = argv[1:]
+        index = 0
+        subcommand = None
+        while index < len(args):
+            token = args[index]
+            if not isinstance(token, str):
+                return False
+            if token == "-C":
+                index += 2
+                continue
+            if token == "-c":
+                if index + 1 >= len(args) or not isinstance(args[index + 1], str):
+                    return False
+                kv = args[index + 1]
+                if not kv.startswith(("user.name=", "user.email=")):
+                    return False
+                index += 2
+                continue
+            if token.startswith("-"):
+                if token in {"--no-pager", "--literal-pathspecs"}:
+                    index += 1
+                    continue
+                return False
+            subcommand = token
+            break
+        if subcommand not in SAFE_GIT_SUBCOMMANDS:
+            return False
+    return True
+
+
+def coverage_tracker(root: Path, target_paths: list[str], taps: Taps):
+    resolved_map = {str((root / rel).resolve()): rel for rel in target_paths}
+    if not resolved_map:
+        return None, None, None
+    filename_cache = {}
+    line_tests: dict[str, dict[int, set[str]]] = {}
+    code_lines: dict[str, set[int]] = {}
+    module_lines: dict[str, set[int]] = {}
+    shared_scope_files: dict[str, set[tuple[str, str]]] = {}
+
+    def lookup(co_filename):
+        rel = filename_cache.get(co_filename)
+        if rel is None:
+            if co_filename in resolved_map:
+                rel = resolved_map[co_filename]
+            elif co_filename.startswith("<"):
+                rel = ""
+            else:
+                try:
+                    rel = resolved_map.get(
+                        os.path.realpath(os.path.abspath(co_filename)), ""
+                    )
+                except OSError:
+                    rel = ""
+            filename_cache[co_filename] = rel
+        return rel
+
+    def record(rel: str, lineno: int, code: types.CodeType):
+        node = taps.context.get() or taps.current_test
+        if taps.active_fixture_scope is not None:
+            shared_scope_files.setdefault(rel, set()).add(taps.active_fixture_scope)
+        if code.co_firstlineno:
+            code_lines.setdefault(rel, set()).add(code.co_firstlineno)
+        if node is None:
+            module_lines.setdefault(rel, set()).add(lineno)
+            return
+        line_tests.setdefault(rel, {}).setdefault(lineno, set()).add(node)
+
+    def dump_coverage():
+        return {
+            "lines": {
+                rel: {str(ln): sorted(nodes) for ln, nodes in mapping.items()}
+                for rel, mapping in line_tests.items()
+            },
+            "code_starts": {
+                rel: sorted(starts) for rel, starts in code_lines.items()
+            },
+            "module_lines": {
+                rel: sorted(lines) for rel, lines in module_lines.items()
+            },
+            "shared_scopes": {
+                rel: [list(item) for item in sorted(scopes)]
+                for rel, scopes in shared_scope_files.items()
+            },
+        }
+
+    monitoring = getattr(sys, "monitoring", None)
+    if monitoring is not None:
+        tool_id = next(
+            (slot for slot in (4, 3, 2, 1, 0) if monitoring.get_tool(slot) is None),
+            None,
+        )
+        if tool_id is not None:
+            events = monitoring.events
+            monitoring.use_tool_id(tool_id, "targeted-mutation-coverage")
+
+            def on_start(code, _offset):
+                rel = lookup(code.co_filename)
+                if not rel:
+                    return monitoring.DISABLE
+                monitoring.set_local_events(tool_id, code, events.LINE)
+                return monitoring.DISABLE
+
+            def on_line(code, lineno):
+                rel = lookup(code.co_filename)
+                if rel:
+                    record(rel, lineno, code)
+
+            monitoring.register_callback(tool_id, events.PY_START, on_start)
+            monitoring.register_callback(tool_id, events.LINE, on_line)
+            monitoring.set_events(tool_id, events.PY_START)
+
+            def is_active():
+                return monitoring.get_tool(tool_id) == "targeted-mutation-coverage"
+
+            def export():
+                if monitoring.get_tool(tool_id) == "targeted-mutation-coverage":
+                    monitoring.set_events(tool_id, 0)
+                    monitoring.free_tool_id(tool_id)
+                return dump_coverage()
+
+            return export, None, is_active
+
+    def trace(frame, event, arg):
+        if event == "call":
+            rel = lookup(frame.f_code.co_filename)
+            if not rel:
+                return None
+            return trace
+        if event == "line":
+            rel = lookup(frame.f_code.co_filename)
+            if rel:
+                record(rel, frame.f_lineno, frame.f_code)
+        return trace
+
+    threading.settrace(trace)
+    sys.settrace(trace)
+
+    def export_trace():
+        sys.settrace(None)
+        threading.settrace(None)
+        return dump_coverage()
+
+    return export_trace, trace, None
+
+
 def physical_tracer(root, edit, taps):
     path = (root / edit["path"]).resolve()
     filename = str(path)
@@ -459,13 +636,24 @@ def main():
         sys.meta_path[index] = overlay
 
     spawned = False
+    spawned_globally = False
+    spawned_tests = set()
     bypassed = False
     observed_paths = {str((root / name).resolve()) for name in observations}
     if request["route"] == "overlay":
         observed_paths.add(str((root / edit["path"]).resolve()))
 
+    def record_spawn():
+        nonlocal spawned, spawned_globally
+        spawned = True
+        node = taps.context.get() or taps.current_test
+        if node is None or taps.active_fixture_scope is not None:
+            spawned_globally = True
+        else:
+            spawned_tests.add(node)
+
     def audit(event, args):
-        nonlocal spawned, bypassed
+        nonlocal bypassed
         if event == "exec" and observed_paths:
             code = args[0]
             co_name = code.co_filename
@@ -479,15 +667,17 @@ def main():
                     matched = False
             if matched and taps.instrumented_codes.get(id(code)) is not code:
                 bypassed = True
-        if event in {
-            "subprocess.Popen",
+        if event == "subprocess.Popen":
+            if not _is_benign_non_python_popen(args, root):
+                record_spawn()
+        elif event in {
             "os.fork",
             "os.forkpty",
             "os.posix_spawn",
             "os.system",
             "os.exec",
         }:
-            spawned = True
+            record_spawn()
 
     sys.addaudithook(audit)
 
@@ -495,6 +685,7 @@ def main():
 
     trace, has_position = None, None
     monitor_check, monitor_cleanup = None, None
+    coverage_export = None
     if request["route"] == "physical" and edit:
         trace, has_position = physical_tracer(root, edit, taps)
         installed = trace.install_monitoring()
@@ -505,6 +696,10 @@ def main():
             if sys.version_info < (3, 13):
                 sys._getframe().f_trace_opcodes = True
             sys.settrace(trace)
+    elif request["route"] == "baseline" and request.get("coverage_paths"):
+        coverage_export, trace, monitor_check = coverage_tracker(
+            root, request["coverage_paths"], taps
+        )
 
     class Plugin:
         def __init__(self):
@@ -579,11 +774,15 @@ def main():
                 self.failure_after_activation = True
 
     plugin = Plugin()
+    coverage = {}
     try:
         status = pytest.main(["-q", *request["args"]], plugins=[plugin])
     finally:
         if monitor_cleanup is not None:
             monitor_cleanup()
+        if coverage_export is not None:
+            exported = coverage_export()
+            coverage = {} if plugin.tracing_lost else exported
     outside = []
     original = Path(request["original"])
     prefix = Path(sys.prefix)
@@ -611,9 +810,14 @@ def main():
         "startup_hooks": startup_hooks,
         "pytest_origin": str(Path(pytest.__file__).resolve()),
         "spawned": spawned,
+        "spawned_globally": spawned_globally,
+        "spawned_tests": sorted(spawned_tests),
         "bypassed": bypassed,
+        "coverage": coverage,
         "activation_known": (
-            taps.active or trace is None or (not plugin.tracing_lost and has_position())
+            taps.active
+            or has_position is None
+            or (not plugin.tracing_lost and has_position())
         ),
     }
     response_path.write_text(json.dumps(response), encoding="utf-8")

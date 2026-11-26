@@ -156,7 +156,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 - **Terminal safety (`text`):** Strips 7-bit/8-bit ANSI escape sequences, C0/C1 control characters, Unicode BiDi overrides, and embedded newlines from untrusted project strings on `stdout` and `stderr`, while leaving string fields unstripped in `json`, `jsonl`, and `sarif`.
 - **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
 - **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
-- **Inline suppressions (`# tmt:ignore`):** Add `# tmt:ignore [reason]` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (defaulting to `"inline directive"` when no reason text is given). Suppressed gaps record `"suppression"` (`"<reason>"` or `"baseline"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]` or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line. Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, or `"baseline"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
 - **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
 
 ---
@@ -180,6 +180,8 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 | `comparison-threshold` | `targeted`, `full` | Nearest undistinguished constant-RHS threshold: `n - 1` / `n + 1` for `int`, or adjacent IEEE-754 finite float via `math.nextafter` for `float`. |
 | `comparison-margin` | `targeted`, `full` | Nearest undistinguished variable-RHS integer margin: `a >= (b - 1)` / `a >= (b + 1)` when observed exact integers leave unit slack. |
 | `arithmetic-operator` | `full`, `source-only` | `+` ↔ `-`; `*` → `/`, `//`; `/` → `*`, `//`; `//` → `/`, `*`; `%` → `*`; `**` → `*`; `@` → `*`; `&` / `\|` / `^` swaps; `<<` ↔ `>>`. |
+| `augassign-operator` | `full`, `source-only` | Compound assignments (`+=` ↔ `-=`, `*=` → `/=`, `//=`, `/=` → `*=`, `//=`, `//=` → `/=`, `*=`, `%=` → `*=`, `&=`/`\|=`/`^=`, `<<=` ↔ `>>=`). |
+| `statement-delete` | `full`, `source-only` | Replaces standalone non-docstring expression statements and augmented assignments inside functions, branches, and loops with `pass`. |
 | `rounding-order` | `full`, `source-only` | `(a * b) / c` → `((a / c) * b)`, `((b / c) * a)` (and the same for floor division `//`). |
 | `boolean-operator` | `full`, `source-only` | `and` ↔ `or`. |
 | `boolean-operand` | `full`, `source-only` | Drops each individual operand in an `and` / `or` expression (`a and b` → `a`, `b`). |
@@ -318,7 +320,7 @@ flowchart LR
 - **Determinism contract:** `--deterministic` assumes repeatable test collection, execution order, operand values, and side effects. Nondeterministic suites should stick to the default physical mode or pair `--deterministic` with `--verify-survivors` / `--audit`.
 - **Serial pytest inside workers:** Run pytest in its standard serial mode inside each trial (do not pass `pytest-xdist` `-n` flags); scale horizontally with `tmtpy analyze -j <N>` or `tmtpy analyze --shard <INDEX/COUNT>`.
 - **Tracing & loader boundaries:** Child subprocesses, C extensions, custom import loaders, or pytest plugins that replace `sys.settrace` (such as coverage tracers) can prevent activation or observation tracking; detected subprocess spawns and observed-file loader bypasses disable pruning, while lost trace hooks surface as incomplete evidence (exit `3`).
-- **Witness synthesis scope:** Concrete `[verified]` assertions currently target top-level undecorated functions whose body directly returns a single binary comparison over positional parameters and scalar literals, and reported distinguishing operands are algebraic comparison witnesses that may still be constrained by higher-level callers.
+- **Witness synthesis scope:** Concrete `[verified]` assertions cover both direct comparison-returning functions (for `INPUT GAP` and `ASSERTION GAP`) and in-place assertion strengthening for bare calls in existing tests (including class methods, multi-line functions, and `SOURCE SURVIVOR` gaps). Reported distinguishing operands are algebraic comparison witnesses that may still be constrained by higher-level callers.
 - **External side effects:** Relative file writes stay inside each disposable trial copy, whereas tests writing to hardcoded absolute paths or external network services carry the same side effects as running `pytest` directly.
 
 ### Benchmarks

@@ -157,3 +157,136 @@ def verify(runner, result, witness):
     ):
         return {**witness, "status": "unverified"}
     return {**witness, "status": "verified"}
+
+
+def _find_test_function(tree: ast.Module, func_parts: list[str]) -> ast.FunctionDef | None:
+    nodes = tree.body
+    for index, part in enumerate(func_parts):
+        name = part.partition("[")[0]
+        is_last = index == len(func_parts) - 1
+        found = None
+        for node in nodes:
+            if is_last and isinstance(node, ast.FunctionDef) and node.name == name:
+                return node
+            if not is_last and isinstance(node, ast.ClassDef) and node.name == name:
+                found = node.body
+                break
+        if found is None:
+            return None
+        nodes = found
+    return None
+
+
+def _is_safe_literal_value(value: object) -> bool:
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return True
+    if isinstance(value, (list, tuple)) and len(value) <= 16:
+        return all(_is_safe_literal_value(item) for item in value)
+    if isinstance(value, dict) and len(value) <= 16:
+        return all(
+            _is_safe_literal_value(k) and _is_safe_literal_value(v)
+            for k, v in value.items()
+        )
+    return False
+
+
+def synthesize_in_test_assertion(runner, result, nodeid: str) -> dict | None:
+    """Synthesize and verify an in-place assertion for a bare call in an existing test."""
+    test_rel, sep, func_spec = nodeid.partition("::")
+    if not sep or not test_rel.endswith(".py"):
+        return None
+    test_path = (runner.workspace.seed / test_rel).resolve()
+    if not test_path.is_file() or not test_path.is_relative_to(
+        runner.workspace.seed.resolve()
+    ):
+        return None
+    source = load_source(test_path, runner.workspace.seed)
+    try:
+        tree = ast.parse(source.text, filename=test_rel)
+    except SyntaxError:
+        return None
+    func = _find_test_function(tree, func_spec.split("::"))
+    if func is None:
+        return None
+    bare_calls = [
+        stmt
+        for stmt in func.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and stmt.lineno == stmt.end_lineno
+    ][:4]
+    if not bare_calls:
+        return None
+    identifier = result.edit.id
+    capture_tag = f"TMT_CAPTURE_{identifier}="
+    marker = f"TMT_WITNESS_{identifier}"
+    arguments = (nodeid, "-s", "-o", "addopts=", "--tb=short")
+    for stmt in bare_calls:
+        start, _ = source.location(stmt.lineno, stmt.col_offset)
+        end, _ = source.location(stmt.end_lineno, stmt.end_col_offset)
+        call_src = source.text[start:end].strip()
+        if not call_src:
+            continue
+        capture_stmt = f"print({capture_tag!r} + repr({call_src}))"
+        captured_bytes = (
+            (source.text[:start] + capture_stmt + source.text[end:])
+            .replace("\n", source.newline)
+            .encode(source.encoding)
+        )
+        cap_trial = runner.execute(
+            override_file=(test_rel, captured_bytes),
+            args=arguments,
+            use_forkserver=False,
+        )
+        if not cap_trial.passed or cap_trial.called_outcome(nodeid) != "passed":
+            continue
+        raw_repr = None
+        for line in cap_trial.detail.splitlines():
+            if capture_tag in line:
+                raw_repr = line.split(capture_tag, 1)[1].strip()
+                break
+        if not raw_repr or len(raw_repr) > 256:
+            continue
+        try:
+            value = ast.literal_eval(raw_repr)
+        except (SyntaxError, ValueError):
+            continue
+        if not _is_safe_literal_value(value):
+            continue
+        op = "is" if value is None or type(value) is bool else "=="
+        val_text = literal(value) if type(value) is int else repr(value)
+        assertion = f"assert {call_src} {op} {val_text}"
+        checked_bytes = (
+            (source.text[:start] + f"{assertion}, {marker!r}" + source.text[end:])
+            .replace("\n", source.newline)
+            .encode(source.encoding)
+        )
+        orig_check = runner.execute(
+            override_file=(test_rel, checked_bytes),
+            args=(nodeid, "-o", "addopts=", "--tb=short"),
+            use_forkserver=False,
+        )
+        if not orig_check.passed or orig_check.called_outcome(nodeid) != "passed":
+            continue
+        mut_check = runner.execute(
+            "physical",
+            edit=result.edit,
+            override_file=(test_rel, checked_bytes),
+            args=(nodeid, "-o", "addopts=", "--tb=short"),
+            use_forkserver=False,
+        )
+        if (
+            mut_check.code == 1
+            and mut_check.collected == orig_check.collected
+            and mut_check.started == orig_check.started
+            and mut_check.called_outcome(nodeid) == "failed"
+            and mut_check.failure_after_activation
+            and f"AssertionError: {marker}" in mut_check.detail
+        ):
+            return {
+                "status": "verified",
+                "in_test": nodeid,
+                "in_test_line": stmt.lineno,
+                "assertion": assertion,
+            }
+    return None

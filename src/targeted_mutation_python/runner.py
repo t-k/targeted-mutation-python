@@ -59,7 +59,10 @@ class Trial:
     timed_out: bool = False
     observations: dict[str, Observation] = field(default_factory=dict)
     spawned: bool = False
+    spawned_globally: bool = False
+    spawned_tests: tuple[str, ...] = ()
     bypassed: bool = False
+    coverage: dict = field(default_factory=dict)
     activation_known: bool = True
     observation_digest: str = ""
     startup_hooks: bool = False
@@ -339,8 +342,10 @@ class Runner:
         observations=None,
         edit: Edit | None = None,
         extra_file=None,
+        override_file=None,
         args=None,
         use_forkserver=True,
+        coverage_paths=None,
     ):
         forked = self.forkservers is not None and use_forkserver
         try:
@@ -355,6 +360,15 @@ class Runner:
                     path, text = extra_file
                     with (project / path).open("x", encoding="utf-8") as handle:
                         handle.write(text)
+                if override_file:
+                    path, payload = override_file
+                    target_override = (project / path).resolve()
+                    if not target_override.is_relative_to(project.resolve()):
+                        raise ValueError(f"override file escapes snapshot: {path}")
+                    if isinstance(payload, bytes):
+                        target_override.write_bytes(payload)
+                    else:
+                        target_override.write_text(payload, encoding="utf-8")
                 request = sandbox / "request.json"
                 response = sandbox / "response.json"
                 log = sandbox / "pytest.log"
@@ -388,6 +402,7 @@ class Runner:
                             "edit": data,
                             "route": route,
                             "args": effective_args,
+                            "coverage_paths": list(coverage_paths or ()),
                         }
                     )
                 )
@@ -438,7 +453,10 @@ class Runner:
                     False,
                     observed,
                     result["spawned"],
+                    result.get("spawned_globally", False),
+                    tuple(result.get("spawned_tests", ())),
                     result["bypassed"],
+                    result.get("coverage", {}),
                     result["activation_known"],
                     digest,
                     result["startup_hooks"],

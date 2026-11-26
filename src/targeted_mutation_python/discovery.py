@@ -126,7 +126,23 @@ BINARY = {
     ast.RShift: (ast.LShift,),
     ast.MatMult: (ast.Mult,),
 }
-SUPPRESSION = re.compile(r"^#\s*tmt:ignore(?:\s+(.*))?$")
+SUPPRESSION = re.compile(
+    r"^#\s*(?:(tmt:ignore)|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
+)
+STATEMENT_CONTAINERS = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    ast.TryStar,
+    ast.ExceptHandler,
+    ast.match_case,
+)
 
 
 @dataclass(frozen=True)
@@ -184,7 +200,7 @@ def load_source(path: Path, root: Path) -> Source:
 class Site:
     id: str
     source: Source
-    node: ast.expr
+    node: ast.AST
     start: int
     end: int
     line: int
@@ -196,12 +212,15 @@ class Site:
     full: bool
     condition: bool
     while_condition: bool = False
+    is_expression: bool = True
+    deletable_stmt: bool = False
 
     @property
     def expression(self) -> str:
         return self.source.text[self.start : self.end]
 
     def edit(self, rule: str, replacement: str, **fields) -> Edit:
+        fields.setdefault("is_expression", self.is_expression)
         return Edit(
             stable_id(self.id, rule, replacement),
             self.source.path,
@@ -233,7 +252,8 @@ def suppressions(source: Source) -> dict[int, str]:
             ):
                 line += 1
             line += 1
-        ignored[line] = (match[1] or "inline directive").strip()
+        default_reason = "pragma: no mutate" if match[2] else "inline directive"
+        ignored[line] = (match[3] or default_reason).strip()
     return ignored
 
 
@@ -254,28 +274,49 @@ def discover(source: Source, profile: str) -> list[Site]:
             and len(node.ops) == 1
             and COMPARE[type(node.ops[0])] in ORDERED | {"==", "!="}
         )
-        condition = (
-            isinstance(parent, (ast.If, ast.IfExp)) and parent.test is node
-        )
+        condition = isinstance(parent, (ast.If, ast.IfExp)) and parent.test is node
         while_condition = isinstance(parent, ast.While) and parent.test is node
         full = profile in {"full", "source-only"}
-        selectable = probe or (
+        same_line_as_parent = (
+            parent is not None
+            and getattr(parent, "lineno", None) == getattr(node, "lineno", None)
+        )
+        is_augassign = full and isinstance(node, ast.AugAssign) and not same_line_as_parent
+        deletable_stmt = (
             full
+            and isinstance(parent, STATEMENT_CONTAINERS)
+            and not same_line_as_parent
             and (
-                isinstance(
-                    node,
-                    (
-                        ast.Compare,
-                        ast.BinOp,
-                        ast.BoolOp,
-                        ast.UnaryOp,
-                        ast.Constant,
-                        ast.Call,
-                    ),
+                (
+                    isinstance(node, ast.Expr)
+                    and not isinstance(node.value, ast.Constant)
                 )
-                or (isinstance(parent, ast.Return) and parent.value is node)
-                or condition
-                or while_condition
+                or isinstance(node, ast.AugAssign)
+            )
+        )
+        is_expression = not isinstance(node, ast.stmt)
+        selectable = (
+            probe
+            or is_augassign
+            or deletable_stmt
+            or (
+                full
+                and (
+                    isinstance(
+                        node,
+                        (
+                            ast.Compare,
+                            ast.BinOp,
+                            ast.BoolOp,
+                            ast.UnaryOp,
+                            ast.Constant,
+                            ast.Call,
+                        ),
+                    )
+                    or (isinstance(parent, ast.Return) and parent.value is node)
+                    or condition
+                    or while_condition
+                )
             )
         )
         # Docstrings, annotations and f-string internals are not runtime mutation targets.
@@ -314,6 +355,8 @@ def discover(source: Source, profile: str) -> list[Site]:
                     full,
                     condition,
                     while_condition,
+                    is_expression,
+                    deletable_stmt,
                 )
             )
         for name, value in ast.iter_fields(node):
@@ -453,6 +496,18 @@ def source_proposals(site: Site) -> list[Edit]:
         if safe_ast_dump(replacement) != safe_ast_dump(node):
             edits.append(site.edit(rule, f"({safe_unparse(replacement)})"))
 
+    if isinstance(node, ast.AugAssign):
+        for op in BINARY.get(type(node.op), ()):
+            amended = ast.AugAssign(target=node.target, op=op(), value=node.value)
+            edits.append(
+                site.edit(
+                    "augassign-operator",
+                    safe_unparse(amended),
+                    is_expression=False,
+                )
+            )
+    if site.deletable_stmt:
+        edits.append(site.edit("statement-delete", "pass", is_expression=False))
     if isinstance(node, ast.BinOp):
         for op in BINARY.get(type(node.op), ()):
             add(
