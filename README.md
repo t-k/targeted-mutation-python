@@ -272,6 +272,21 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--write-baseline <FILE>` | — | Atomically write current gap IDs (excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3` |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
 | `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan |
+| `-q, --quiet` | `false` | Suppress progress updates and advisory warnings on `stderr` |
+| `--no-config` | `false` | Ignore `[tool.tmt]` defaults in `pyproject.toml` |
+
+### Project configuration (`pyproject.toml`)
+
+You can store default `analyze` options under `[tool.tmt]` in `<root>/pyproject.toml` (loaded automatically unless `--no-config` is passed; explicit CLI flags always override):
+
+```toml
+[tool.tmt]
+paths = ["src"]
+deterministic = true
+jobs = 4
+format = "text"
+exclude_rule = ["return-value"]
+```
 
 ---
 

@@ -60,6 +60,7 @@ class Options:
     check_weakened: bool = True
     verify_witnesses: bool = False
     runner: str = "spawn"
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class Report:
     resumed: int = 0
     forkserver_runs: int = 0
     forkserver_warning: str | None = None
+    pruning_warning: str | None = None
 
     @property
     def exit_code(self):
@@ -129,11 +131,38 @@ def trial_status(trial: Trial, baseline: Trial) -> str:
     return "failed"
 
 
+def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
+    if trial.transport_error:
+        reason = "trial worker transport failed"
+    elif trial.code not in (0, 1):
+        reason = f"pytest exited with code {trial.code}"
+    elif trial.collected != baseline.collected:
+        reason = "pytest collected test inventory differed from baseline"
+    elif trial.code == 0 and trial.signature != baseline.signature:
+        reason = "pytest test outcomes differed from baseline"
+    elif trial.code == 1 and not trial.failure_after_activation:
+        reason = "pytest failed without activating the mutation in the failing test"
+    elif trial.code == 1 and trial.started != baseline.started[: len(trial.started)]:
+        reason = "pytest test execution order differed from baseline"
+    elif not trial.active and (baseline.spawned or trial.spawned):
+        reason = "mutation was not activated in the main process (subprocess was spawned)"
+    elif not trial.active and not trial.activation_known:
+        reason = "mutation activation could not be verified (tracer lost or bytecode position unavailable)"
+    elif not trial.active:
+        reason = "mutation was not activated"
+    else:
+        reason = f"trial ended with {run}"
+    return f"{reason}: {trial.detail}" if trial.detail else reason
+
+
 class Campaign:
-    def __init__(self, root: Path, selection: Selection, options: Options):
+    def __init__(
+        self, root: Path, selection: Selection, options: Options, progress=None
+    ):
         self.root = root.resolve()
         self.selection = selection
         self.options = options
+        self.progress = progress
 
     def _sites(self, root, *, include_unchanged=False):
         if not include_unchanged:
@@ -255,6 +284,13 @@ class Campaign:
                 spawned=baseline.spawned or probe.spawned,
                 bypassed=baseline.bypassed or probe.bypassed,
             )
+            if self.options.deterministic and (baseline.spawned or baseline.bypassed):
+                reasons = []
+                if baseline.spawned:
+                    reasons.append("subprocess spawned during baseline")
+                if baseline.bypassed:
+                    reasons.append("observed file executed outside import hook")
+                report.pruning_warning = "; ".join(reasons)
             report.tests = len(baseline.collected)
             mutants = self._edits(sites, probe.observations, workspace.seed, previous)
             unchanged_edit_ids = {
@@ -272,7 +308,7 @@ class Campaign:
                 configuration = {
                     key: value
                     for key, value in asdict(self.options).items()
-                    if key not in {"checkpoint", "output_files"}
+                    if key not in {"checkpoint", "output_files", "quiet"}
                 }
                 configuration["baseline"] = (
                     baseline.signature,
@@ -339,9 +375,19 @@ class Campaign:
                     jobs[pool.submit(self._evaluate, edit, obs, runner, baseline)] = (
                         index
                     )
+            total = len(mutants)
+            done = len(completed)
+            killed_so_far = sum(r.status == "killed" for r in completed.values())
+            gaps_so_far = sum(r.status in GAPS for r in completed.values())
+            incomplete_so_far = sum(r.status in INCOMPLETE for r in completed.values())
+            last_report = monotonic()
             for future in as_completed(jobs):
                 outcome, probe_runs, source_runs, pruned, audited = future.result()
                 completed[jobs[future]] = outcome
+                done += 1
+                killed_so_far += outcome.status == "killed"
+                gaps_so_far += outcome.status in GAPS
+                incomplete_so_far += outcome.status in INCOMPLETE
                 report.probe_replays += probe_runs
                 report.source_runs += source_runs
                 report.avoided += pruned and outcome.status == "input-gap"
@@ -356,6 +402,16 @@ class Campaign:
                             "has_sample": outcome.observed_operands is not None,
                         },
                     )
+                now = monotonic()
+                if (
+                    self.progress is not None
+                    and not self.options.quiet
+                    and (now - last_report >= 2.0)
+                ):
+                    self.progress(
+                        done, total, killed_so_far, gaps_so_far, incomplete_so_far
+                    )
+                    last_report = now
             report.results = [completed[i] for i in range(len(mutants))]
         except BaseException:
             runner.cancel()
@@ -549,7 +605,12 @@ class Campaign:
             else:
                 status = classify(route, observation, run, trial.active)
             evidence = "source-replay" if storage == "physical" else "replayed"
-            detail = trial.detail if status in INCOMPLETE else ""
+            if status == "error":
+                detail = error_reason(trial, baseline, run)
+            elif status in INCOMPLETE:
+                detail = trial.detail
+            else:
+                detail = ""
         audited = self.options.audit and storage_needed(pruned, evidence, status)
         if audited:
             physical = runner.execute("physical", edit=edit, use_forkserver=False)

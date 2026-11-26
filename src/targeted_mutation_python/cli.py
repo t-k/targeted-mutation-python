@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import tempfile
+import tomllib
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -120,7 +121,120 @@ def analysis_parser():
     parser.add_argument(
         "--checkpoint", type=Path, help="resume an identical incomplete campaign"
     )
+    parser.add_argument(
+        "-q", "--quiet", action="store_true", help="suppress progress and advisory output on stderr"
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="ignore [tool.tmt] configuration in pyproject.toml",
+    )
     return parser
+
+
+def load_project_config(root: Path) -> dict:
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return {}
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    section = data.get("tool", {}).get("tmt", {})
+    if not isinstance(section, dict):
+        raise ValueError(f"[tool.tmt] in {pyproject} must be a table")
+    return section
+
+
+def apply_project_config(
+    options: argparse.Namespace, config: dict, cli_args: list[str]
+) -> None:
+    def cli_has(*flags: str) -> bool:
+        for token in cli_args:
+            for flag in flags:
+                if token == flag or (flag.startswith("--") and token.startswith(flag + "=")):
+                    return True
+        return False
+
+    def expect_bool(key: str, value: object) -> bool:
+        if type(value) is not bool:
+            raise ValueError(f"[tool.tmt].{key} must be a boolean")
+        return value
+
+    def expect_str_list(key: str, value: object) -> list[str]:
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ValueError(f"[tool.tmt].{key} must be a list of strings")
+        return list(value)
+
+    bool_map = {
+        "deterministic": ("deterministic", ("--deterministic",)),
+        "verify_survivors": ("verify_survivors", ("--verify-survivors",)),
+        "audit": ("audit", ("--audit",)),
+        "verify_witnesses": (
+            "verify_witnesses",
+            ("--verify-witnesses", "--suggest-assertions"),
+        ),
+        "show_unreached": ("show_unreached", ("--show-unreached",)),
+        "quiet": ("quiet", ("-q", "--quiet")),
+        "no_weakened_tests": ("no_weakened_tests", ("--no-weakened-tests",)),
+        "undo_changes": ("undo_changes", ("--undo-changes",)),
+    }
+    for key, (attr, flags) in bool_map.items():
+        if key in config and not cli_has(*flags):
+            setattr(options, attr, expect_bool(key, config[key]))
+
+    list_map = {
+        "exclude": ("exclude", ("--exclude",)),
+        "copy_exclude": ("copy_exclude", ("--copy-exclude",)),
+        "exclude_rule": ("exclude_rule", ("--exclude-rule",)),
+        "test": ("test", ("--test",)),
+        "lines": ("lines", ("--lines",)),
+    }
+    for key, (attr, flags) in list_map.items():
+        if key in config and not cli_has(*flags):
+            setattr(options, attr, expect_str_list(key, config[key]))
+
+    if "paths" in config and not options.paths:
+        options.paths = expect_str_list("paths", config["paths"])
+    if "mutators" in config and not cli_has(
+        "--mutators", "--full", "--source-only", "--conventional"
+    ):
+        val = config["mutators"]
+        if val not in {"targeted", "full", "source-only", "conventional"}:
+            raise ValueError(f"invalid [tool.tmt].mutators: {val!r}")
+        options.mutators = val
+    if "jobs" in config and not cli_has("-j", "--jobs"):
+        val = config["jobs"]
+        if type(val) is not int:
+            raise ValueError("[tool.tmt].jobs must be an integer")
+        options.jobs = val
+    if "timeout" in config and not cli_has("--timeout"):
+        val = config["timeout"]
+        if type(val) not in (int, float):
+            raise ValueError("[tool.tmt].timeout must be a number")
+        options.timeout = float(val)
+    if "runner" in config and not cli_has("--runner"):
+        val = config["runner"]
+        if val not in {"spawn", "forkserver"}:
+            raise ValueError(f"invalid [tool.tmt].runner: {val!r}")
+        options.runner = val
+    if "format" in config and not cli_has("--format"):
+        val = config["format"]
+        if val not in {"text", "json", "jsonl", "sarif"}:
+            raise ValueError(f"invalid [tool.tmt].format: {val!r}")
+        options.format = val
+    if "baseline" in config and not cli_has("--baseline"):
+        val = config["baseline"]
+        if not isinstance(val, str):
+            raise ValueError("[tool.tmt].baseline must be a string path")
+        options.baseline = Path(val)
+    if "since" in config and not cli_has("--since"):
+        val = config["since"]
+        if not isinstance(val, str):
+            raise ValueError("[tool.tmt].since must be a string")
+        options.since = val
+    if "shard" in config and not cli_has("--shard"):
+        val = config["shard"]
+        if not isinstance(val, str):
+            raise ValueError("[tool.tmt].shard must be a string")
+        options.shard = val
 
 
 def atomic_text(path, text):
@@ -165,6 +279,10 @@ def run_analyze(arguments):
     options = parser.parse_intermixed_args(arguments)
     if not options.root.is_dir():
         parser.error("--root must be a directory")
+    if not options.no_config:
+        config = load_project_config(options.root.resolve())
+        if config:
+            apply_project_config(options, config, arguments)
     if options.runner == "forkserver" and not forkserver_supported():
         parser.error("--runner forkserver is supported on Linux only")
     if options.jobs < 1 or (
@@ -208,6 +326,14 @@ def run_analyze(arguments):
         root, options.paths, options.lines, options.since, tuple(options.exclude)
     )
     previous = baseline_ids(options.baseline) if options.baseline else set()
+    def _emit_progress(done, total, killed, gaps, incomplete):
+        print(
+            f"targeted-mutation-python: {done}/{total} evaluated "
+            f"({killed} killed, {gaps} gaps, {incomplete} incomplete)",
+            file=sys.stderr,
+            flush=True,
+        )
+
     campaign = Campaign(
         root,
         selection,
@@ -229,12 +355,19 @@ def run_analyze(arguments):
             check_weakened=not options.no_weakened_tests,
             verify_witnesses=options.verify_witnesses,
             runner=options.runner,
+            quiet=options.quiet,
         ),
+        progress=_emit_progress,
     )
     report = campaign.list() if options.list else campaign.run()
-    if report.forkserver_warning:
+    if report.forkserver_warning and not options.quiet:
         print(
             f"targeted-mutation-python: using fresh subprocesses ({clean(report.forkserver_warning)})",
+            file=sys.stderr,
+        )
+    if report.pruning_warning and not options.quiet:
+        print(
+            f"targeted-mutation-python: observation-based pruning disabled ({clean(report.pruning_warning)})",
             file=sys.stderr,
         )
     if previous:

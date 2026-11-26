@@ -23,15 +23,28 @@ def test_directives_use_comments_and_preserve_reasons(tmp_path):
     path.write_text(
         'example = "# tmt:ignore no"\n'
         "# tmt:ignore invariant\n"
+        "# follow-up comment\n"
         "left = a < b\n"
         "right = a != b  # tmt:ignore output\n"
         "normal = a == b\n"
+        "# tmt:ignore trailing"
     )
     assert [s.ignore for s in discover(load_source(path, tmp_path), "targeted")] == [
         "invariant",
         "output",
         None,
     ]
+
+
+def test_three_term_boolean_operand_drops_each_term(tmp_path):
+    path = tmp_path / "b.py"
+    path.write_text("def f(a, b, c):\n    return a and b and c\n")
+    sites = discover(load_source(path, tmp_path), "full")
+    bool_site = next(s for s in sites if s.expression == "a and b and c")
+    repls = {
+        e.replacement for e in proposals(bool_site) if e.rule == "boolean-operand"
+    }
+    assert repls == {"(b and c)", "(a and c)", "(a and b)"}
 
 
 def test_full_catalogue_and_chained_compares(tmp_path):

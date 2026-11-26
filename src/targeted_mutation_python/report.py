@@ -137,13 +137,14 @@ def sarif(report, root):
             },
             "region": region,
         }
+        message = f"{result.status}: {edit.expression} → {edit.replacement}"
+        if result.detail:
+            message = f"{message} ({clean(result.detail)})"
         entries.append(
             {
                 "ruleId": edit.rule,
                 "level": "error" if result.status in INCOMPLETE else "warning",
-                "message": {
-                    "text": f"{result.status}: {edit.expression} → {edit.replacement}"
-                },
+                "message": {"text": message},
                 "locations": [{"physicalLocation": location}],
                 "partialFingerprints": {"targetedMutationId/v1": edit.id},
                 "properties": {"status": result.status, "evidence": result.evidence},
