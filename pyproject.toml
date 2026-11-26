@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "targeted-mutation-python"
+name = "targeted-mutation"
 version = "0.1.0"
 description = "Observation-guided mutation testing for Python and pytest"
 readme = "README.md"
@@ -28,6 +28,7 @@ Repository = "https://github.com/t-k/targeted-mutation-python"
 Issues = "https://github.com/t-k/targeted-mutation-python/issues"
 
 [project.scripts]
+targeted-mutation = "targeted_mutation_python.cli:main"
 targeted-mutation-python = "targeted_mutation_python.cli:main"
 tmtpy = "targeted_mutation_python.cli:main"
 

@@ -22,7 +22,7 @@ from .scope import select
 
 def _version():
     try:
-        return version("targeted-mutation-python")
+        return version("targeted-mutation")
     except PackageNotFoundError:
         return "0.1.0"
 

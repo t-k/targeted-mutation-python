@@ -1,5 +1,6 @@
 # targeted-mutation-python
 
+[![PyPI](https://img.shields.io/pypi/v/targeted-mutation.svg)](https://pypi.org/project/targeted-mutation/)
 [![Python: 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](#quick-start)
 [![CI](https://github.com/t-k/targeted-mutation-python/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -34,10 +35,10 @@ Conventional Python mutation tools (`mutmut`, `pytest-gremlins`, `cosmic-ray`) a
 
 - **CPython 3.11–3.14** on **Linux or macOS** (POSIX process groups are required).
 - **`pytest` (`>=8,<10`)** installed in the same Python environment as the target project and its test dependencies.
-- Install both entry points—`targeted-mutation-python` and the short alias `tmtpy`—into your project's virtual environment:
+- Install the `targeted-mutation` package (providing `tmtpy`, `targeted-mutation-python`, and `targeted-mutation` entry points) into your project's virtual environment:
 
 ```sh
-python -m pip install /path/to/targeted-mutation-python
+python -m pip install targeted-mutation
 ```
 
 > **Security note:** Like `pytest`, `tmtpy` imports and executes target project and test code with your user permissions. Run it only on code you trust. Mutation trials execute inside temporary snapshots rather than modifying your working tree in place (only explicit `--output`, `--write-baseline`, and `--checkpoint` paths are written on the host).
