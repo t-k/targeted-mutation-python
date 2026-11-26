@@ -24,3 +24,19 @@ python benchmarks/compare.py --rounds 3 --output benchmark.json
 ```
 
 The harness uses one worker, fresh project directories, a fixed Python hash seed and rotated execution order. It times full campaigns with each tool's catalogue and then matches edits by expression. Tool-specific result parsing occurs outside the timer. Cosmic Ray's measured time includes init, baseline and exec.
+
+## Replay and comparison-probe improvements
+
+The following measurements used one worker on the same Mac and CPython 3.12.13 for both versions. The reference was commit `d026a18`. Campaign timings are medians of three alternating runs after warmup. The probe timing is the median of five samples of 50,000 compiled comparisons.
+
+| Workload | Reference | Optimized | Time reduction |
+| --- | ---: | ---: | ---: |
+| Two-comparison campaign | 0.906 s | 0.696 s | 23% |
+| Campaign with a 50,000-comparison test | 0.962 s | 0.696 s | 28% |
+| Integer-literal observation | 546 ns | 258 ns | 53% |
+
+Both campaigns produced identical JSON reports, including the same six candidates and two avoided replays. A separate one-pass peer run measured 0.640 s for TMT deterministic and 0.404 s for Mutmut with their respective catalogues. The matched edits retained identical verdicts. See the [paired timings](results/2026-11-26-replay-performance.json), [peer results](results/2026-11-26-macos-arm64-cpython312-after.json) and [performance design](../docs/design/performance.md).
+
+```sh
+python benchmarks/replay_performance.py --reference d026a18 --rounds 3 --output replay.json
+```

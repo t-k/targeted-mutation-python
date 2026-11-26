@@ -1,0 +1,106 @@
+{
+  "reference": "d026a18d19edb91d16fedb63c65ad089c240d368",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.12.13",
+  "rounds": 3,
+  "probe": {
+    "reference": {
+      "ns_per_comparison": [
+        598.935,
+        546.055,
+        545.32666,
+        537.8875,
+        570.7925
+      ],
+      "median_ns": 546.055
+    },
+    "working": {
+      "ns_per_comparison": [
+        258.0425,
+        273.32916,
+        272.9025,
+        254.5675,
+        252.44666
+      ],
+      "median_ns": 258.0425
+    }
+  },
+  "campaign": {
+    "two-comparisons": {
+      "seconds": {
+        "reference": [
+          0.9018896659999882,
+          0.906031209000048,
+          0.9240691249997326
+        ],
+        "working": [
+          0.6979472909997639,
+          0.6957347079996907,
+          0.6938366669996867
+        ]
+      },
+      "median_seconds": {
+        "reference": 0.906031209000048,
+        "working": 0.6957347079996907
+      },
+      "counts": {
+        "sites": 2,
+        "tests": 2,
+        "candidates": 6,
+        "killed": 3,
+        "survived": 3,
+        "mutants_run": 6,
+        "unreached": 0,
+        "incomplete": 0,
+        "survivor_breakdown": {
+          "reported": 3,
+          "suppressed": 0
+        },
+        "mutation_replays": 4,
+        "source_runs": 0,
+        "avoided": 2,
+        "audit_runs": 0,
+        "resumed": 0
+      },
+      "reports_match": true
+    },
+    "comparison-loop": {
+      "seconds": {
+        "reference": [
+          0.962277166000149,
+          0.9588780419999239,
+          0.9625307080000312
+        ],
+        "working": [
+          0.6960925000003044,
+          0.7314011250000476,
+          0.6862794999997277
+        ]
+      },
+      "median_seconds": {
+        "reference": 0.962277166000149,
+        "working": 0.6960925000003044
+      },
+      "counts": {
+        "sites": 2,
+        "tests": 3,
+        "candidates": 6,
+        "killed": 3,
+        "survived": 3,
+        "mutants_run": 6,
+        "unreached": 0,
+        "incomplete": 0,
+        "survivor_breakdown": {
+          "reported": 3,
+          "suppressed": 0
+        },
+        "mutation_replays": 4,
+        "source_runs": 0,
+        "avoided": 2,
+        "audit_runs": 0,
+        "resumed": 0
+      },
+      "reports_match": true
+    }
+  }
+}

@@ -1,0 +1,118 @@
+{
+  "python": "3.12.13",
+  "os": "macOS-27.2.1-arm64-arm-64bit",
+  "versions": {
+    "pytest": "9.2.0",
+    "mutmut": "3.8.1",
+    "pytest-gremlins": "1.15.0",
+    "cosmic-ray": "8.9.0"
+  },
+  "samples": [
+    {
+      "pytest_seconds": 0.09827883300022222,
+      "tmt-deterministic": {
+        "seconds": 0.640105333000065,
+        "candidates": 6,
+        "edits": {
+          "cost > 5000": "killed",
+          "cost < 5000": "killed",
+          "cost >= 4999": "survived",
+          "age > 18": "survived",
+          "age < 18": "killed",
+          "age >= 17": "survived"
+        },
+        "avoided": 2,
+        "common_edits": {
+          "age < 18": "killed",
+          "age > 18": "survived",
+          "cost < 5000": "killed",
+          "cost > 5000": "killed"
+        },
+        "disagreements": []
+      },
+      "tmt-conventional": {
+        "seconds": 0.882743415999812,
+        "candidates": 4,
+        "edits": {
+          "cost > 5000": "killed",
+          "cost < 5000": "killed",
+          "age > 18": "survived",
+          "age < 18": "killed"
+        },
+        "avoided": 0,
+        "common_edits": {
+          "age < 18": "killed",
+          "age > 18": "survived",
+          "cost < 5000": "killed",
+          "cost > 5000": "killed"
+        },
+        "disagreements": []
+      },
+      "mutmut": {
+        "seconds": 0.4035243329999503,
+        "candidates": 4,
+        "edits": {
+          "cost > 5000": "killed",
+          "cost >= 5001": "killed",
+          "age > 18": "survived",
+          "age >= 19": "survived"
+        },
+        "common_edits": {
+          "age > 18": "survived",
+          "cost > 5000": "killed"
+        },
+        "disagreements": []
+      },
+      "pytest-gremlins": {
+        "seconds": 1.2255556250001973,
+        "candidates": 10,
+        "edits": {
+          "cost > 5000": "killed",
+          "cost < 5000": "killed",
+          "age > 18": "survived",
+          "age < 18": "killed"
+        },
+        "descriptions": [
+          ">= to <",
+          ">= to >",
+          "boundary shift +/-1",
+          "return value to None"
+        ],
+        "common_edits": {
+          "age < 18": "killed",
+          "age > 18": "survived",
+          "cost < 5000": "killed",
+          "cost > 5000": "killed"
+        },
+        "disagreements": []
+      },
+      "cosmic-ray": {
+        "seconds": 2.0258601239997915,
+        "candidates": 14,
+        "edits": {
+          "cost == 5000": "survived",
+          "age == 18": "survived",
+          "cost != 5000": "killed",
+          "age != 18": "killed",
+          "cost < 5000": "killed",
+          "age < 18": "killed",
+          "cost <= 5000": "killed",
+          "age <= 18": "killed",
+          "cost > 5000": "killed",
+          "age > 18": "survived",
+          "cost >= 5001": "killed",
+          "cost >= 4999": "survived",
+          "age >= 19": "survived",
+          "age >= 17": "survived"
+        },
+        "common_edits": {
+          "age < 18": "killed",
+          "age > 18": "survived",
+          "cost < 5000": "killed",
+          "cost > 5000": "killed"
+        },
+        "disagreements": []
+      }
+    }
+  ]
+}
