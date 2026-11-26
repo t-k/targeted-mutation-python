@@ -21,6 +21,12 @@ OPERATORS = {
     "!=": operator.ne,
 }
 ORDERED = frozenset({"<", "<=", ">", ">="})
+# Bits 0, 1, and 2 encode less, equal, and greater. See verification/lean/Observation.lean.
+OUTCOME_MASKS = {"<": 1, "<=": 3, ">": 4, ">=": 6, "==": 2, "!=": 5}
+
+
+def is_observable_type(kind: type) -> bool:
+    return kind is int or kind is float or kind is str or kind is bytes
 
 
 def stable_id(*parts: str) -> str:
@@ -58,41 +64,50 @@ class Observation:
     def add(self, left: object, right: object, test: str | None) -> None:
         self.hits += 1
         kind = type(left)
-        if kind is not type(right) or kind not in (int, float, str, bytes):
+        if kind is not type(right):
             self.unknown = True
             return
-        if kind is float and not (math.isfinite(left) and math.isfinite(right)):
-            self.unknown = True
-            return
-        if kind is not int:
-            self.integers = False
-        if kind is not float:
-            self.floats = False
-        if kind in (str, bytes) and max(len(left), len(right)) > 4096:
-            self.unknown = True
-            return
-        relation = (left > right) - (left < right)
         if kind is int:
+            self.floats = False
             delta = left - right
-            if delta < 0 and (self.nearest_below is None or delta > self.nearest_below):
-                self.nearest_below = delta
-            if delta > 0 and (self.nearest_above is None or delta < self.nearest_above):
-                self.nearest_above = delta
-        if kind is float:
+            if delta < 0:
+                relation = -1
+                if self.nearest_below is None or delta > self.nearest_below:
+                    self.nearest_below = delta
+            elif delta > 0:
+                relation = 1
+                if self.nearest_above is None or delta < self.nearest_above:
+                    self.nearest_above = delta
+            else:
+                relation = 0
+        elif kind is float and math.isfinite(left) and math.isfinite(right):
+            self.integers = False
+            relation = (left > right) - (left < right)
             if relation < 0 and (self.float_below is None or left > self.float_below):
                 self.float_below = left
             if relation > 0 and (self.float_above is None or left < self.float_above):
                 self.float_above = left
+        elif (kind is str or kind is bytes) and max(len(left), len(right)) <= 4096:
+            self.integers = self.floats = False
+            relation = (left > right) - (left < right)
+        else:
+            self.unknown = True
+            return
         current = self.samples.get(relation)
         if current is None or (current[2] is None and test is not None):
             self.samples[relation] = (left, right, test)
 
     def infection(self, old: Op, new: Op, shift: int = 0) -> Sample | None:
+        if not shift:
+            changes = OUTCOME_MASKS[old] ^ OUTCOME_MASKS[new]
+            for relation, sample in self.samples.items():
+                if changes & (1 << (relation + 1)):
+                    return sample
+            return None
         for left, right, test in self.samples.values():
-            if shift and (type(left) is not int or type(right) is not int):
+            if type(left) is not int or type(right) is not int:
                 continue
-            effective_right = right + shift if shift else right
-            if OPERATORS[old](left, right) != OPERATORS[new](left, effective_right):
+            if OPERATORS[old](left, right) != OPERATORS[new](left, right + shift):
                 return left, right, test
         return None
 

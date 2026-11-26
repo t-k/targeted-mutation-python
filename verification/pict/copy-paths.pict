@@ -1,0 +1,4 @@
+Native: success, unavailable, partial
+Fallback: command, python, none
+Resource: file, link
+IF [Native] = "success" THEN [Fallback] = "none" ELSE [Fallback] <> "none";

@@ -9,9 +9,40 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
 
 from .scope import OMIT
+
+
+@cache
+def _mac_copyfile():
+    try:
+        import ctypes
+
+        copyfile = ctypes.CDLL("/usr/lib/libSystem.B.dylib").copyfile
+    except (AttributeError, ImportError, OSError):
+        return None
+    copyfile.argtypes = (
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    )
+    copyfile.restype = ctypes.c_int
+    return copyfile
+
+
+def _mac_clone(source: Path, destination: Path) -> bool:
+    copyfile = _mac_copyfile()
+    # COPYFILE_RECURSIVE | COPYFILE_CLONE preserves symlinks and tries CoW per file.
+    return (
+        copyfile is not None
+        and copyfile(
+            os.fsencode(source), os.fsencode(destination), None, (1 << 15) | (1 << 24)
+        )
+        == 0
+    )
 
 
 class Workspace:
@@ -59,14 +90,21 @@ class Workspace:
         with tempfile.TemporaryDirectory(prefix="trial-", dir=self.storage) as temp:
             sandbox = Path(temp)
             project = sandbox / "project"
-            if sys.platform == "darwin":
-                command = ["/bin/cp", "-cRP", str(self.seed), str(project)]
-            elif sys.platform.startswith("linux") and shutil.which("cp"):
-                command = ["cp", "-a", "--reflink=auto", str(self.seed), str(project)]
-            else:
-                command = []
-            if not command or subprocess.run(command, capture_output=True).returncode:
-                if project.exists():
-                    shutil.rmtree(project)
-                shutil.copytree(self.seed, project, symlinks=True)
+            self._copy_to(project)
             yield sandbox, project
+
+    def _copy_to(self, project: Path) -> None:
+        if sys.platform == "darwin":
+            if _mac_clone(self.seed, project):
+                return
+            if project.exists():
+                shutil.rmtree(project)
+            command = ["/bin/cp", "-cRP", str(self.seed), str(project)]
+        elif sys.platform.startswith("linux") and shutil.which("cp"):
+            command = ["cp", "-a", "--reflink=auto", str(self.seed), str(project)]
+        else:
+            command = []
+        if not command or subprocess.run(command, capture_output=True).returncode:
+            if project.exists():
+                shutil.rmtree(project)
+            shutil.copytree(self.seed, project, symlinks=True)

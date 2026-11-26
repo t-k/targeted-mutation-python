@@ -1,0 +1,6 @@
+Backend	Notice	Child	Timeout
+event	exit	exited	regular
+event	exit	running	short
+event	empty	exited	short
+event	empty	running	short
+unavailable	empty	running	regular

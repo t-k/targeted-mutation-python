@@ -1,0 +1,4 @@
+Native	Fallback	Resource
+success	none	link
+partial	python	link
+unavailable	command	file

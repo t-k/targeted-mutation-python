@@ -6,13 +6,16 @@ import errno
 import hashlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
 import threading
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 
 from .discovery import load_source
 from .model import Edit, Observation
@@ -82,6 +85,51 @@ def signal_group(pid: int, sig: signal.Signals) -> None:
     except OSError as error:
         if error.errno != errno.ESRCH:
             raise
+
+
+def _event_wait(pid: int, timeout: float) -> bool | None:
+    # CPython 3.15 handles exit events in subprocess.wait itself.
+    if sys.version_info >= (3, 15) or timeout > 86_400:
+        return None
+    try:
+        if hasattr(os, "pidfd_open"):
+            descriptor = os.pidfd_open(pid)
+            try:
+                poller = select.poll()
+                poller.register(descriptor, select.POLLIN)
+                return any(
+                    events & select.POLLIN for _, events in poller.poll(timeout * 1000)
+                )
+            finally:
+                os.close(descriptor)
+        if hasattr(select, "kqueue"):
+            with closing(select.kqueue()) as queue:
+                watch = select.kevent(
+                    pid,
+                    filter=select.KQ_FILTER_PROC,
+                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                    fflags=select.KQ_NOTE_EXIT,
+                )
+                return any(
+                    event.fflags & select.KQ_NOTE_EXIT
+                    and not event.flags & select.KQ_EV_ERROR
+                    for event in queue.control([watch], 1, timeout)
+                )
+    except OSError:
+        # The kernel may lack support, deny access, or observe an already-exited PID.
+        pass
+    return None
+
+
+def wait_for_exit(process: subprocess.Popen, timeout: float) -> int:
+    if process.returncode is not None:
+        return process.returncode
+    if timeout <= 0:
+        return process.wait(timeout=0)
+    deadline = monotonic() + timeout
+    if _event_wait(process.pid, timeout) and (status := process.poll()) is not None:
+        return status
+    return process.wait(timeout=max(0.0, deadline - monotonic()))
 
 
 class Runner:
@@ -177,12 +225,12 @@ class Runner:
                         self.running.add(process.pid)
                     timed_out = False
                     try:
-                        process.wait(timeout=self.timeout)
+                        wait_for_exit(process, self.timeout)
                     except subprocess.TimeoutExpired:
                         timed_out = True
                         signal_group(process.pid, signal.SIGTERM)
                         try:
-                            process.wait(timeout=0.4)
+                            wait_for_exit(process, 0.4)
                         except subprocess.TimeoutExpired:
                             signal_group(process.pid, signal.SIGKILL)
                             process.wait()

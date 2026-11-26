@@ -1,0 +1,9 @@
+Route	Scalar	Operator
+literal	integer	ordered
+literal	float	equality
+dynamic	bytes	ordered
+dynamic	float	ordered
+literal	text	ordered
+dynamic	text	equality
+dynamic	integer	equality
+literal	bytes	equality

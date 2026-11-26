@@ -16,7 +16,7 @@ import weakref
 from pathlib import Path
 
 from .discovery import load_source
-from .model import Observation, stable_id
+from .model import Observation, is_observable_type, stable_id
 
 
 def pack(value):
@@ -38,6 +38,17 @@ class Taps:
         self.context = contextvars.ContextVar("test", default=None)
         self.lock = threading.Lock()
 
+    def constant_rhs(self, site, value, literal):
+        with self.lock:
+            obs = self.observations.get(site)
+            if obs is None:
+                obs = self.observations[site] = Observation()
+            if len(self.pending) < 4096 and is_observable_type(type(value)):
+                obs.add(value, literal, self.context.get())
+            else:
+                obs.unknown = True
+        return value
+
     def left(self, site, value):
         key = (id(sys._getframe(1)), site)
         with self.lock:
@@ -47,7 +58,7 @@ class Taps:
             if key in self.pending or len(self.pending) >= 4096:
                 obs.unknown = True
             if len(self.pending) < 4096:
-                if type(value) in (int, float, str, bytes):
+                if is_observable_type(type(value)):
                     self.pending[key] = value
                 else:
                     obs.unknown = True
@@ -95,6 +106,17 @@ def project_location(node):
     return node.lineno, node.col_offset, node.end_lineno, node.end_col_offset
 
 
+def scalar_literal(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant):
+        return is_observable_type(type(node.value))
+    return (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and (type(node.operand.value) is int or type(node.operand.value) is float)
+    )
+
+
 class Instrument(ast.NodeTransformer):
     def __init__(self, name, observations, target):
         self.name = name
@@ -116,11 +138,18 @@ class Instrument(ast.NodeTransformer):
     def visit_Compare(self, node):
         self.generic_visit(node)
         site = self.observations.get(project_location(node))
-        if site is not None:
+        if site is None:
+            return node
+        left, right = node.left, node.comparators[0]
+        if scalar_literal(right):
             node.left = ast.copy_location(
-                self.callback("left", ast.Constant(site), node.left), node.left
+                self.callback("constant_rhs", ast.Constant(site), left, right),
+                left,
             )
-            right = node.comparators[0]
+        else:
+            node.left = ast.copy_location(
+                self.callback("left", ast.Constant(site), left), left
+            )
             node.comparators[0] = ast.copy_location(
                 self.callback("right", ast.Constant(site), right), right
             )

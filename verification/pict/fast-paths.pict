@@ -1,0 +1,5 @@
+Backend: event, unavailable
+Notice: exit, empty
+Child: exited, running
+Timeout: short, regular
+IF [Backend] = "unavailable" THEN [Notice] = "empty";
