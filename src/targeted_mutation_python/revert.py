@@ -28,7 +28,7 @@ def reversions(root: Path, selection, previous):
         for action, a, b, c, d in difflib.SequenceMatcher(
             None, current, past, autojunk=False
         ).get_opcodes():
-            if action == "equal" or not selection.includes(path, a + 1, max(a + 1, b)):
+            if action == "equal" or not selection.reverts(path, a + 1, max(a + 1, b)):
                 continue
             before = "".join(current[a:b])
             after = "".join(past[c:d])

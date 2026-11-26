@@ -11,6 +11,8 @@ import json
 import os
 import sys
 import threading
+import types
+import weakref
 from pathlib import Path
 
 from .discovery import load_source
@@ -30,6 +32,7 @@ class Taps:
         self.pending = {}
         self.observations = {}
         self.active = False
+        self.instrumented_codes = weakref.WeakValueDictionary()
         self.activated_tests = set()
         self.phase = contextvars.ContextVar("phase", default=None)
         self.context = contextvars.ContextVar("test", default=None)
@@ -165,26 +168,26 @@ def physical_tracer(root, edit, taps):
     )
     cache = {}
 
+    def offsets(code):
+        if code not in cache:
+            first, last = target[:2], target[2:]
+            cache[code] = {
+                ins.offset
+                for ins in dis.get_instructions(code)
+                if ins.opname not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}
+                and ins.positions.lineno is not None
+                and ins.positions.col_offset is not None
+                and first <= (ins.positions.lineno, ins.positions.col_offset)
+                and (ins.positions.end_lineno, ins.positions.end_col_offset) <= last
+            }
+        return cache[code]
+
     def trace(frame, event, arg):
         if event == "call":
             if frame.f_code.co_filename != filename:
                 return None
             if target is not None:
-                code = frame.f_code
-                if code not in cache:
-                    first, last = target[:2], target[2:]
-                    cache[code] = {
-                        ins.offset
-                        for ins in dis.get_instructions(code)
-                        if ins.opname
-                        not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS", "NOP"}
-                        and ins.positions.lineno is not None
-                        and ins.positions.col_offset is not None
-                        and first <= (ins.positions.lineno, ins.positions.col_offset)
-                        and (ins.positions.end_lineno, ins.positions.end_col_offset)
-                        <= last
-                    }
-                if not cache[code]:
+                if not offsets(frame.f_code):
                     return None
                 frame.f_trace_lines = False
                 frame.f_trace_opcodes = True
@@ -195,7 +198,20 @@ def physical_tracer(root, edit, taps):
             taps.hit()
         return trace
 
-    return trace
+    def has_position():
+        if target is None or any(cache.values()):
+            return True
+
+        def walk(code):
+            return bool(offsets(code)) or any(
+                walk(item)
+                for item in code.co_consts
+                if isinstance(item, types.CodeType)
+            )
+
+        return walk(compile(path.read_bytes(), filename, "exec", dont_inherit=True))
+
+    return trace, has_position
 
 
 class Loader(importlib.machinery.SourceFileLoader):
@@ -229,7 +245,9 @@ class Loader(importlib.machinery.SourceFileLoader):
         tree = ast.fix_missing_locations(instrument.visit(tree))
         if self.edit and not instrument.found:
             raise ValueError("could not locate replaced expression")
-        return compile(tree, self.path, "exec", dont_inherit=True)
+        code = compile(tree, self.path, "exec", dont_inherit=True)
+        self.taps.instrumented_codes[id(code)] = code
+        return code
 
 
 class Overlay(importlib.abc.MetaPathFinder):
@@ -296,9 +314,20 @@ def main():
         sys.meta_path[index] = overlay
 
     spawned = False
+    bypassed = False
+    observed_paths = {str(root / name) for name in observations}
+    if request["route"] == "overlay":
+        observed_paths.add(str(root / edit["path"]))
 
-    def audit(event, _args):
-        nonlocal spawned
+    def audit(event, args):
+        nonlocal spawned, bypassed
+        if event == "exec" and observed_paths:
+            code = args[0]
+            if (
+                code.co_filename in observed_paths
+                and taps.instrumented_codes.get(id(code)) is not code
+            ):
+                bypassed = True
         if event in {
             "subprocess.Popen",
             "os.fork",
@@ -313,8 +342,9 @@ def main():
 
     import pytest
 
+    trace, has_position = None, None
     if request["route"] == "physical" and edit:
-        trace = physical_tracer(root, edit, taps)
+        trace, has_position = physical_tracer(root, edit, taps)
         threading.settrace(trace)
         # CPython 3.12 selects opcode tracing at installation time.
         sys._getframe().f_trace_opcodes = True
@@ -326,6 +356,7 @@ def main():
             self.started = []
             self.outcomes = []
             self.failure_after_activation = False
+            self.tracing_lost = False
 
         def pytest_collection_finish(self, session):
             self.collected = [item.nodeid for item in session.items]
@@ -333,6 +364,8 @@ def main():
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_protocol(self, item, nextitem):
             self.started.append(item.nodeid)
+            if trace is not None and sys.gettrace() is not trace:
+                self.tracing_lost = True
             token = taps.context.set(item.nodeid)
             try:
                 return (yield)
@@ -397,5 +430,9 @@ def main():
         "outside": sorted(set(outside)),
         "observations": taps.output(),
         "spawned": spawned,
+        "bypassed": bypassed,
+        "activation_known": (
+            taps.active or trace is None or (not plugin.tracing_lost and has_position())
+        ),
     }
     response_path.write_text(json.dumps(response), encoding="utf-8")

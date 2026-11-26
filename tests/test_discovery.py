@@ -88,3 +88,36 @@ def test_float_threshold_uses_adjacent_representable_value(tmp_path):
         edit for edit in proposals(site, summary) if edit.rule == "comparison-threshold"
     ]
     assert threshold.missing == float.fromhex("0x1.3ffffffffffffp+2")
+
+
+def test_deletion_only_diff_can_be_reverted(tmp_path):
+    import subprocess
+
+    from targeted_mutation_python.revert import reversions
+    from targeted_mutation_python.scope import previous_files, select
+
+    path = tmp_path / "m.py"
+    previous = "def f(value):\n    if value < 0: return 0\n    return value\n"
+    path.write_text(previous)
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    git("init", "-q")
+    git("add", "m.py")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "base",
+    )
+    path.write_text("def f(value):\n    return value\n")
+    scope = select(tmp_path, [], [], since="HEAD")
+    assert not scope.includes("m.py", 2, 2)
+    (edit,) = reversions(tmp_path, scope, previous_files(tmp_path, "HEAD"))
+    assert edit.apply(path.read_text()) == previous

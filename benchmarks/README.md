@@ -1,0 +1,26 @@
+# Python mutation tool comparison
+
+The fixture has two `>=` expressions and two pytest tests. One assertion catches a tightened boundary and another test exercises that boundary without asserting the result. This separates wall time from comparison verdicts and the number of edits offered by each tool.
+
+## Recorded serial run
+
+macOS 27.2.1, arm64, CPython 3.12.13, pytest 9.2.0. Each tool ran against its own clean copy. The plain pytest suite took 0.077 s.
+
+| Mode or tool | Wall time | Candidates | Matching conventional edits |
+| --- | ---: | ---: | ---: |
+| TMT deterministic | 0.842 s | 6 | 4 |
+| TMT conventional | 1.040 s | 4 | 4 |
+| Mutmut 3.8.1 | 0.361 s | 4 | 2 |
+| pytest-gremlins 1.15.0 | 1.231 s | 10 | 4 |
+| Cosmic Ray 8.9.0 | 1.852 s | 14 | 4 |
+
+Every matched edit had the same verdict as TMT conventional. TMT deterministic inferred two additional threshold survivors without replaying them. Mutmut finished first on this suite. The fixture, distinct catalogues and single measurement limit the comparison to this run. The [recorded JSON](results/2026-11-26-macos-arm64-cpython312.json) records normalized expressions and verdicts.
+
+## Reproduce
+
+```sh
+python -m pip install pytest==9.2.0 mutmut==3.8.1 pytest-gremlins==1.15.0 cosmic-ray==8.9.0
+python benchmarks/compare.py --rounds 3 --output benchmark.json
+```
+
+The harness uses one worker, fresh project directories, a fixed Python hash seed and rotated execution order. It times full campaigns with each tool's catalogue and then matches edits by expression. Tool-specific result parsing occurs outside the timer. Cosmic Ray's measured time includes init, baseline and exec.

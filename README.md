@@ -11,7 +11,7 @@ python -m pip install /path/to/targeted-mutation-python
 targeted-mutation-python analyze
 ```
 
-For example, create `shipping.py` and `test_shipping.py`:
+This example uses `shipping.py` and `test_shipping.py`.
 
 ```python
 # shipping.py
@@ -92,11 +92,13 @@ JSON and JSONL use schema version 1. Numeric threshold and margin bounds are str
 
 The ordinary and instrumented baselines must agree on collection order and per-test outcomes. The comparison operator still executes in its original Python frame, with the original operands and evaluation order. Exact immutable pairs are summarized by their relation and nearest observations. The solver computes an entire interval from that summary in constant time with respect to its width. Integer operands may exceed 64 bits. Finite float thresholds are adjacent representable values.
 
-Each trial runs in a fresh interpreter and disposable copy of the project. Trivial comparison edits can use an import overlay. Other edits run against a physical source change. When the runner detects a subprocess, it disables observation-based pruning and uses physical edits. Child-only activation, custom import loaders, external state, C extensions and pytest plugins that take over tracing can leave evidence incomplete. Run pytest in its normal serial mode inside each trial and use the tool's `--jobs` or `--shard` for parallelism.
+Each trial runs in a fresh interpreter and disposable copy of the project. The default uses physical source changes. Deterministic mode can use an import overlay for comparison edits. When the runner detects a subprocess or code execution outside the monitored loader, it disables observation-based pruning and uses physical edits. Child-only activation, custom import loaders, external state, C extensions and pytest plugins that take over tracing can leave evidence incomplete. Run pytest in its normal serial mode inside each trial and use the tool's `--jobs` or `--shard` for parallelism.
 
 `--deterministic` assumes repeatable selection, operands, test order and side effects, including all code that reaches the mutation in the instrumented interpreter. The ordinary mode replays comparison candidates. `--verify-survivors` forces their replays even with deterministic pruning enabled. `--audit` checks inferred and overlay verdicts against physical source edits. Overloaded comparisons, partial observations, mixed scalar types and NaN disable proof-based decisions. Reported distinguishing operand values can be unreachable through an application's public API. Concrete verified assertions currently cover directly callable comparison returns.
 
 Use the tool on projects and tests you trust. Relative project writes occur in independent copies. Absolute paths, external services and descendants that change process groups are subject to the same permissions and side effects as running pytest directly. Use `--copy-exclude GLOB` to skip large generated or unrelated project artifacts. The copied project excludes common caches, virtual environments, Git metadata and symlinks that resolve outside the project.
+
+The [benchmark](benchmarks/README.md) records wall time and matching mutation verdicts against Mutmut, pytest-gremlins and Cosmic Ray.
 
 ## Development
 

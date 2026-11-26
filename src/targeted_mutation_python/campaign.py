@@ -159,13 +159,15 @@ class Campaign:
             and int(edit.id, 16) % count == index
         ]
 
+    def _previous(self, include_tests):
+        if not self.options.since or not (self.options.undo_changes or include_tests):
+            return {}
+        sources = frozenset(self.selection.paths if self.options.undo_changes else ())
+        return previous_files(self.root, self.options.since, sources, include_tests)
+
     def list(self):
         sites = self._sites(self.root)
-        previous = (
-            previous_files(self.root, self.options.since)
-            if self.options.undo_changes
-            else {}
-        )
+        previous = self._previous(include_tests=False)
         return Report(
             [
                 Result(edit, "listed", "static", suppression=edit.ignore)
@@ -183,11 +185,7 @@ class Campaign:
                 self.options.copy_exclude,
             )
             workspace.prepare()
-            previous = (
-                previous_files(self.root, self.options.since)
-                if self.options.since
-                else {}
-            )
+            previous = self._previous(include_tests=self.options.check_weakened)
             sites = self._sites(workspace.seed)
             report = Report(sites=len(sites))
             if not sites and not self.options.undo_changes:
@@ -215,6 +213,7 @@ class Campaign:
                     f"instrumented pytest baseline differed\n{probe.detail}"
                 )
             baseline.spawned = baseline.spawned or probe.spawned
+            baseline.bypassed = baseline.bypassed or probe.bypassed
             report.tests = len(baseline.collected)
             mutants = self._edits(sites, probe.observations, workspace.seed, previous)
             checkpoint_path = self.options.checkpoint
@@ -224,7 +223,12 @@ class Campaign:
                     for key, value in asdict(self.options).items()
                     if key not in {"checkpoint", "output_files"}
                 }
-                configuration["baseline"] = baseline.signature
+                configuration["baseline"] = (
+                    baseline.signature,
+                    baseline.spawned,
+                    baseline.bypassed,
+                )
+                configuration["observations"] = probe.observation_digest
                 journal = Checkpoint(
                     checkpoint_path, identity(workspace.seed, configuration, mutants)
                 )
@@ -271,11 +275,11 @@ class Campaign:
                         index
                     )
             for future in as_completed(jobs):
-                outcome, route, audited = future.result()
+                outcome, probe_runs, source_runs, pruned, audited = future.result()
                 completed[jobs[future]] = outcome
-                report.probe_replays += route == "probe"
-                report.source_runs += route == "source"
-                report.avoided += route == "skipped" and outcome.status == "input-gap"
+                report.probe_replays += probe_runs
+                report.source_runs += source_runs
+                report.avoided += pruned and outcome.status == "input-gap"
                 report.audit_runs += audited
                 if checkpoint and outcome.status not in INCOMPLETE:
                     checkpoint.store(
@@ -359,6 +363,7 @@ class Campaign:
             and obs is not None
             and not obs.unknown
             and not baseline.spawned
+            and not baseline.bypassed
         ):
             sample = obs.infection(edit.old_op, edit.new_op, edit.shift)
             observation = "changed" if sample else "same"
@@ -368,30 +373,40 @@ class Campaign:
             and self.options.deterministic
             and not self.options.verify_survivors
         )
+        probe_runs = source_runs = 0
         if pruned:
             status, evidence, detail = "input-gap", "observed", ""
         else:
             storage = (
                 "physical"
-                if baseline.spawned
+                if not self.options.deterministic
+                or baseline.spawned
+                or baseline.bypassed
                 or route == "source"
                 or self.options.profile == "source-only"
                 or not edit.is_expression
                 else "overlay"
             )
             trial = runner.execute(storage, edit=edit)
+            probe_runs += storage == "overlay"
+            source_runs += storage == "physical"
             if storage == "overlay" and (
-                trial.spawned or not trial.active and trial.code in (0, 2, None)
+                trial.spawned
+                or trial.bypassed
+                or not trial.active
+                and trial.code in (0, 2, None)
             ):
                 storage = "physical"
                 trial = runner.execute(storage, edit=edit)
-            if trial.spawned:
+                source_runs += 1
+            if trial.spawned or trial.bypassed:
                 observation = "unknown"
                 sample = None
             run = trial_status(trial, baseline)
             if (
                 run == "passed"
                 and not trial.active
+                and trial.activation_known
                 and not baseline.spawned
                 and not trial.spawned
             ):
@@ -425,7 +440,9 @@ class Campaign:
             witness = verify(runner, outcome, witness)
         return (
             replace(outcome, witness=witness),
-            "skipped" if pruned else route,
+            probe_runs,
+            source_runs,
+            pruned,
             audited,
         )
 

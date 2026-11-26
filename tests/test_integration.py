@@ -98,7 +98,9 @@ def test_failure_in_unactivated_test_is_not_killed(tmp_path):
         "    assert '_tmt_observe_' not in str(qualifies.__globals__.keys()) or "
         "'hit' not in qualifies.__code__.co_names\n",
     )
-    report = Campaign(root, select(root, [], []), Options(jobs=2)).run()
+    report = Campaign(
+        root, select(root, [], []), Options(deterministic=True, verify_survivors=True)
+    ).run()
     assert {r.status for r in report.results} == {"error"}
 
 
@@ -170,3 +172,36 @@ def test_fixture_activates_mutation_before_call(tmp_path):
         next(r for r in report.results if "cost > 5000" in r.edit.replacement).status
         == "killed"
     )
+
+
+def test_folded_constant_condition_keeps_activation(tmp_path):
+    root = project(
+        tmp_path,
+        "def qualifies(value):\n    if value:\n        return 1\n    return 2\n",
+        "from shipping import qualifies\ndef test_true(): assert qualifies(True) == 1\n",
+    )
+    selection = select(root, [], ["src/shipping.py:2"])
+    report = Campaign(root, selection, Options(profile="full")).run()
+    conditions = {
+        r.edit.replacement: r.status
+        for r in report.results
+        if r.edit.rule == "condition-constant"
+    }
+    assert conditions == {"(True)": "source-survivor", "(False)": "killed"}
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_run_path_uses_the_mutant_in_all_loaders(tmp_path, deterministic):
+    root = project(
+        tmp_path,
+        "def qualifies(cost):\n    return cost >= 0\n",
+        "import runpy\nimport shipping\n"
+        "def test_loaded(): assert shipping.qualifies(2)\n"
+        "def test_run_path(): assert runpy.run_path(shipping.__file__)['qualifies'](0)\n",
+    )
+    report = Campaign(
+        root, select(root, [], []), Options(deterministic=deterministic)
+    ).run()
+    boundary = next(r for r in report.results if "cost > 0" in r.edit.replacement)
+    assert boundary.status == "killed"
+    assert boundary.evidence == "source-replay"

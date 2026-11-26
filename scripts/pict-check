@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Check that a generated PICT table includes every mandatory seed row."""
+
+import argparse
+import csv
+from pathlib import Path
+
+
+def table(path):
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        return tuple(next(reader)), {tuple(row) for row in reader if row}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("generated", type=Path)
+    parser.add_argument("seeds", type=Path)
+    args = parser.parse_args()
+    columns, generated = table(args.generated)
+    seed_columns, seeds = table(args.seeds)
+    if columns != seed_columns:
+        parser.error("generated and seed columns differ")
+    if missing := seeds - generated:
+        parser.error(f"mandatory rows missing: {sorted(missing)}")
+    print(f"{len(seeds)} mandatory rows included in {len(generated)} generated cases")
+
+
+if __name__ == "__main__":
+    main()

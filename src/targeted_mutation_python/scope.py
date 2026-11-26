@@ -35,6 +35,13 @@ TEST_DIRS = frozenset({"test", "tests", "testdata", "testing"})
 class Selection:
     paths: tuple[str, ...]
     lines: dict[str, tuple[tuple[int, int], ...]] | None
+    deletion_anchors: dict[str, tuple[int, ...]] | None = None
+
+    def reverts(self, path: str, first: int, last: int) -> bool:
+        anchors = (self.deletion_anchors or {}).get(path, ())
+        return self.includes(path, first, last) or any(
+            first <= line <= last for line in anchors
+        )
 
     def includes(self, path: str, first: int, last: int) -> bool:
         return self.lines is None or any(
@@ -51,7 +58,7 @@ def git(root: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def changed(root: Path, revision: str) -> dict[str, list[tuple[int, int]]]:
+def changed(root: Path, revision: str):
     commit = git(
         root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"
     ).strip()
@@ -66,9 +73,9 @@ def changed(root: Path, revision: str) -> dict[str, list[tuple[int, int]]]:
         "--",
         ".",
     )
-    result = {}
+    result, deletions = {}, {}
     for name in names.split(b"\0"):
-        if not name:
+        if not name.endswith(b".py"):
             continue
         path = os.fsdecode(name)
         diff = git(
@@ -88,12 +95,14 @@ def changed(root: Path, revision: str) -> dict[str, list[tuple[int, int]]]:
             count = int(match[2] or b"1")
             if count:
                 result[path].append((line, line + count - 1))
+            else:
+                deletions.setdefault(path, []).append(line + 1)
     for name in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(
         b"\0"
     ):
         if name:
             result[os.fsdecode(name)] = [(1, 2**63 - 1)]
-    return result
+    return result, deletions
 
 
 def select(
@@ -151,8 +160,17 @@ def select(
         for p in paths
         if not any(fnmatch.fnmatchcase(p, pattern) for pattern in exclude)
     }
-    revision = changed(root, since) if since else None
+    revision, deletions = changed(root, since) if since else (None, {})
     ranges = requested if requested else revision
+    if requested:
+        deletions = {
+            path: [
+                line
+                for line in anchors
+                if any(a <= line <= b for a, b in requested.get(path, ()))
+            ]
+            for path, anchors in deletions.items()
+        }
     if requested and revision is not None:
         ranges = {
             path: [
@@ -164,14 +182,20 @@ def select(
             for path, spans in requested.items()
         }
     if ranges is not None:
-        paths &= ranges.keys()
+        paths &= ranges.keys() | deletions.keys()
     return Selection(
         tuple(sorted(paths)),
-        None if ranges is None else {p: tuple(ranges[p]) for p in paths},
+        None if ranges is None else {p: tuple(ranges.get(p, ())) for p in paths},
+        {p: tuple(deletions[p]) for p in paths if p in deletions},
     )
 
 
-def previous_files(root: Path, revision: str) -> dict[str, bytes | None]:
+def previous_files(
+    root: Path, revision: str, sources=None, include_tests=False
+) -> dict[str, bytes | None]:
+    def needed(name):
+        return sources is None or name in sources or (include_tests and test_file(name))
+
     commit = (
         git(root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}")
         .decode()
@@ -192,23 +216,24 @@ def previous_files(root: Path, revision: str) -> dict[str, bytes | None]:
     files = {}
     for status, filename in zip(names[::2], names[1::2], strict=False):
         name = os.fsdecode(filename)
+        if not needed(name):
+            continue
         files[name] = (
             None if status == b"A" else git(root, "show", f"{commit}:{prefix}{name}")
         )
     for name in git(root, "ls-files", "-z", "--others", "--exclude-standard").split(
         b"\0"
     ):
-        if name:
+        if name and needed(os.fsdecode(name)):
             files.setdefault(os.fsdecode(name), None)
     return files
 
 
 def test_file(filename: str) -> bool:
     path = Path(filename)
-    return (
+    return path.suffix == ".py" and (
         any(part in TEST_DIRS for part in path.parts[:-1])
         or path.name.startswith("test_")
-        and path.suffix == ".py"
         or path.name.endswith("_test.py")
         or path.name == "conftest.py"
     )

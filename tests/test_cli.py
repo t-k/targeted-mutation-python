@@ -125,3 +125,22 @@ def test_resume_campaign_and_reject_changed_fixture(tmp_path):
     fixture.write_text('{"threshold": 4999}')
     third = run_cli(root, *args)
     assert third.returncode == 1 and "identity changed" in third.stderr
+
+
+def test_checkpoint_detects_changed_runtime_observations(tmp_path):
+    sample = tmp_path / "external.txt"
+    sample.write_text("0")
+    root = project(
+        tmp_path,
+        "def qualifies(cost): return cost < 0\n",
+        "from pathlib import Path\nfrom shipping import qualifies\n"
+        f"def test_price():\n    cost = int(Path({str(sample)!r}).read_text())\n"
+        "    assert qualifies(cost) is (cost < 0)\n",
+    )
+    state = tmp_path / "checkpoint.jsonl"
+    args = ("--checkpoint", str(state), "--exclude-rule", "comparison-threshold")
+    initial = run_cli(root, *args)
+    assert initial.returncode == 0, initial.stderr
+    sample.write_text("1")
+    updated = run_cli(root, *args)
+    assert updated.returncode == 1 and "identity changed" in updated.stderr

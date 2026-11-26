@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import signal
@@ -54,6 +55,9 @@ class Trial:
     timed_out: bool = False
     observations: dict[str, Observation] = field(default_factory=dict)
     spawned: bool = False
+    bypassed: bool = False
+    activation_known: bool = True
+    observation_digest: str = ""
 
     @property
     def signature(self):
@@ -203,6 +207,9 @@ class Runner:
                         detail=f"project modules imported outside the snapshot: {result['outside']}"
                     )
                 observed = {}
+                digest = hashlib.sha256(
+                    json.dumps(result["observations"], sort_keys=True).encode()
+                ).hexdigest()
                 for key, summary in result["observations"].items():
                     summary["nearest_below"] = unpack(summary["nearest_below"])
                     summary["nearest_above"] = unpack(summary["nearest_above"])
@@ -222,6 +229,9 @@ class Runner:
                     False,
                     observed,
                     result["spawned"],
+                    result["bypassed"],
+                    result["activation_known"],
+                    digest,
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             return Trial(detail=str(error))
