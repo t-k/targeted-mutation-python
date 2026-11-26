@@ -1,121 +1,351 @@
 # targeted-mutation-python
 
-Targeted Mutation Testing for Python. It observes what your pytest suite compares, finds nearby boundaries that the suite cannot distinguish, and reports whether a surviving change needs a new input or a stronger assertion.
+[![Python: 3.11–3.14](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB.svg)](#quick-start)
+[![CI](https://github.com/t-k/targeted-mutation-python/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**Targeted mutation testing for Python and pytest (`tmtpy`)**: observes the runtime values your tests pass through comparisons, synthesizes the nearest boundary and margin bugs your suite cannot distinguish, and tells you whether each surviving edit needs a missing input or a stronger assertion.
+
+---
+
+## Why targeted mutation testing?
+
+Conventional Python mutation tools (`mutmut`, `pytest-gremlins`, `cosmic-ray`) apply fixed syntactic templates (`>=` → `>`, `+` → `-`, `True` → `False`), re-run pytest across candidates, and report a flat list of `SURVIVED` mutants to diagnose by hand. That workflow leaves three structural gaps:
+
+1. **Syntactic operator swaps miss value-level boundary and margin bugs.** Suppose `qualifies(price)` checks `price >= 5000`, and tests assert `not qualifies(4800)` and `qualifies(5000)`. Those two inputs kill both conventional operator swaps (`price > 5000` and `price < 5000`), yet `price >= 4999`—and every threshold in `4801..5000`—still passes every test. By recording exact scalar extrema when comparison probes are active, `targeted-mutation-python` computes the closed interval of undistinguished thresholds (`4801` through `5000`), IEEE-754 adjacent `float` boundaries (`math.nextafter`), and variable-RHS integer margins (`balance >= (price - 1)`) in a constant number of arithmetic operations regardless of interval width, without an SMT solver or LLM.
+2. **`SURVIVED` conflates missing inputs with weak assertions.** Along the Reachability–Infection–Propagation–Reveal (RIPR) model, a surviving comparison mutant means either no test passed an input that changes the comparison (**`INPUT GAP`**) or the comparison flipped during a test and the suite still passed (**`ASSERTION GAP`**). `targeted-mutation-python` separates the two, records the pytest node ID where the comparison outcome diverged (when observed inside a test), and—with `--verify-witnesses` (`--suggest-assertions`)—runs a generated pytest check against both the original code and a physical source edit before marking it `[verified]`.
+3. **Explicit determinism with sound process isolation.** By default, every trial runs in a fresh Python interpreter and an independent workspace snapshot using physical source edits. Opting into `--deterministic` skips comparison replays whose recorded exact operands prove identical outcomes (using a 3-bit order-class mask checked in Lean 4) and enables an in-memory import overlay—falling back to physical source replays when `sys.addaudithook` detects subprocess creation or uninstrumented execution of an observed project file.
+
+| Dimension | Conventional Python mutation tools | `targeted-mutation-python` (`tmtpy`) |
+| --- | --- | --- |
+| **Boundary & margin discovery** | Fixed token/literal templates | Synthesizes nearest undistinguished arbitrary-precision `int` thresholds, `math.nextafter` `float` boundaries, and variable-RHS `int` margins (`a >= (b - 1)`) from runtime extrema |
+| **Survivor diagnosis** | Generic `SURVIVED` | Separates **`INPUT GAP`** (missing boundary input + interval) from **`ASSERTION GAP`** (comparison flipped in a recorded pytest test) |
+| **Verified assertions** | Manual inspection | `--verify-witnesses` / `--suggest-assertions` verifies ready-to-paste `assert ...` checks against original and mutated code |
+| **Deterministic replay pruning** | Re-runs every candidate | `--deterministic` skips provably equivalent comparison replays (`[observed]`) and uses compiled import overlays |
+| **Pull request review** | Changed-line filter | `--since REV --undo-changes` scopes to Git diffs, reverts modified change blocks (`UNTESTED CHANGE`), and flags **`WEAKENED TEST`** regressions |
+| **Workspace & process safety** | In-place edits or shared workers | Isolated snapshots (CoW where available), process-group cleanup, and an optional guarded Linux `forkserver` |
+| **Dependencies** | Tool-specific runners / plugins | `pytest>=8,<10` only; **no AI, no SMT solver, no native extension build** |
+
+---
 
 ## Quick start
 
-Install into the same environment as your project and its pytest plugins. The runner supports CPython 3.11–3.14 on macOS and Linux.
+### Requirements & install
+
+- **CPython 3.11–3.14** on **Linux or macOS** (POSIX process groups are required).
+- **`pytest` (`>=8,<10`)** installed in the same Python environment as the target project and its test dependencies.
+- Install both entry points—`targeted-mutation-python` and the short alias `tmtpy`—into your project's virtual environment:
 
 ```sh
 python -m pip install /path/to/targeted-mutation-python
-targeted-mutation-python analyze
 ```
 
-This example uses `shipping.py` and `test_shipping.py`.
+> **Security note:** Like `pytest`, `tmtpy` imports and executes target project and test code with your user permissions. Run it only on code you trust. Mutation trials execute inside temporary snapshots rather than modifying your working tree in place (only explicit `--output`, `--write-baseline`, and `--checkpoint` paths are written on the host).
+
+### 1. Find a missing boundary input (`INPUT GAP`)
+
+Create a small project with `src/shipping.py` and `test_shipping.py`:
 
 ```python
-# shipping.py
+# src/shipping.py
 def qualifies(price):
     return price >= 5000
+
+def discount(cents, pct):
+    return (cents * pct) // 100
 ```
 
 ```python
 # test_shipping.py
-from shipping import qualifies
+from shipping import discount, qualifies
 
-
-def test_shipping():
+def test_qualifies():
     assert not qualifies(4800)
     assert qualifies(5000)
+
+def test_discount():
+    assert discount(200, 15) == 30
 ```
 
-The suite catches both `>=` → `>` and `>=` → `<`. It still passes with a threshold of `4999`. The observed-equivalent integer thresholds are `4801…5000`.
-
-```sh
-tmtpy analyze --deterministic --verify-witnesses
-```
+Run `tmtpy analyze --deterministic --verify-witnesses`:
 
 ```text
-INPUT GAP shipping.py:3:12
+$ tmtpy analyze --deterministic --verify-witnesses
+INPUT GAP src/shipping.py:2:12
   price >= 5000 → (price >= 4999) [observed]
   distinguishing left operand: 4999
   undistinguished interval: 4801 through 5000
   [verified] assert qualifies(4999) is False
+1 sites, 2 tests, 2 killed, 1 survived, 1 replays avoided, 0 incomplete
+$ echo $?
+2
 ```
 
-If a test calls `qualifies(5000)` without checking the result, the `>=` → `>` edit produces an **assertion gap** and identifies the test where the comparison outcome changed. A verified suggestion has passed against the original and failed at the generated assertion against a physical source edit.
+`(price > 5000)` and `(price < 5000)` were killed (`2 killed`), while `(price >= 4999)` needed zero test replays (`1 replays avoided`) because the recorded operands (`4800` and `5000`) prove identical outcomes across `4801` through `5000`. With `--verify-witnesses`, `assert qualifies(4999) is False` passed on the original source and failed at that assertion on the physical source edit. Adding `assert not qualifies(4999)` to `test_qualifies` closes every integer threshold gap on that comparison and exits `0`.
 
-## Analyze a project
+### 2. Pinpoint a weak test (`ASSERTION GAP`)
+
+Now suppose `test_qualifies` checks `assert not qualifies(4800)` and `assert not qualifies(4999)`, and calls `qualifies(5000)` without asserting its return value. `tmtpy` separates that weak assertion from a missing input, reports the pytest node where the comparison outcome flipped, and verifies the missing check:
+
+```text
+$ tmtpy analyze --deterministic --suggest-assertions
+ASSERTION GAP src/shipping.py:2:12
+  price >= 5000 → (price > 5000) [replayed]
+  observed in test_shipping.py::test_qualifies
+  [verified] assert qualifies(5000) is True
+1 sites, 2 tests, 1 killed, 1 survived, 0 replays avoided, 0 incomplete
+```
+
+### 3. Catch non-comparison bugs (`--full`)
+
+Restoring `assert qualifies(5000)` and passing `--full` pairs comparison probes with the Python source mutation catalogue—exposing bugs such as integer truncation when dividing before multiplying (`(200 // 100) * 15 == 30`), float division (`30.0 == 30` in Python), and unguarded literal shifts (`3000 // 99 == 30`):
+
+```text
+$ tmtpy analyze --full --lines src/shipping.py:5
+SOURCE SURVIVOR src/shipping.py:5:12
+  (cents * pct) // 100 → (cents * pct / 100) [source-replay]
+SOURCE SURVIVOR src/shipping.py:5:12
+  (cents * pct) // 100 → (cents // 100 * pct) [source-replay]
+SOURCE SURVIVOR src/shipping.py:5:29
+  100 → (99) [source-replay]
+3 sites, 2 tests, 9 killed, 3 survived, 0 replays avoided, 0 incomplete
+```
+
+---
+
+## Understanding findings, exit codes & reports
+
+### Finding statuses
+
+| Text label | JSON `status` | Meaning | What to do |
+| --- | --- | --- | --- |
+| **`INPUT GAP`** | `input-gap` | Recorded exact operands agree on both the original and mutated comparison (either inferred via `[observed]` under `--deterministic` or confirmed by replay). Reports `distinguishing_input` and `threshold_interval` when derivable. | Add a test with the distinguishing operand or margin (pass `--verify-survivors` to force a replay under `--deterministic`). |
+| **`ASSERTION GAP`** | `assertion-gap` | A recorded operand pair flipped the comparison outcome (reporting `test` when observed inside a pytest item), yet the mutated test suite passed. | Strengthen assertions in the reported pytest node (use `--suggest-assertions` / `--verify-witnesses`). |
+| **`SOURCE SURVIVOR`** | `source-survivor` | An edit executed and passed the test suite without exact comparison proof (for non-probe AST rules, `--source-only` edits, or comparisons whose observations were marked `unknown`). | Add a test that exercises and asserts the mutated expression's behavior. |
+| **`UNTESTED CHANGE`** | `untested-change` | With `--since REV --undo-changes`, reverting a modified block in an existing tracked Python file back to `REV` was reached and still passed the suite. | Add a regression test that fails against the pre-change code, or suppress intentional refactorings with `# tmt:ignore`. |
+| **`WEAKENED TEST`** | `weakened-test` | With `--since REV`, conventional test files changed since `REV` let an unsuppressed mutation survive (or go unreached) that the restored `REV` tests killed on current production code. | Restore the lost assertion coverage from `REV` (or pass `--no-weakened-tests` when old tests no longer apply). |
+| **`KILLED`** | `killed` | A test that activated the mutation subsequently failed (included in JSON/JSONL; omitted from text and SARIF). | None—your suite caught the mutation. |
+| **`UNREACHED`** | `unreached` | No selected test executed the tracked edit (hidden in text unless `--show-unreached` is passed). | Add test coverage reaching that code path. |
+| **`ERROR` / `TIMEOUT` / `UNSTABLE` / `AUDIT DISAGREEMENT`** | `error`, `timeout`, `unstable`, `audit-disagreement` *(plus reserved `not-evaluated`, `witness-error`)* | Execution could not establish a sound verdict (e.g., unrelated test failure without activation, per-trial timeout, nondeterministic test inventory/failure on an unchanged comparison, or `--audit` mismatch). Increments `incomplete` and exits `3` even when inline-suppressed. | Fix test nondeterminism, raise `--timeout`, or inspect `detail`. |
+
+Each result carries an `evidence` tag (`[...]` in text):
+- `observed` — skipped under `--deterministic` because exact recorded operands prove identical comparison outcomes.
+- `replayed` — executed through the in-memory import overlay in `--deterministic` mode.
+- `source-replay` — executed against a physical source rewrite in an isolated snapshot.
+- `previous-tests` — compared against conventional test files restored from `--since REV`.
+- `static` — listed statically via `--list` without running pytest.
+
+### Exit codes & accounting identities
+
+| Exit code | Meaning |
+| ---: | --- |
+| **`0`** | Complete run with zero unsuppressed gaps (also `--help`, `version`, and `--list`) |
+| **`1`** | Invalid CLI arguments, missing/broken `--baseline` or mismatched `--checkpoint`, or failing/inconsistent pytest baseline |
+| **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap (`input-gap`, `assertion-gap`, `source-survivor`, `untested-change`, `weakened-test`) |
+| **`3`** | Incomplete run (`incomplete > 0`); `--write-baseline` does not overwrite the baseline file |
+| **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped) |
+
+Every JSON report (`--format json`) and JSONL `summary` row (`--format jsonl`) satisfies two exact accounting identities:
+- `counts.mutants_run == counts.killed + counts.survived`
+- `counts.survived == counts.survivor_breakdown.reported + counts.survivor_breakdown.suppressed`
+
+Execution work is tracked separately in `counts.mutation_replays` (overlay runs), `counts.source_runs` (physical runs), `counts.avoided` (pruned `input-gap`s), `counts.audit_runs`, `counts.resumed` (checkpoint hits), and—when active—`counts.forkserver_runs`.
+
+### Formats, suppressions & stable IDs
+
+- **Terminal safety (`text`):** Strips 7-bit/8-bit ANSI escape sequences, C0/C1 control characters, Unicode BiDi overrides, and embedded newlines from untrusted project strings on `stdout` and `stderr`, while leaving string fields unstripped in `json`, `jsonl`, and `sarif`.
+- **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
+- **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
+- **Inline suppressions (`# tmt:ignore`):** Add `# tmt:ignore [reason]` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (defaulting to `"inline directive"` when no reason text is given). Suppressed gaps record `"suppression"` (`"<reason>"` or `"baseline"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
+
+---
+
+## Mutation profiles & operator catalogue
+
+### Profiles (`--mutators`)
+
+| Profile | Shorthand | What runs |
+| --- | --- | --- |
+| **`targeted`** *(default)* | *(none)* | Instruments standalone `<`, `<=`, `>`, `>=`, `==`, `!=` comparisons; evaluates boundary and negation swaps plus observation-synthesized `int`/`float` thresholds and variable-RHS `int` margins. |
+| **`conventional`** | `--conventional` | Runs the static boundary and negation swaps on standalone comparisons without threshold/margin synthesis and without `--deterministic` pruning. |
+| **`full`** | `--full` | Combines `targeted` comparison probes with the complete Python AST source mutation catalogue below (routing standalone comparison edits through probes/overlays when `--deterministic` is active, and non-comparison edits through physical source replays). |
+| **`source-only`** | `--source-only` | Evaluates the complete static AST mutation catalogue exclusively through isolated physical source edits without an instrumented probe baseline. |
+
+### Rule catalogue (for reports & `--exclude-rule <RULE>`)
+
+| Rule name | Profile | Generated mutations |
+| --- | --- | --- |
+| `comparison-operator` | all | Standalone `<` ↔ `<=`, `>` ↔ `>=`, and negation (`<` ↔ `>=`, `<=` ↔ `>`, `==` ↔ `!=`). `full` and `source-only` add all remaining ordered replacements, `in` ↔ `not in`, `is` ↔ `is not`, and per-operator edits inside chained comparisons (`a < x <= b`). |
+| `comparison-threshold` | `targeted`, `full` | Nearest undistinguished constant-RHS threshold: `n - 1` / `n + 1` for `int`, or adjacent IEEE-754 finite float via `math.nextafter` for `float`. |
+| `comparison-margin` | `targeted`, `full` | Nearest undistinguished variable-RHS integer margin: `a >= (b - 1)` / `a >= (b + 1)` when observed exact integers leave unit slack. |
+| `arithmetic-operator` | `full`, `source-only` | `+` ↔ `-`; `*` → `/`, `//`; `/` → `*`, `//`; `//` → `/`, `*`; `%` → `*`; `**` → `*`; `@` → `*`; `&` / `\|` / `^` swaps; `<<` ↔ `>>`. |
+| `rounding-order` | `full`, `source-only` | `(a * b) / c` → `((a / c) * b)`, `((b / c) * a)` (and the same for floor division `//`). |
+| `boolean-operator` | `full`, `source-only` | `and` ↔ `or`. |
+| `boolean-operand` | `full`, `source-only` | Drops each individual operand in an `and` / `or` expression (`a and b` → `a`, `b`). |
+| `unary-operator` | `full`, `source-only` | Removes `not x` → `x` and `~x` → `x`; swaps unary `+x` ↔ `-x`. |
+| `condition-constant` | `full`, `source-only` | Replaces `if`, conditional expression (`a if cond else b`), and `while` conditions with `True` and `False`. |
+| `integer-step` | `full`, `source-only` | Replaces `int` literals (excluding `bool`) with `n - 1` and `n + 1`. |
+| `float-step` | `full`, `source-only` | Replaces `float` literals with `x - 1.0` and `x + 1.0`. |
+| `boolean-literal` | `full`, `source-only` | Swaps `True` ↔ `False`. |
+| `string-literal` | `full`, `source-only` | Replaces non-empty `str`/`bytes` literals with `""`/`b""` and empty literals with `"mutated"`/`b"mutated"` (standalone expression docstrings, f-strings, match patterns, and type annotations are excluded). |
+| `return-value` | `full`, `source-only` | Replaces `return expr` values with `None`, `True`, `False`, and `0`. |
+| `call-substitution` | `full`, `source-only` | Swaps calls matching these function or attribute names: `min` ↔ `max`, `all` ↔ `any`, `ceil` ↔ `floor`, `startswith` ↔ `endswith`, `lstrip` ↔ `rstrip`, `find` ↔ `rfind`, `index` ↔ `rindex`. |
+| `git-revert` | `--undo-changes` | Reverts each `SequenceMatcher` diff block in selected modified tracked files back to `--since REV` to detect `UNTESTED CHANGE`. |
+
+---
+
+## CLI workflows & option reference
+
+### Common recipes
 
 ```sh
-tmtpy analyze src/cart.py --lines src/cart.py:10-40
-tmtpy analyze --full --test tests/test_cart.py -- -k 'discount or shipping'
-tmtpy analyze --source-only --format json
+# Fast local boundary & assertion check with verified pytest suggestions
+tmtpy analyze --deterministic --verify-witnesses
+
+# Narrow to specific files, line ranges, test nodes, and extra pytest arguments after --
+tmtpy analyze src/cart.py --lines src/cart.py:10-40 --test tests/test_cart.py -- -k "discount or shipping"
+
+# Pull request gate: changed lines + untracked files, change-block reversion, weakened-test check, and SARIF output
 tmtpy analyze --since origin/main --undo-changes --format sarif --output tmt.sarif
-tmtpy analyze --deterministic --write-baseline tmt-baseline.json
-tmtpy analyze --deterministic --baseline tmt-baseline.json
-tmtpy analyze --deterministic --shard 0/4 --checkpoint tmt-0.jsonl
-tmtpy analyze --list --shard 0/4 --format jsonl
+
+# Incremental adoption: record current gaps once, then block only new gaps in CI
+tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
+tmtpy analyze --deterministic --baseline .tmt-baseline.json
+
+# 4-way CI sharding with per-shard crash-recoverable checkpoint journals
+tmtpy analyze --full --shard 0/4 --checkpoint .tmt-shard-0.jsonl --format jsonl
+tmtpy analyze --full --list --shard 0/4 --format json
+
+# Cross-check pruned and overlay verdicts against independent physical source edits
+tmtpy analyze --deterministic --audit
+
+# Experimental Linux pytest forkserver (preloads pytest in a guarded broker per worker lane)
+tmtpy analyze --deterministic --runner forkserver -j 4
 ```
 
-- With no paths, source selection prefers `src/` if it exists. Test directories and normal test filenames are excluded from discovery. Explicit production paths, `--exclude GLOB` and `--exclude-rule RULE` narrow the analysis. Repeat `--lines` and `--test` to select multiple ranges or pytest nodes. Additional pytest arguments follow `--`.
-- `--since REV` targets changes to the working tree since the revision, including untracked Python files. `--undo-changes` also replays individual Git change groups. When conventional test files changed, the tool checks whether those tests at `REV` killed a current survivor. Use `--no-weakened-tests` when comparing against old tests is inappropriate.
-- Add `# tmt:ignore reason` on a statement or directly above it to suppress its findings. A saved baseline suppresses matching IDs. IDs use repository-relative paths, enclosing names and AST occurrences, so moving an otherwise unchanged function within its file preserves them.
-- `--list` previews static edits. Adjacent threshold and margin candidates require observations. `--shard INDEX/COUNT` partitions edit IDs. Use separate checkpoint files for shards. A checkpoint binds the snapshot, interpreter, test inventory, environment and edit plan. A different identity requires a new file.
-- `-j N` sets concurrent trials, and `--timeout SECONDS` bounds each pytest process. The runner defaults to one worker. All campaign workspaces are temporary.
+### Option reference (`tmtpy analyze [options] [paths...] [-- pytest_args...]`)
 
-| Profile | Mutations |
-| --- | --- |
-| `targeted` | Relational and equality changes, adjacent integer or finite float thresholds, and integer margins such as `a >= b - 1`. |
-| `conventional` | The same static relational and equality changes, each replayed. |
-| `full` | Targeted cases plus chained comparisons, arithmetic and bitwise changes, short-circuit operand removal, conditional constants, literal changes, return replacements, rounding order and selected call substitutions. |
-| `source-only` | The full static catalogue via physical source edits. Useful for cross-checking compilation and runtime behavior. |
+#### Target & Scope
 
-## Read the report
+| Option | Default | Description |
+| --- | --- | --- |
+| `[paths...]` | `src` if present, else `.` | Python files or directories relative to `--root` (test directories, `conftest.py`, `test_*.py`, `*_test.py`, and symlinks are skipped during directory walks) |
+| `--root <DIR>` | current directory | Target pytest project root |
+| `--lines <PATH:FIRST[-LAST]>` | — | Restrict mutations to specific 1-based line ranges (repeatable; intersects `--since`) |
+| `--since <REV>` | — | Restrict mutations to lines changed since Git `<REV>` plus untracked `.py` files, and check modified conventional test files (`test*/`, `test_*.py`, `*_test.py`, `conftest.py`) for `WEAKENED TEST` |
+| `--undo-changes` | `false` | Also revert diff blocks in selected modified tracked Python files back to `--since` (requires `--since`; newly added or deleted files are not reverted) |
+| `--no-weakened-tests` | `false` | Skip replaying current gaps against test files restored from `--since` |
+| `--exclude <GLOB>` | — | Exclude matching repository-relative source paths from discovery (repeatable) |
+| `--copy-exclude <GLOB>` | — | Exclude matching files or directories when snapshotting the project workspace (repeatable) |
 
-| Status | Evidence |
-| --- | --- |
-| `input-gap` | Recorded exact operands agree on the original and edited comparison. Under `--deterministic`, this can avoid a replay. |
-| `assertion-gap` | A recorded operand pair distinguishes the comparison, and the mutant suite passed. |
-| `source-survivor` | A selected source edit was reached and the suite passed. |
-| `untested-change` | A changed group of lines was reverted and the suite passed. |
-| `weakened-test` | Tests at the selected Git revision killed a mutation surviving on today's tests. |
-| `killed` | A test that executed the mutation subsequently failed. |
-| `unreached` | The tracked edit was not executed. Use `--show-unreached` for text output. |
-| `error`, `timeout`, `unstable`, `audit-disagreement` | Available execution evidence was insufficient or inconsistent. |
+#### Profiles & Filtering
 
-Exit codes are **0** for a complete run with no unsuppressed gaps, **1** for usage, project or baseline failure, **2** for a complete run with gaps and **3** for incomplete mutation evidence. Interrupts exit **130**.
+| Option | Default | Description |
+| --- | --- | --- |
+| `--mutators <PROFILE>` | `targeted` | Select `targeted`, `conventional`, `full`, or `source-only` |
+| `--full` / `--source-only` / `--conventional` | — | Shorthand flags for `--mutators` (mutually exclusive) |
+| `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; see rule catalogue above) |
+| `--list` | `false` | List static mutation candidates without running pytest (observation-synthesized thresholds/margins require a live run) |
 
-JSON and JSONL use schema version 1. Numeric threshold and margin bounds are strings or `null`. JSON includes all statuses and suppression labels. SARIF 2.1.0 emits unsuppressed gaps and incomplete results with UTF-16 source columns. Executed verdicts obey `mutants_run = killed + survived` and `survived = reported + suppressed`. Replay, audit and checkpoint counters are reported separately.
+#### Execution, Determinism & Verification
 
-## Execution and soundness
+| Option | Default | Description |
+| --- | --- | --- |
+| `--test <SELECTOR>` | — | Pytest file path or node ID passed to baseline and mutation trials (repeatable; additional raw pytest flags follow `--`, while witness verification runs its own synthetic test file) |
+| `-j, --jobs <N>` | `1` | Concurrent mutation trial workers |
+| `--timeout <SECONDS>` | `30.0` | Timeout per pytest process execution |
+| `--runner <spawn\|forkserver>` | `spawn` | Trial process backend (`forkserver` is experimental and supported on Linux only) |
+| `--deterministic` | `false` | Enable observation-based replay pruning for equivalent comparisons and in-memory import overlays |
+| `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |
+| `--audit` | `false` | Re-run pruned and overlay verdicts against independent physical source edits and report mismatches as `audit-disagreement` |
+| `--verify-witnesses`, `--suggest-assertions` | `false` | Verify synthesized pytest assertions against both the original snapshot and physical source mutants |
 
-The ordinary and instrumented baselines must agree on collection order and per-test outcomes. The comparison operator still executes in its original Python frame, with the original operands and evaluation order. Exact immutable pairs are summarized by their relation and nearest observations. The solver computes an entire interval from that summary in constant time with respect to its width. Integer operands may exceed 64 bits. Finite float thresholds are adjacent representable values.
+#### Output, Baselines, Sharding & Checkpoints
 
-Each trial runs in a fresh interpreter and disposable copy of the project. The default uses physical source changes. Deterministic mode can use an import overlay for comparison edits. When the runner detects a subprocess or code execution outside the monitored loader, it disables observation-based pruning and uses physical edits. Child-only activation, custom import loaders, external state, C extensions and pytest plugins that take over tracing can leave evidence incomplete. Run pytest in its normal serial mode inside each trial and use the tool's `--jobs` or `--shard` for parallelism.
+| Option | Default | Description |
+| --- | --- | --- |
+| `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, or `sarif` |
+| `--output <FILE>` | `stdout` | Write the rendered report atomically to `<FILE>` |
+| `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
+| `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` |
+| `--write-baseline <FILE>` | — | Atomically write current gap IDs (excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3` |
+| `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
+| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan |
 
-`--deterministic` assumes repeatable selection, operands, test order and side effects, including all code that reaches the mutation in the instrumented interpreter. The ordinary mode replays comparison candidates. `--verify-survivors` forces their replays even with deterministic pruning enabled. `--audit` checks inferred and overlay verdicts against physical source edits. Overloaded comparisons, partial observations, mixed scalar types and NaN disable proof-based decisions. Reported distinguishing operand values can be unreachable through an application's public API. Concrete verified assertions currently cover directly callable comparison returns.
+---
 
-Use the tool on projects and tests you trust. Relative project writes occur in independent copies. Absolute paths, external services and descendants that change process groups are subject to the same permissions and side effects as running pytest directly. Use `--copy-exclude GLOB` to skip large generated or unrelated project artifacts. The copied project excludes common caches, virtual environments, Git metadata and symlinks that resolve outside the project.
+## How it works, soundness & limits
 
-The [benchmark](benchmarks/README.md) records wall time and matching mutation verdicts against Mutmut, pytest-gremlins and Cosmic Ray.
+```mermaid
+flowchart LR
+    A["Resolve Scope & AST Sites<br/>(move-resilient IDs)"] --> B["Pytest Baseline Gate<br/>(ordinary + probe when applicable)"]
+    B --> C["Summarize Exact Scalars<br/>(int deltas, float extrema, 3-bit classes)"]
+    C --> D["Plan Edits<br/>(operators, thresholds, margins, AST rules)"]
+    D -->|"--deterministic & same"| E["INPUT GAP [observed]<br/>(0 replays)"]
+    D -->|"--deterministic probe edit"| F["Import Overlay Replay<br/>(+ audit-hook fallback)"]
+    D -->|"default / non-probe AST / --source-only"| G["Physical Source Replay<br/>(opcode/line activation trace)"]
+    F --> H["KILLED / GAP / Witness Check"]
+    G --> H
+```
 
-## Development
+### Execution & soundness guarantees
+
+1. **Baseline parity gate.** Before running any mutation, `tmtpy` runs an ordinary `pytest` baseline in a clean snapshot. Whenever comparison probes are selected (`targeted`, `conventional`, or `full` with comparison sites), it runs a second instrumented `pytest` baseline and verifies identical collected node lists, execution order, and per-phase outcomes.
+2. **In-frame operand observation.** Standalone comparisons stay in their original Python stack frame so operand evaluation order, short-circuiting, and `sys._getframe` callers remain intact. Constant-RHS scalar comparisons use a single callback (`constant_rhs`); dynamic comparisons pair frame-keyed `left` and `right` callbacks. Only exact `int` (excluding `bool`), finite `float`, and bounded `str`/`bytes` (`<= 4096` units) are summarized; custom types, subclasses, mixed scalar types, `NaN`, `±inf`, or interrupted evaluations mark the site `unknown` and disable proof-based pruning.
+3. **Interval & 3-bit mask algebra.** Observed `int` differences (`left - right`) directly yield the closed interval of equivalent thresholds or variable-RHS margins in a constant number of arithmetic operations regardless of interval width, supporting arbitrary-precision Python integers. Unshifted operator replacements are decided by a 3-bit `(less, equal, greater)` mask proven equivalent to pairwise evaluation in [Observation.lean](verification/lean/Observation.lean).
+4. **Causally gated `killed` verdicts.** Physical source replays track bytecode instruction offsets (`f_trace_opcodes`) for expressions and line events for diff reverts; import overlays wrap replaced expressions with an activation tap. A failing trial is classified as `killed` only if pytest exited with test failures, execution followed the baseline prefix, and a test failed after activating the mutated site—preventing broken imports or unrelated flaky tests from masquerading as killed mutants.
+5. **Isolated snapshots & process-group cleanup.** The snapshot excludes `.git`, `.venv`, caches, `dist`/`build`, `node_modules`, and external symlinks (rewriting internal absolute symlinks into snapshot-relative links). Per-trial copies try native `copyfile(3)` (`COPYFILE_CLONE`) on macOS and `cp -a --reflink=auto` on Linux before falling back to `cp` / `shutil.copytree`, and workers run in dedicated sessions (`start_new_session=True`) waited via `kqueue`/`pidfd` (with `subprocess.wait` fallback) and cleaned up with `SIGKILL` to the process group.
+6. **Guarded Linux forkserver (`--runner forkserver`).** On Linux, an opt-in broker preloads `pytest` once per worker lane and forks isolated trial processes while keeping fresh subprocesses for baselines and `--audit`. During startup and warm-baseline validation, custom startup hooks (`sitecustomize`, `usercustomize`, or executable `.pth` imports other than standard setuptools `distutils-precedence.pth`), module shadowing, or baseline mismatches fall back to `spawn` with a diagnostic on `stderr`; broker failures after dispatching a trial surface as incomplete evidence rather than risking duplicate execution (see [docs/design/forkserver.md](docs/design/forkserver.md)).
+
+### Assumptions & known limits
+
+- **Determinism contract:** `--deterministic` assumes repeatable test collection, execution order, operand values, and side effects. Nondeterministic suites should stick to the default physical mode or pair `--deterministic` with `--verify-survivors` / `--audit`.
+- **Serial pytest inside workers:** Run pytest in its standard serial mode inside each trial (do not pass `pytest-xdist` `-n` flags); scale horizontally with `tmtpy analyze -j <N>` or `tmtpy analyze --shard <INDEX/COUNT>`.
+- **Tracing & loader boundaries:** Child subprocesses, C extensions, custom import loaders, or pytest plugins that replace `sys.settrace` (such as coverage tracers) can prevent activation or observation tracking; detected subprocess spawns and observed-file loader bypasses disable pruning, while lost trace hooks surface as incomplete evidence (exit `3`).
+- **Witness synthesis scope:** Concrete `[verified]` assertions currently target top-level undecorated functions whose body directly returns a single binary comparison over positional parameters and scalar literals, and reported distinguishing operands are algebraic comparison witnesses that may still be constrained by higher-level callers.
+- **External side effects:** Relative file writes stay inside each disposable trial copy, whereas tests writing to hardcoded absolute paths or external network services carry the same side effects as running `pytest` directly.
+
+### Benchmarks
+
+[benchmarks/README.md](benchmarks/README.md) documents reproducible serial comparisons against **Mutmut 3.8.1**, **pytest-gremlins 1.15.0**, and **Cosmic Ray 8.9.0** on CPython 3.12 / pytest 9.2 (confirming verdict parity on matched conventional edits while inferring additional threshold survivors without replay), alongside paired measurements for native CoW/wait/probe optimizations (23–28% campaign wall-time reduction; [docs/design/performance.md](docs/design/performance.md)) and the Linux forkserver (26–27% reduction in an isolated Linux guest).
+
+---
+
+## Development & formal verification
 
 ```sh
 python -m pip install -e . ruff
 python -m pytest
 ruff check .
-pict verification/pict/campaign.pict /e:verification/pict/campaign.seed.tsv
-tla2tools -workers 1 -config verification/tla/Campaign.cfg verification/tla/Campaign.tla
+
+# Combinatorial PICT seed checks (5 models under verification/pict/)
+for model in campaign copy-paths fast-paths forkserver probe-paths; do
+  pict "verification/pict/${model}.pict" "/e:verification/pict/${model}.seed.tsv" > "/tmp/${model}.tsv"
+  python3 scripts/pict-check "/tmp/${model}.tsv" "verification/pict/${model}.seed.tsv"
+done
+
+# TLA+ / TLC protocol verification (baseline gating, worker waits, and forkserver ownership)
+for model in Campaign WorkerWait ForkServer; do
+  tla2tools -workers 1 -config "verification/tla/${model}.cfg" "verification/tla/${model}.tla"
+done
 ```
 
-The [design](docs/design/targeted-mutation-python.md) records the execution model and comparison criteria. Targeted Mutation Testing follows the [Rust](https://github.com/t-k/targeted-mutation), [TypeScript](https://github.com/t-k/targeted-mutation-ts) and [Go](https://github.com/t-k/targeted-mutation-go) implementations. Licensed under [Apache-2.0](LICENSE).
+Design notes:
+- [Core architecture & execution model](docs/design/targeted-mutation-python.md)
+- [Replay & observation performance](docs/design/performance.md)
+- [Linux pytest forkserver protocol](docs/design/forkserver.md)
+- [Lean 4 order-class & boundary proofs](verification/lean/Observation.lean)
 
-### Try the Linux forkserver
+## Related implementations & prior work
 
-```sh
-tmtpy analyze --deterministic --runner forkserver
-```
+`targeted-mutation-python` is the Python sibling of:
+- **Rust (`cargo tmt`):** [github.com/t-k/targeted-mutation](https://github.com/t-k/targeted-mutation)
+- **JavaScript / TypeScript (`targeted-mutation`):** [github.com/t-k/targeted-mutation-ts](https://github.com/t-k/targeted-mutation-ts)
+- **Go (`targeted-mutation-go`):** [github.com/t-k/targeted-mutation-go](https://github.com/t-k/targeted-mutation-go)
 
-This experimental option preloads pytest in a separate Linux process and forks a clean trial worker for each replay. The ordinary and instrumented baselines and source audits run through fresh subprocesses. The tool checks a warm baseline against fresh results before using the forkserver. Python startup customization, import conflicts, and baseline disagreement can lead to a fresh-runner fallback with a reason on stderr. JSON reports include `counts.forkserver_runs` when the forkserver runs mutations. See the [design](docs/design/forkserver.md).
+Generating mutants from runtime test observations is known in the literature as *test-aware mutant generation*, alongside related lines of work such as SEMu (symbolic execution to kill surviving mutants), DSpot (assertion amplification), the W-method (distinguishing sequences for finite state machines), and Meta's ACH. Like its Rust, TypeScript, and Go siblings, `targeted-mutation-python` occupies the **SMT-solver-free, AI-free** corner of that design space: record compact runtime extrema and solve undistinguished intervals directly.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
