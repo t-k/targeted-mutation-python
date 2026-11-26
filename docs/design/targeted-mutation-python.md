@@ -1,0 +1,27 @@
+# Targeted Mutation Testing for Python
+
+## Product scope
+
+Ship an installable CLI for pytest projects on CPython 3.10–3.14 on Linux and macOS. Follow the Go CLI's exit and accounting contracts and the TypeScript implementation's explicit determinism contract. Support Python source selection, changed lines, hunk reversion, threshold and margin discovery, a Python-specific source mutator catalogue, checked suggestions, baseline suppression, sharding, checkpointing and CI reports. Support pytest's unittest integration through the same runner. The CLI runs trusted project code with the caller's permissions.
+
+## Execution design
+
+1. Resolve scope against a project root, discover candidate AST nodes, and assign stable IDs based on repository-relative path, enclosing definition, structural expression, rule and occurrence. Select stable shards after planning. Preserve original encodings, line numbers and checked-in files.
+2. Run an ordinary pytest baseline and a probe baseline in separate processes in a disposable project snapshot. Verify matching collected/executed inventories and completed suite verdicts. Each trial gets an isolated process and an independent project view for project writes. Keep existing pytest config, positional selectors, src-layout, local imports and installed dependencies in the same interpreter. Treat unsupported runners or unsafe import situations explicitly.
+3. Find standalone ordered and equality comparisons. Observe only exact built-in integers and other supported immutable scalar pairs. Preserve operand order and evaluation count. Comparisons with richer Python values use original source evaluation, and any unsupported observation disqualifies the site from proof-based pruning. Chained comparisons use literal source edits in the full catalogue. Comparison records include per-test attribution. Hits outside a test remain attributed to collection or session machinery.
+4. Compute closed undistinguished intervals for integer thresholds and integer differences in constant time after observation. Use adjacent threshold and variable-RHS margin mutants plus normal boundary and negation operators. Include witnesses as operands or bounded importable call candidates, marking a concrete pytest assertion as verified only after a fresh pass on original code and a witnessed failure on the mutated code. Avoid claims about values outside proven domains.
+5. Replay only potentially divergent comparisons when the user opts into deterministic pruning. By default confirm survivors in isolated full-suite runs. Require collection and execution evidence before issuing a killed or survived verdict. A result with a verified source edit and passing tests but insufficient probe evidence is a source survivor. Missing activation, timeout, changing test inventory, control failures and audit differences have explicit statuses. Test failures causally unrelated to activation must never produce a killed verdict.
+6. Use compiled import overlays for supported, observed Python modules and an independently applied physical edit as the source-only and audit path. Resolve the same snapshot and source identities on workers, and do not use source timestamp-based bytecode caches for modified modules. Bound jobs and capture logs outside target output. Terminate and reap worker process groups on failure, timeout and cancellation. Reuse source plans, narrow execution only with a documented opt-in and optimize from measurements.
+7. Emit text, versioned JSON, JSONL and SARIF. Retain original path coordinates and stable IDs, suppress via inline comments or a saved baseline, and distinguish ordinary fatal errors (1), complete gaps (2), and incomplete analysis (3). Preserve completed checkpoint verdicts using an identity including immutable source, runtime, tests, config, flags and selected plans. Treat checkpoint storage as a single-writer append-only journal with stale-state detection and crash recovery.
+
+## Alternatives and validation
+
+| Approach | Strength | Limitation |
+| --- | --- | --- |
+| One physical edit and a new suite per mutant | Independent reference and broad loading compatibility | Repeated startup and test work for every candidate |
+| Switchable compiled AST and observation-guided pruning, with isolated source replay | Skips deterministic equivalent trials and preserves an independent check | Requires a narrow proof boundary and verified loading |
+| Warm fork after pytest setup | Removes more repeated imports and collection | Inherits objects, locks, plugins and side effects, especially problematic on macOS |
+
+Use the hybrid approach with fresh processes as the sound primary execution model. Optimize immutable snapshot creation and unchanged-suite work before admitting a warm runner. Benchmark against mutmut, pytest-gremlins and Cosmic Ray with pinned versions, comparable edits and scope, and separate targeted-gap yield. Publish measurements with platform, tool arguments and test counts. A fastest claim requires evidence across workloads.
+
+Check threshold and margin algebra against exhaustive small inputs, run a seeded PICT matrix for campaign behavior, and use TLC to verify baseline gates, dispatch, result publication, checkpoint reuse, and cancellation. Run end-to-end pytest fixtures, differential physical replays and self-mutation against the Python implementation. Request 6.2 Astra reviews of the design, core runner and release candidate.
