@@ -1,0 +1,3 @@
+Category: compare_int_literal, compare_float_literal, compare_str_literal, compare_eq_literal, condition_const, boolop_term, boolop_swap, chained_compare, arith_in_compare, unary_in_compare
+ObservationState: same_prunable, changed_infection, unknown_impure, unreached
+Mode: full_deterministic, full_deterministic_audit, full_default, full_verify_survivors

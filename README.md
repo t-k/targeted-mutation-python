@@ -170,7 +170,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 | --- | --- | --- |
 | **`targeted`** *(default)* | *(none)* | Instruments standalone `<`, `<=`, `>`, `>=`, `==`, `!=` comparisons; evaluates boundary and negation swaps plus observation-synthesized `int`/`float` thresholds and variable-RHS `int` margins. |
 | **`conventional`** | `--conventional` | Runs the static boundary and negation swaps on standalone comparisons without threshold/margin synthesis and without `--deterministic` pruning. |
-| **`full`** | `--full` | Combines `targeted` comparison probes with the complete Python AST source mutation catalogue below (routing standalone comparison edits through probes/overlays when `--deterministic` is active, and non-comparison edits through physical source replays). |
+| **`full`** | `--full` | Combines `targeted` comparison probes with the complete Python AST source mutation catalogue below. Under `--deterministic`, observation pruning also reuses recorded evidence for comparison literal edits (`integer-step`, `float-step`, `string-literal`, signed numeric literals), side-effect-free constant conditions (`condition-constant`), short-circuiting `and`/`or` expressions (`boolean-operand`, `boolean-operator`), chained comparisons, and exact-`int` arithmetic/unary operations directly inside comparisons—keeping all `--full` mutant IDs intact. |
 | **`source-only`** | `--source-only` | Evaluates the complete static AST mutation catalogue exclusively through isolated physical source edits without an instrumented probe baseline. |
 
 ### Rule catalogue (for reports & `--exclude-rule <RULE>`)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import shutil
 import tempfile
@@ -12,8 +13,22 @@ from pathlib import Path
 from time import monotonic
 
 from .checkpoint import Checkpoint, identity
-from .discovery import discover, load_source, proposals
-from .model import Edit, Observation, Sample
+from .discovery import (
+    BINARY,
+    COMPARE,
+    discover,
+    is_pure_condition_ast,
+    load_source,
+    proposals,
+)
+from .model import (
+    ArithCompareObservation,
+    BoolOpObservation,
+    ConditionObservation,
+    Edit,
+    Observation,
+    Sample,
+)
 from .revert import reversions
 from .runner import Runner, Trial
 from .scope import Selection, previous_files, test_file
@@ -355,6 +370,134 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
     return f"{reason}: {trial.detail}" if trial.detail else reason
 
 
+def _evaluate_observation(
+    edit: Edit,
+    observations: dict[str, Observation],
+    extra_observations: dict[str, object] | None = None,
+    chain_hits: dict[str, tuple[int, bool]] | None = None,
+) -> tuple[str, Sample | None, str | None]:
+    """Evaluate observation verdict for `edit`.
+
+    Returns (verdict, sample, test_name) where verdict is one of
+    "same", "changed", "unknown", or "unreached".
+    """
+    extra = extra_observations or {}
+    chains = chain_hits or {}
+    kind = edit.obs_kind
+    if kind is None:
+        if not edit.site_id:
+            return "unknown", None, None
+        obs = observations.get(edit.site_id)
+        if obs is None:
+            return "unreached", None, None
+        if obs.unknown:
+            return "unknown", None, None
+        sample = obs.infection(edit.old_op, edit.new_op, edit.shift, edit.shift_left)
+        return ("changed", sample, sample[2]) if sample else ("same", None, None)
+    if kind == "compare-literal":
+        obs = observations.get(edit.obs_site_id)
+        if obs is None:
+            return "unreached", None, None
+        cmp_op, orig_val, mut_val, shift_left = edit.obs_payload
+        verdict, test = obs.literal_change(
+            cmp_op, orig_val, mut_val, shift_left=shift_left
+        )
+        return verdict, None, test
+    if kind == "chain-op":
+        chain_site_id, old_op, new_op = edit.obs_payload
+        ch_hits, ch_unknown = chains.get(chain_site_id, (0, False))
+        if ch_unknown:
+            return "unknown", None, None
+        if ch_hits == 0:
+            return "unreached", None, None
+        obs = observations.get(edit.obs_site_id)
+        if obs is not None and obs.unknown:
+            return "unknown", None, None
+        if obs is None or obs.hits == 0:
+            # Enclosing chained comparison executed, but this pair was always short-circuited.
+            return "same", None, None
+        sample = obs.infection(old_op, new_op)
+        return ("changed", sample, sample[2]) if sample else ("same", None, None)
+    if kind == "chain-literal":
+        pairs_t, orig_val, mut_val = edit.obs_payload
+        ch_hits, ch_unknown = chains.get(edit.obs_site_id, (0, False))
+        if ch_unknown:
+            return "unknown", None, None
+        if ch_hits == 0:
+            return "unreached", None, None
+        any_reached = False
+        saw_unknown = False
+        for pair_idx, cmp_op, shift_left in pairs_t:
+            obs = observations.get(f"{edit.obs_site_id}:chain:{pair_idx}")
+            if obs is not None and obs.unknown:
+                saw_unknown = True
+                continue
+            if obs is None or obs.hits == 0:
+                continue
+            any_reached = True
+            verdict, test = obs.literal_change(
+                cmp_op, orig_val, mut_val, shift_left=shift_left
+            )
+            if verdict == "changed":
+                return "changed", None, test
+            if verdict == "unknown":
+                saw_unknown = True
+        if saw_unknown:
+            return "unknown", None, None
+        if not any_reached:
+            return "unreached", None, None
+        return "same", None, None
+    if kind == "condition-const":
+        cond_obs = extra.get(edit.obs_site_id)
+        if not isinstance(cond_obs, ConditionObservation):
+            return "unreached", None, None
+        if cond_obs.unknown:
+            return "unknown", None, None
+        if cond_obs.hits == 0:
+            return "unreached", None, None
+        (const_val,) = edit.obs_payload
+        verdict, test = cond_obs.evaluate_constant(const_val)
+        return verdict, None, test
+    if kind == "bool-operand":
+        bool_obs = extra.get(edit.obs_site_id)
+        if not isinstance(bool_obs, BoolOpObservation):
+            return "unreached", None, None
+        if bool_obs.unknown:
+            return "unknown", None, None
+        if bool_obs.hits == 0:
+            return "unreached", None, None
+        is_and, index, term_pure_ast, in_bool_context = edit.obs_payload
+        verdict, test = bool_obs.evaluate_operand_drop(
+            is_and, index, term_pure_ast, in_bool_context
+        )
+        return verdict, None, test
+    if kind == "bool-operator":
+        bool_obs = extra.get(edit.obs_site_id)
+        if not isinstance(bool_obs, BoolOpObservation):
+            return "unreached", None, None
+        if bool_obs.unknown:
+            return "unknown", None, None
+        if bool_obs.hits == 0:
+            return "unreached", None, None
+        is_and, tail_pure_ast, in_bool_context = edit.obs_payload
+        verdict, test = bool_obs.evaluate_operator_swap(
+            is_and, tail_pure_ast, in_bool_context
+        )
+        return verdict, None, test
+    if kind == "arith-compare":
+        arith_obs = extra.get(edit.obs_site_id)
+        if not isinstance(arith_obs, ArithCompareObservation):
+            return "unreached", None, None
+        if arith_obs.unknown:
+            return "unknown", None, None
+        if arith_obs.hits == 0:
+            return "unreached", None, None
+        (alt_op_name,) = edit.obs_payload
+        verdict, test = arith_obs.evaluate_op(alt_op_name)
+        return verdict, None, test
+    return "unknown", None, None
+
+
 class Campaign:
     def __init__(
         self, root: Path, selection: Selection, options: Options, progress=None
@@ -454,16 +597,82 @@ class Campaign:
             if not sites and not self.options.undo_changes:
                 return report
             observe = {}
+            extra_observe = {}
             for site in sites:
+                node = site.node
+                loc = [
+                    node.lineno,
+                    node.col_offset,
+                    node.end_lineno,
+                    node.end_col_offset,
+                ]
                 if site.probe:
-                    node = site.node
-                    loc = [
-                        node.lineno,
-                        node.col_offset,
-                        node.end_lineno,
-                        node.end_col_offset,
-                    ]
                     observe.setdefault(site.source.path, []).append((loc, site.id))
+                if not self.options.deterministic:
+                    continue
+                if site.pure_condition:
+                    extra_observe.setdefault(site.source.path, []).append(
+                        {
+                            "kind": "condition",
+                            "loc": loc,
+                            "site": f"{site.id}:cond",
+                        }
+                    )
+                if site.bool_probe:
+                    extra_observe.setdefault(site.source.path, []).append(
+                        {
+                            "kind": "boolop",
+                            "loc": loc,
+                            "site": f"{site.id}:bool",
+                            "arity": len(node.values),
+                            "is_and": isinstance(node.op, ast.And),
+                            "pure_terms": [
+                                is_pure_condition_ast(v) for v in node.values
+                            ],
+                        }
+                    )
+                if site.chain_probe:
+                    extra_observe.setdefault(site.source.path, []).append(
+                        {
+                            "kind": "chain",
+                            "loc": loc,
+                            "site": site.id,
+                            "ops": len(node.ops),
+                            "op_names": [COMPARE[type(o)] for o in node.ops],
+                        }
+                    )
+                if site.compare_arith_ctx is not None:
+                    arith_kind, _parent_id, cmp_op, is_left, cmp_node = (
+                        site.compare_arith_ctx
+                    )
+                    cmp_loc = [
+                        cmp_node.lineno,
+                        cmp_node.col_offset,
+                        cmp_node.end_lineno,
+                        cmp_node.end_col_offset,
+                    ]
+                    if arith_kind == "binop":
+                        alt_ops = [op.__name__ for op in BINARY.get(type(node.op), ())]
+                    elif isinstance(node.op, ast.Invert):
+                        alt_ops = ["Identity"]
+                    elif isinstance(node.op, ast.UAdd):
+                        alt_ops = ["USub"]
+                    else:
+                        alt_ops = ["UAdd"]
+                    if alt_ops:
+                        extra_observe.setdefault(site.source.path, []).append(
+                            {
+                                "kind": "arith",
+                                "loc": loc,
+                                "compare_loc": cmp_loc,
+                                "site": f"{site.id}:arith",
+                                "arith_kind": arith_kind,
+                                "op": type(node.op).__name__,
+                                "alt_ops": alt_ops,
+                                "cmp_op": cmp_op,
+                                "is_left": is_left,
+                            }
+                        )
             initial_timeout = (
                 300.0 if self.options.timeout is None else self.options.timeout
             )
@@ -492,9 +701,11 @@ class Campaign:
                 runner.timeout = max(5.0, 5.0 + 5.0 * baseline_elapsed)
             probe = (
                 runner.execute(
-                    observations=observe, save_log=self.options.baseline_log
+                    observations=observe,
+                    extra_observations=extra_observe,
+                    save_log=self.options.baseline_log,
                 )
-                if observe
+                if (observe or extra_observe)
                 else baseline
             )
             if not probe.passed or probe.signature != baseline.signature:
@@ -561,9 +772,18 @@ class Campaign:
                     not checkpoint or edit.id not in checkpoint.records
                     for edit in mutants
                 ):
-                    report.forkserver_warning = runner.enable_forkserver(probe, observe)
+                    report.forkserver_warning = runner.enable_forkserver(
+                        probe, observe, extra_observe
+                    )
                 self._dispatch(
-                    mutants, probe.observations, runner, baseline, report, checkpoint
+                    mutants,
+                    probe.observations,
+                    runner,
+                    baseline,
+                    report,
+                    checkpoint,
+                    probe.extra_observations,
+                    probe.chain_hits,
                 )
             if tests_changed:
                 self._weakened(
@@ -577,7 +797,17 @@ class Campaign:
             report.forkserver_runs = runner.forkserver_runs
             return report
 
-    def _dispatch(self, mutants, observations, runner, baseline, report, checkpoint):
+    def _dispatch(
+        self,
+        mutants,
+        observations,
+        runner,
+        baseline,
+        report,
+        checkpoint,
+        extra_observations=None,
+        chain_hits=None,
+    ):
         pool = ThreadPoolExecutor(max_workers=self.options.jobs)
         try:
             jobs = {}
@@ -589,27 +819,35 @@ class Campaign:
                     if cached.get("status") not in GAPS | {"killed", "unreached"}:
                         raise ValueError(f"invalid checkpoint verdict for {edit.id}")
                     use_sample = cached.get("has_sample", True)
-                    sample = (
-                        obs.infection(
-                            edit.old_op, edit.new_op, edit.shift, edit.shift_left
+                    if use_sample:
+                        _, sample, obs_test = _evaluate_observation(
+                            edit, observations, extra_observations, chain_hits
                         )
-                        if (obs and use_sample)
-                        else None
-                    )
+                    else:
+                        sample, obs_test = None, None
                     completed[index] = Result(
                         edit,
                         cached["status"],
                         cached["evidence"],
-                        test=sample[2] if sample else None,
+                        test=sample[2] if sample else cached.get("test", obs_test),
                         observed_operands=sample,
                         witness=cached.get("witness"),
                         suppression=edit.ignore,
                     )
                     report.resumed += 1
                 else:
-                    jobs[pool.submit(self._evaluate, edit, obs, runner, baseline)] = (
-                        index
-                    )
+                    jobs[
+                        pool.submit(
+                            self._evaluate,
+                            edit,
+                            obs,
+                            runner,
+                            baseline,
+                            observations,
+                            extra_observations,
+                            chain_hits,
+                        )
+                    ] = index
             total = len(mutants)
             done = len(completed)
             killed_so_far = sum(r.status == "killed" for r in completed.values())
@@ -635,6 +873,7 @@ class Campaign:
                             "evidence": outcome.evidence,
                             "witness": outcome.witness,
                             "has_sample": outcome.observed_operands is not None,
+                            "test": outcome.test,
                         },
                     )
                 now = monotonic()
@@ -755,38 +994,62 @@ class Campaign:
         report.results = updated
 
     def _evaluate(
-        self, edit: Edit, obs: Observation | None, runner: Runner, baseline: Trial
+        self,
+        edit: Edit,
+        obs: Observation | None,
+        runner: Runner,
+        baseline: Trial,
+        observations: dict[str, Observation] | None = None,
+        extra_observations: dict[str, object] | None = None,
+        chain_hits: dict[str, tuple[int, bool]] | None = None,
     ):
-        route = "probe" if edit.site_id else "source"
-        sample = None
-        observation = "unknown"
-        unreached_probe = (
-            route == "probe"
-            and obs is None
-            and bool(baseline.collected)
-            and not baseline.spawned
-            and not baseline.bypassed
-            and not baseline.startup_hooks
+        has_obs = bool(
+            edit.site_id or (edit.obs_site_id and self.options.deterministic)
         )
-        if (
-            edit.site_id
-            and obs is not None
-            and not obs.unknown
+        route = "probe" if has_obs else "source"
+        sample = None
+        obs_test = None
+        observation = "unknown"
+        all_obs = (
+            observations
+            if observations is not None
+            else ({edit.site_id: obs} if edit.site_id and obs is not None else {})
+        )
+        can_use_obs = (
+            has_obs
             and not baseline.spawned
             and not baseline.bypassed
-        ):
-            sample = obs.infection(
-                edit.old_op, edit.new_op, edit.shift, edit.shift_left
+        )
+        obs_verdict = "unknown"
+        if can_use_obs:
+            obs_verdict, sample, obs_test = _evaluate_observation(
+                edit, all_obs, extra_observations, chain_hits
             )
-            observation = "changed" if sample else "same"
+            if obs_verdict in {"same", "changed"}:
+                observation = obs_verdict
         selected = (
             _affected_tests(edit, baseline)
             if self.options.deterministic and not self.options.verify_survivors
             else None
         )
-        unreached_by_coverage = (
-            selected is not None and len(selected) == 0 and not baseline.spawned
+        line_covered = selected is not None and len(selected) > 0
+        unreached_probe = (
+            route == "probe"
+            and obs_verdict == "unreached"
+            and (not line_covered or edit.obs_kind == "chain-literal")
+            and bool(baseline.collected)
+            and not baseline.spawned
+            and not baseline.bypassed
+            and not baseline.startup_hooks
         )
+        unreached_by_coverage = (
+            selected is not None
+            and len(selected) == 0
+            and not baseline.spawned
+            and obs_verdict not in {"same", "changed"}
+        )
+        if selected is not None and len(selected) == 0 and obs_verdict in {"same", "changed"}:
+            selected = None
         pruned_unreached = (
             (unreached_probe or unreached_by_coverage)
             and self.options.deterministic
@@ -812,6 +1075,8 @@ class Campaign:
                 or route == "source"
                 or self.options.profile == "source-only"
                 or not edit.is_expression
+                or edit.obs_kind
+                in {"bool-operand", "bool-operator", "chain-op", "condition-const"}
                 else "overlay"
             )
             filtered_flags = (
@@ -853,6 +1118,7 @@ class Campaign:
             if trial.spawned or trial.bypassed:
                 observation = "unknown"
                 sample = None
+                obs_test = None
             run = trial_status(trial, expected_baseline)
             # If a narrowed subset run survived, confirm on the full suite so
             # cross-test shared-state assertions cannot be missed.
@@ -868,6 +1134,7 @@ class Campaign:
                 if trial.spawned or trial.bypassed:
                     observation = "unknown"
                     sample = None
+                    obs_test = None
                 run = trial_status(trial, expected_baseline)
             if (
                 run == "passed"
@@ -915,7 +1182,7 @@ class Campaign:
             status,
             evidence,
             detail,
-            sample[2] if sample else None,
+            sample[2] if sample else obs_test,
             sample,
             suppression=edit.ignore,
         )
@@ -954,4 +1221,6 @@ class Campaign:
 
 
 def storage_needed(pruned, evidence, status):
-    return (pruned or evidence == "replayed") and status in GAPS | {"killed"}
+    return (
+        (pruned or evidence == "replayed") and status in GAPS | {"killed"}
+    ) or (evidence == "observed" and status == "unreached")

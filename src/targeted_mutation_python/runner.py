@@ -22,7 +22,13 @@ from time import monotonic
 from .checkpoint import VOLATILE_ENV
 from .discovery import load_source
 from .forkserver import ForkServer, ForkServers, suite_import_roots
-from .model import Edit, Observation
+from .model import (
+    ArithCompareObservation,
+    BoolOpObservation,
+    ConditionObservation,
+    Edit,
+    Observation,
+)
 from .workspace import Workspace
 
 BOOTSTRAP = """
@@ -74,6 +80,8 @@ class Trial:
     log_truncated: bool = False
     log_saved: bool = False
     log_save_error: str | None = None
+    extra_observations: dict[str, object] = field(default_factory=dict)
+    chain_hits: dict[str, tuple[int, bool]] = field(default_factory=dict)
 
     @property
     def signature(self):
@@ -268,7 +276,7 @@ class Runner:
             self.forkservers.close()
             self.forkservers = None
 
-    def enable_forkserver(self, baseline, observations):
+    def enable_forkserver(self, baseline, observations, extra_observations=None):
         if baseline.startup_hooks:
             return "custom Python startup hooks"
         environment = {
@@ -289,6 +297,7 @@ class Runner:
         )
         warm = self.execute(
             observations=observations,
+            extra_observations=extra_observations,
             use_forkserver=True,
             forkserver_fallback=False,
         )
@@ -407,6 +416,7 @@ class Runner:
         forkserver_fallback=True,
         coverage_paths=None,
         save_log: Path | None = None,
+        extra_observations=None,
     ):
         forked = self.forkservers is not None and use_forkserver
         try:
@@ -460,6 +470,7 @@ class Runner:
                         {
                             "original": str(self.workspace.root),
                             "observations": observations or {},
+                            "extra_observations": extra_observations or {},
                             "edit": data,
                             "route": route,
                             "args": effective_args,
@@ -513,8 +524,19 @@ class Runner:
                         log_save_error=log_save_error,
                     )
                 observed = {}
+                raw_extra = result.get("extra_observations", {})
+                raw_chain_hits = result.get("chain_hits", {})
+                digest_payload = (
+                    result["observations"]
+                    if not raw_extra and not raw_chain_hits
+                    else {
+                        "observations": result["observations"],
+                        "extra_observations": raw_extra,
+                        "chain_hits": raw_chain_hits,
+                    }
+                )
                 digest = hashlib.sha256(
-                    json.dumps(result["observations"], sort_keys=True).encode()
+                    json.dumps(digest_payload, sort_keys=True).encode()
                 ).hexdigest()
                 for key, summary in result["observations"].items():
                     summary["nearest_below"] = unpack(summary["nearest_below"])
@@ -524,6 +546,42 @@ class Runner:
                         for rel, (a, b, test) in summary["samples"].items()
                     }
                     observed[key] = Observation(**summary)
+                extra_obs = {}
+                for key, payload in raw_extra.items():
+                    kind = payload.get("kind")
+                    if kind == "condition":
+                        extra_obs[key] = ConditionObservation(
+                            hits=payload["hits"],
+                            unknown=payload["unknown"],
+                            seen_true=payload["seen_true"],
+                            seen_false=payload["seen_false"],
+                            true_test=payload["true_test"],
+                            false_test=payload["false_test"],
+                        )
+                    elif kind == "boolop":
+                        extra_obs[key] = BoolOpObservation(
+                            arity=payload["arity"],
+                            hits=payload["hits"],
+                            unknown=payload["unknown"],
+                            term_hits=payload["term_hits"],
+                            term_true=payload["term_true"],
+                            term_false=payload["term_false"],
+                            term_true_count=payload.get("term_true_count", []),
+                            term_false_count=payload.get("term_false_count", []),
+                            term_pure_type=payload["term_pure_type"],
+                            term_true_test=payload["term_true_test"],
+                            term_false_test=payload["term_false_test"],
+                        )
+                    elif kind == "arith":
+                        extra_obs[key] = ArithCompareObservation(
+                            hits=payload["hits"],
+                            unknown=payload["unknown"],
+                            changed_ops=payload["changed_ops"],
+                        )
+                chain_hits = {
+                    key: (int(val[0]), bool(val[1]))
+                    for key, val in raw_chain_hits.items()
+                }
                 return Trial(
                     result["code"],
                     tuple(result["collected"]),
@@ -548,6 +606,8 @@ class Runner:
                     log_truncated,
                     log_saved,
                     log_save_error,
+                    extra_obs,
+                    chain_hits,
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             return Trial(detail=str(error), transport_error=forked)

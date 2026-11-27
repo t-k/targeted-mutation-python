@@ -24,7 +24,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.1.1"
+        return "0.1.2"
 
 
 def analysis_parser():

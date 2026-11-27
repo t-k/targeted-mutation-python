@@ -16,7 +16,19 @@ import weakref
 from pathlib import Path
 
 from .discovery import load_source
-from .model import Observation, is_observable_type, stable_id
+from .model import (
+    OPERATORS,
+    ArithCompareObservation,
+    BoolOpObservation,
+    ConditionObservation,
+    Observation,
+    eval_int_binop,
+    eval_int_unaryop,
+    is_observable_type,
+    is_pure_scalar_type,
+    is_pure_truthy_type,
+    stable_id,
+)
 
 
 def pack(value):
@@ -32,6 +44,21 @@ class Taps:
         self.pending = {}
         self.pending_by_site = {}
         self.observations = {}
+        self.chain_pending = {}
+        self.chain_pending_by_site = {}
+        self.chain_started = {}
+        self.chain_ops_count = {}
+        self.chain_pair_true = {}
+        self.chain_unknown = set()
+        self.cond_observations = {}
+        self.cond_entered = {}
+        self.cond_ended = {}
+        self.bool_observations = {}
+        self.bool_entered = {}
+        self.bool_is_and = {}
+        self.arith_observations = {}
+        self.arith_pending = {}
+        self.arith_pending_by_site = {}
         self.active = False
         self.instrumented_codes = weakref.WeakValueDictionary()
         self.activated_tests = set()
@@ -89,6 +116,294 @@ class Taps:
                 obs.unknown = True
         return value
 
+    def chain_start(self, site, ops_count, value):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            self.chain_started[site] = self.chain_started.get(site, 0) + 1
+            self.chain_ops_count[site] = ops_count
+            count = self.chain_pending_by_site.get(site, 0)
+            if key in self.chain_pending or count >= 256:
+                self.chain_unknown.add(site)
+                if key in self.chain_pending:
+                    del self.chain_pending[key]
+                    self.chain_pending_by_site[site] = max(0, count - 1)
+                    count = self.chain_pending_by_site[site]
+            if count < 256:
+                if is_observable_type(type(value)):
+                    self.chain_pending[key] = value
+                    self.chain_pending_by_site[site] = count + 1
+                else:
+                    self.chain_unknown.add(site)
+        return value
+
+    def chain_step(self, site, index, op_name, is_last, value):
+        key = (id(sys._getframe(1)), site)
+        pair_key = f"{site}:chain:{index}"
+        with self.lock:
+            obs = self.observations.get(pair_key)
+            if obs is None:
+                obs = self.observations[pair_key] = Observation()
+            if key in self.chain_pending:
+                prev = self.chain_pending.pop(key)
+                self.chain_pending_by_site[site] = max(
+                    0, self.chain_pending_by_site.get(site, 1) - 1
+                )
+                if is_observable_type(type(value)):
+                    obs.add(prev, value, self.context.get() or self.current_test)
+                    if obs.unknown:
+                        self.chain_unknown.add(site)
+                    elif not is_last:
+                        if OPERATORS[op_name](prev, value):
+                            self.chain_pair_true[(site, index)] = (
+                                self.chain_pair_true.get((site, index), 0) + 1
+                            )
+                            count = self.chain_pending_by_site.get(site, 0)
+                            if count < 256:
+                                self.chain_pending[key] = value
+                                self.chain_pending_by_site[site] = count + 1
+                            else:
+                                self.chain_unknown.add(site)
+                else:
+                    obs.unknown = True
+                    self.chain_unknown.add(site)
+            else:
+                obs.unknown = True
+                self.chain_unknown.add(site)
+        return value
+
+    def cond_enter(self, site):
+        with self.lock:
+            self.cond_entered[site] = self.cond_entered.get(site, 0) + 1
+            if site not in self.cond_observations:
+                self.cond_observations[site] = ConditionObservation()
+        return None
+
+    def cond_check_scalar(self, site, value):
+        if not is_pure_scalar_type(type(value)):
+            with self.lock:
+                obs = self.cond_observations.get(site)
+                if obs is None:
+                    obs = self.cond_observations[site] = ConditionObservation()
+                obs.unknown = True
+        return value
+
+    def cond_check_truthy(self, site, value):
+        if not is_pure_truthy_type(type(value)):
+            with self.lock:
+                obs = self.cond_observations.get(site)
+                if obs is None:
+                    obs = self.cond_observations[site] = ConditionObservation()
+                obs.unknown = True
+        return value
+
+    def cond_check_obs(self, site, value):
+        if not is_observable_type(type(value)):
+            with self.lock:
+                obs = self.cond_observations.get(site)
+                if obs is None:
+                    obs = self.cond_observations[site] = ConditionObservation()
+                obs.unknown = True
+        return value
+
+    def cond_exit(self, site, result):
+        with self.lock:
+            self.cond_ended[site] = self.cond_ended.get(site, 0) + 1
+            obs = self.cond_observations.get(site)
+            if obs is None:
+                obs = self.cond_observations[site] = ConditionObservation()
+            obs.record(result, self.context.get() or self.current_test)
+        return result
+
+    def bool_enter(self, site, arity, is_and):
+        with self.lock:
+            self.bool_entered[site] = self.bool_entered.get(site, 0) + 1
+            self.bool_is_and[site] = is_and
+            if site not in self.bool_observations:
+                self.bool_observations[site] = BoolOpObservation(arity)
+        return None
+
+    def bool_check_scalar(self, site, index, arity, value):
+        if not is_pure_scalar_type(type(value)):
+            with self.lock:
+                obs = self.bool_observations.get(site)
+                if obs is None:
+                    obs = self.bool_observations[site] = BoolOpObservation(arity)
+                obs.term_pure_type[index] = False
+        return value
+
+    def bool_check_truthy(self, site, index, arity, value):
+        if not is_pure_truthy_type(type(value)):
+            with self.lock:
+                obs = self.bool_observations.get(site)
+                if obs is None:
+                    obs = self.bool_observations[site] = BoolOpObservation(arity)
+                obs.term_pure_type[index] = False
+        return value
+
+    def bool_check_obs(self, site, index, arity, value):
+        if not is_observable_type(type(value)):
+            with self.lock:
+                obs = self.bool_observations.get(site)
+                if obs is None:
+                    obs = self.bool_observations[site] = BoolOpObservation(arity)
+                obs.term_pure_type[index] = False
+        return value
+
+    def bool_term(self, site, index, arity, value):
+        with self.lock:
+            obs = self.bool_observations.get(site)
+            if obs is None:
+                obs = self.bool_observations[site] = BoolOpObservation(arity)
+            obs.record_term(index, value, self.context.get() or self.current_test)
+        return value
+
+    def _arith_eval_binop(
+        self, obs, left, right, other, op_name, alt_ops, cmp_op, is_left, test
+    ):
+        obs.hits += 1
+        if type(left) is not int or type(right) is not int or type(other) is not int:
+            obs.unknown = True
+            return
+        orig_status, orig_val = eval_int_binop(op_name, left, right)
+        if orig_status != "ok":
+            obs.unknown = True
+            return
+        cmp_fn = OPERATORS[cmp_op]
+        orig_cmp = cmp_fn(orig_val, other) if is_left else cmp_fn(other, orig_val)
+        for alt in alt_ops:
+            if alt in obs.changed_ops and obs.changed_ops[alt] is not None:
+                continue
+            alt_status, alt_val = eval_int_binop(alt, left, right)
+            if alt_status == "unknown":
+                obs.unknown = True
+                return
+            if alt_status == "error":
+                if alt not in obs.changed_ops or (
+                    obs.changed_ops[alt] is None and test is not None
+                ):
+                    obs.changed_ops[alt] = test
+                continue
+            alt_cmp = cmp_fn(alt_val, other) if is_left else cmp_fn(other, alt_val)
+            if alt_cmp != orig_cmp:
+                if alt not in obs.changed_ops or (
+                    obs.changed_ops[alt] is None and test is not None
+                ):
+                    obs.changed_ops[alt] = test
+
+    def _arith_eval_unaryop(
+        self, obs, operand, other, op_name, alt_ops, cmp_op, is_left, test
+    ):
+        obs.hits += 1
+        if type(operand) is not int or type(other) is not int:
+            obs.unknown = True
+            return
+        orig_val = eval_int_unaryop(op_name, operand)
+        if orig_val is None:
+            obs.unknown = True
+            return
+        cmp_fn = OPERATORS[cmp_op]
+        orig_cmp = cmp_fn(orig_val, other) if is_left else cmp_fn(other, orig_val)
+        for alt in alt_ops:
+            alt_val = eval_int_unaryop(alt, operand)
+            if alt_val is None:
+                obs.unknown = True
+                return
+            alt_cmp = cmp_fn(alt_val, other) if is_left else cmp_fn(other, alt_val)
+            if alt_cmp != orig_cmp:
+                if alt not in obs.changed_ops or (
+                    obs.changed_ops[alt] is None and test is not None
+                ):
+                    obs.changed_ops[alt] = test
+
+    def arith_push(self, site, slot, value):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            obs = self.arith_observations.get(site)
+            if obs is None:
+                obs = self.arith_observations[site] = ArithCompareObservation()
+            if type(value) is not int:
+                obs.unknown = True
+                if key in self.arith_pending:
+                    del self.arith_pending[key]
+                    self.arith_pending_by_site[site] = max(
+                        0, self.arith_pending_by_site.get(site, 1) - 1
+                    )
+                return value
+            count = self.arith_pending_by_site.get(site, 0)
+            entry = self.arith_pending.get(key)
+            if entry is None:
+                if count >= 256:
+                    obs.unknown = True
+                    return value
+                entry = {}
+                self.arith_pending[key] = entry
+                self.arith_pending_by_site[site] = count + 1
+            if slot in entry:
+                obs.unknown = True
+            entry[slot] = value
+        return value
+
+    def arith_finish_binop(self, site, slot, value, op_name, alt_ops, cmp_op, is_left):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            obs = self.arith_observations.get(site)
+            if obs is None:
+                obs = self.arith_observations[site] = ArithCompareObservation()
+            entry = self.arith_pending.pop(key, None)
+            if entry is not None:
+                self.arith_pending_by_site[site] = max(
+                    0, self.arith_pending_by_site.get(site, 1) - 1
+                )
+                entry[slot] = value
+                if "l" in entry and "r" in entry and "o" in entry:
+                    self._arith_eval_binop(
+                        obs,
+                        entry["l"],
+                        entry["r"],
+                        entry["o"],
+                        op_name,
+                        alt_ops,
+                        cmp_op,
+                        is_left,
+                        self.context.get() or self.current_test,
+                    )
+                else:
+                    obs.unknown = True
+            else:
+                obs.unknown = True
+        return value
+
+    def arith_finish_unaryop(
+        self, site, slot, value, op_name, alt_ops, cmp_op, is_left
+    ):
+        key = (id(sys._getframe(1)), site)
+        with self.lock:
+            obs = self.arith_observations.get(site)
+            if obs is None:
+                obs = self.arith_observations[site] = ArithCompareObservation()
+            entry = self.arith_pending.pop(key, None)
+            if entry is not None:
+                self.arith_pending_by_site[site] = max(
+                    0, self.arith_pending_by_site.get(site, 1) - 1
+                )
+                entry[slot] = value
+                if "u" in entry and "o" in entry:
+                    self._arith_eval_unaryop(
+                        obs,
+                        entry["u"],
+                        entry["o"],
+                        op_name,
+                        alt_ops,
+                        cmp_op,
+                        is_left,
+                        self.context.get() or self.current_test,
+                    )
+                else:
+                    obs.unknown = True
+            else:
+                obs.unknown = True
+        return value
+
     def hit(self):
         with self.lock:
             self.active = True
@@ -123,6 +438,24 @@ class Taps:
         with self.lock:
             for _, site in self.pending:
                 self.observations[site].unknown = True
+            for _, site in self.chain_pending:
+                self.chain_unknown.add(site)
+            for site, started in self.chain_started.items():
+                ops_count = self.chain_ops_count.get(site, 0)
+                first_obs = self.observations.get(f"{site}:chain:0")
+                if first_obs is None or first_obs.hits != started:
+                    self.chain_unknown.add(site)
+                for idx in range(max(0, ops_count - 1)):
+                    expected_next = self.chain_pair_true.get((site, idx), 0)
+                    next_obs = self.observations.get(f"{site}:chain:{idx + 1}")
+                    actual_next = next_obs.hits if next_obs is not None else 0
+                    if expected_next != actual_next:
+                        self.chain_unknown.add(site)
+            for key, obs in self.observations.items():
+                if ":chain:" in key:
+                    base = key.split(":chain:", 1)[0]
+                    if base in self.chain_unknown:
+                        obs.unknown = True
             return {
                 key: {
                     "hits": obs.hits,
@@ -139,9 +472,85 @@ class Taps:
                         rel: [pack(a), pack(b), test]
                         for rel, (a, b, test) in obs.samples.items()
                     },
+                    "nearest_below_test": obs.nearest_below_test,
+                    "nearest_above_test": obs.nearest_above_test,
+                    "float_below_test": obs.float_below_test,
+                    "float_above_test": obs.float_above_test,
+                    "float_right_below_test": obs.float_right_below_test,
+                    "float_right_above_test": obs.float_right_above_test,
+                    "str_alt_right_mask": obs.str_alt_right_mask,
+                    "str_alt_left_mask": obs.str_alt_left_mask,
+                    "str_alt_right_tests": obs.str_alt_right_tests,
+                    "str_alt_left_tests": obs.str_alt_left_tests,
                 }
                 for key, obs in self.observations.items()
             }
+
+    def output_extra(self):
+        with self.lock:
+            for site, entered in self.cond_entered.items():
+                if self.cond_ended.get(site, 0) != entered:
+                    self.cond_observations[site].unknown = True
+            for site, entered in self.bool_entered.items():
+                obs = self.bool_observations[site]
+                obs.hits = obs.term_hits[0] if obs.term_hits else 0
+                if obs.hits != entered:
+                    obs.unknown = True
+                is_and = self.bool_is_and.get(site, True)
+                for idx in range(obs.arity - 1):
+                    if obs.term_pure_type[idx]:
+                        expected = (
+                            obs.term_true_count[idx]
+                            if is_and
+                            else obs.term_false_count[idx]
+                        )
+                        if expected != obs.term_hits[idx + 1]:
+                            obs.unknown = True
+            for _, site in self.arith_pending:
+                if site in self.arith_observations:
+                    self.arith_observations[site].unknown = True
+            extra = {}
+            for key, obs in self.cond_observations.items():
+                extra[key] = {
+                    "kind": "condition",
+                    "hits": obs.hits,
+                    "unknown": obs.unknown,
+                    "seen_true": obs.seen_true,
+                    "seen_false": obs.seen_false,
+                    "true_test": obs.true_test,
+                    "false_test": obs.false_test,
+                }
+            for key, obs in self.bool_observations.items():
+                extra[key] = {
+                    "kind": "boolop",
+                    "arity": obs.arity,
+                    "hits": obs.hits,
+                    "unknown": obs.unknown,
+                    "term_hits": obs.term_hits,
+                    "term_true": obs.term_true,
+                    "term_false": obs.term_false,
+                    "term_true_count": obs.term_true_count,
+                    "term_false_count": obs.term_false_count,
+                    "term_pure_type": obs.term_pure_type,
+                    "term_true_test": obs.term_true_test,
+                    "term_false_test": obs.term_false_test,
+                }
+            for key, obs in self.arith_observations.items():
+                extra[key] = {
+                    "kind": "arith",
+                    "hits": obs.hits,
+                    "unknown": obs.unknown,
+                    "changed_ops": obs.changed_ops,
+                }
+            return extra
+
+    def output_chain_hits(self):
+        with self.lock:
+            result = {}
+            for site, started in self.chain_started.items():
+                unknown = site in self.chain_unknown
+                result[site] = [started, unknown]
+            return result
 
 
 def project_location(node):
@@ -160,11 +569,33 @@ def scalar_literal(node: ast.expr) -> bool:
 
 
 class Instrument(ast.NodeTransformer):
-    def __init__(self, name, observations, target):
+    def __init__(self, name, observations, target, extra_observations=None):
         self.name = name
         self.observations = observations
         self.target = target
         self.found = False
+        self.cond_by_loc = {}
+        self.bool_by_loc = {}
+        self.chain_by_loc = {}
+        self.arith_by_compare_loc = {}
+        for spec in extra_observations or ():
+            kind = spec["kind"]
+            loc = tuple(spec["loc"])
+            if kind == "condition":
+                self.cond_by_loc[loc] = spec["site"]
+            elif kind == "boolop":
+                self.bool_by_loc[loc] = (
+                    spec["site"],
+                    spec["arity"],
+                    spec.get("is_and", True),
+                    tuple(spec.get("pure_terms", ())),
+                )
+            elif kind == "chain":
+                self.chain_by_loc[loc] = (spec["site"], tuple(spec.get("op_names", ())))
+            elif kind == "arith":
+                self.arith_by_compare_loc.setdefault(
+                    tuple(spec["compare_loc"]), []
+                ).append(spec)
 
     def callback(self, method, *args):
         return ast.Call(
@@ -177,24 +608,383 @@ class Instrument(ast.NodeTransformer):
             keywords=[],
         )
 
-    def visit_Compare(self, node):
-        self.generic_visit(node)
-        site = self.observations.get(project_location(node))
-        if site is None:
+    def _wrap_condition_checks(self, node: ast.expr, site: str, mode: str) -> ast.expr:
+        if isinstance(node, ast.Constant):
             return node
-        left, right = node.left, node.comparators[0]
-        if scalar_literal(right):
+        if isinstance(node, ast.Name):
+            if mode == "identity":
+                return node
+            method = (
+                "cond_check_truthy"
+                if mode == "truthy"
+                else "cond_check_obs"
+                if mode == "ordered"
+                else "cond_check_scalar"
+            )
+            return ast.copy_location(
+                self.callback(method, ast.Constant(site), node), node
+            )
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                node.operand = self._wrap_condition_checks(node.operand, site, "truthy")
+            return node
+        if isinstance(node, ast.BoolOp):
+            child_mode = mode if mode in {"scalar", "ordered"} else "truthy"
+            node.values = [
+                self._wrap_condition_checks(value, site, child_mode)
+                for value in node.values
+            ]
+            return node
+        if isinstance(node, ast.Compare):
+            ops = node.ops
+            if all(isinstance(op, (ast.Is, ast.IsNot)) for op in ops):
+                return node
+            if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in ops):
+                operand_mode = "ordered"
+            else:
+                operand_mode = "scalar"
+            node.left = self._wrap_condition_checks(node.left, site, operand_mode)
+            new_comps = []
+            for op, comp in zip(ops, node.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    new_comps.append(comp)
+                else:
+                    new_comps.append(
+                        self._wrap_condition_checks(comp, site, operand_mode)
+                    )
+            node.comparators = new_comps
+            return node
+        return node
+
+    def _wrap_bool_term_checks(
+        self, node: ast.expr, site: str, index: int, arity: int, mode: str
+    ) -> ast.expr:
+        if isinstance(node, ast.Constant):
+            return node
+        if isinstance(node, ast.Name):
+            if mode == "identity":
+                return node
+            method = (
+                "bool_check_truthy"
+                if mode == "truthy"
+                else "bool_check_obs"
+                if mode == "ordered"
+                else "bool_check_scalar"
+            )
+            return ast.copy_location(
+                self.callback(
+                    method,
+                    ast.Constant(site),
+                    ast.Constant(index),
+                    ast.Constant(arity),
+                    node,
+                ),
+                node,
+            )
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                node.operand = self._wrap_bool_term_checks(
+                    node.operand, site, index, arity, "truthy"
+                )
+            return node
+        if isinstance(node, ast.BoolOp):
+            child_mode = mode if mode in {"scalar", "ordered"} else "truthy"
+            node.values = [
+                self._wrap_bool_term_checks(v, site, index, arity, child_mode)
+                for v in node.values
+            ]
+            return node
+        if isinstance(node, ast.Compare):
+            ops = node.ops
+            if all(isinstance(op, (ast.Is, ast.IsNot)) for op in ops):
+                return node
+            operand_mode = (
+                "ordered"
+                if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in ops)
+                else "scalar"
+            )
+            node.left = self._wrap_bool_term_checks(
+                node.left, site, index, arity, operand_mode
+            )
+            new_comps = []
+            for op, comp in zip(ops, node.comparators, strict=True):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    new_comps.append(comp)
+                else:
+                    new_comps.append(
+                        self._wrap_bool_term_checks(
+                            comp, site, index, arity, operand_mode
+                        )
+                    )
+            node.comparators = new_comps
+            return node
+        return node
+
+    def _wrap_condition_test(self, test: ast.expr) -> ast.expr:
+        site = self.cond_by_loc.get(project_location(test))
+        if site is None:
+            return self.visit(test)
+        checked = self._wrap_condition_checks(test, site, "truthy")
+        visited = self.visit(checked)
+        seq = ast.Tuple(
+            elts=[self.callback("cond_enter", ast.Constant(site)), visited],
+            ctx=ast.Load(),
+        )
+        inner = ast.Subscript(value=seq, slice=ast.Constant(1), ctx=ast.Load())
+        return ast.copy_location(
+            self.callback("cond_exit", ast.Constant(site), inner), test
+        )
+
+    def visit_If(self, node):
+        node.test = self._wrap_condition_test(node.test)
+        node.body = [self.visit(stmt) for stmt in node.body]
+        node.orelse = [self.visit(stmt) for stmt in node.orelse]
+        return node
+
+    def visit_IfExp(self, node):
+        node.test = self._wrap_condition_test(node.test)
+        node.body = self.visit(node.body)
+        node.orelse = self.visit(node.orelse)
+        return node
+
+    def visit_While(self, node):
+        node.test = self._wrap_condition_test(node.test)
+        node.body = [self.visit(stmt) for stmt in node.body]
+        node.orelse = [self.visit(stmt) for stmt in node.orelse]
+        return node
+
+    def visit_BoolOp(self, node):
+        spec = self.bool_by_loc.get(project_location(node))
+        if spec is not None:
+            site, arity, is_and, pure_terms = spec
+            checked_values = []
+            for index, value in enumerate(node.values):
+                if index < len(pure_terms) and pure_terms[index]:
+                    value = self._wrap_bool_term_checks(
+                        value, site, index, arity, "truthy"
+                    )
+                checked_values.append(self.visit(value))
+            wrapped = []
+            for index, value in enumerate(checked_values):
+                if index == 0:
+                    seq = ast.Tuple(
+                        elts=[
+                            self.callback(
+                                "bool_enter",
+                                ast.Constant(site),
+                                ast.Constant(arity),
+                                ast.Constant(is_and),
+                            ),
+                            value,
+                        ],
+                        ctx=ast.Load(),
+                    )
+                    value = ast.copy_location(
+                        ast.Subscript(
+                            value=seq, slice=ast.Constant(1), ctx=ast.Load()
+                        ),
+                        value,
+                    )
+                wrapped.append(
+                    ast.copy_location(
+                        self.callback(
+                            "bool_term",
+                            ast.Constant(site),
+                            ast.Constant(index),
+                            ast.Constant(arity),
+                            value,
+                        ),
+                        value,
+                    )
+                )
+            node.values = wrapped
+            return node
+        self.generic_visit(node)
+        return node
+
+    def _apply_arith_specs(
+        self, node: ast.Compare, specs: list[dict], orig_left: ast.expr, orig_right: ast.expr
+    ) -> None:
+        for spec in specs:
+            site = spec["site"]
+            arith_kind = spec["arith_kind"]
+            op_name = spec["op"]
+            alt_ops = ast.Tuple(
+                elts=[ast.Constant(alt) for alt in spec["alt_ops"]], ctx=ast.Load()
+            )
+            cmp_op = spec["cmp_op"]
+            is_left = spec["is_left"]
+            target_node = orig_left if is_left else orig_right
+            if arith_kind == "binop" and isinstance(target_node, ast.BinOp):
+                if is_left:
+                    target_node.left = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("l"),
+                            target_node.left,
+                        ),
+                        target_node.left,
+                    )
+                    target_node.right = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("r"),
+                            target_node.right,
+                        ),
+                        target_node.right,
+                    )
+                    node.comparators[0] = ast.copy_location(
+                        self.callback(
+                            "arith_finish_binop",
+                            ast.Constant(site),
+                            ast.Constant("o"),
+                            node.comparators[0],
+                            ast.Constant(op_name),
+                            alt_ops,
+                            ast.Constant(cmp_op),
+                            ast.Constant(True),
+                        ),
+                        node.comparators[0],
+                    )
+                else:
+                    node.left = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("o"),
+                            node.left,
+                        ),
+                        node.left,
+                    )
+                    target_node.left = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("l"),
+                            target_node.left,
+                        ),
+                        target_node.left,
+                    )
+                    target_node.right = ast.copy_location(
+                        self.callback(
+                            "arith_finish_binop",
+                            ast.Constant(site),
+                            ast.Constant("r"),
+                            target_node.right,
+                            ast.Constant(op_name),
+                            alt_ops,
+                            ast.Constant(cmp_op),
+                            ast.Constant(False),
+                        ),
+                        target_node.right,
+                    )
+            elif arith_kind == "unaryop" and isinstance(target_node, ast.UnaryOp):
+                if is_left:
+                    target_node.operand = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("u"),
+                            target_node.operand,
+                        ),
+                        target_node.operand,
+                    )
+                    node.comparators[0] = ast.copy_location(
+                        self.callback(
+                            "arith_finish_unaryop",
+                            ast.Constant(site),
+                            ast.Constant("o"),
+                            node.comparators[0],
+                            ast.Constant(op_name),
+                            alt_ops,
+                            ast.Constant(cmp_op),
+                            ast.Constant(True),
+                        ),
+                        node.comparators[0],
+                    )
+                else:
+                    node.left = ast.copy_location(
+                        self.callback(
+                            "arith_push",
+                            ast.Constant(site),
+                            ast.Constant("o"),
+                            node.left,
+                        ),
+                        node.left,
+                    )
+                    target_node.operand = ast.copy_location(
+                        self.callback(
+                            "arith_finish_unaryop",
+                            ast.Constant(site),
+                            ast.Constant("u"),
+                            target_node.operand,
+                            ast.Constant(op_name),
+                            alt_ops,
+                            ast.Constant(cmp_op),
+                            ast.Constant(False),
+                        ),
+                        target_node.operand,
+                    )
+
+    def visit_Compare(self, node):
+        loc = project_location(node)
+        site = self.observations.get(loc)
+        chain_spec = self.chain_by_loc.get(loc)
+        arith_specs = self.arith_by_compare_loc.get(loc)
+        orig_right_scalar = (
+            len(node.comparators) == 1 and scalar_literal(node.comparators[0])
+        )
+        self.generic_visit(node)
+        if arith_specs:
+            self._apply_arith_specs(node, arith_specs, node.left, node.comparators[0])
+        if site is not None:
+            left, right = node.left, node.comparators[0]
+            if orig_right_scalar and not arith_specs:
+                node.left = ast.copy_location(
+                    self.callback("constant_rhs", ast.Constant(site), left, right),
+                    left,
+                )
+            else:
+                node.left = ast.copy_location(
+                    self.callback("left", ast.Constant(site), left), left
+                )
+                node.comparators[0] = ast.copy_location(
+                    self.callback("right", ast.Constant(site), right), right
+                )
+            return node
+        if chain_spec is not None:
+            chain_site, op_names = chain_spec
+            ops_count = len(node.comparators)
             node.left = ast.copy_location(
-                self.callback("constant_rhs", ast.Constant(site), left, right),
-                left,
+                self.callback(
+                    "chain_start",
+                    ast.Constant(chain_site),
+                    ast.Constant(ops_count),
+                    node.left,
+                ),
+                node.left,
             )
-        else:
-            node.left = ast.copy_location(
-                self.callback("left", ast.Constant(site), left), left
-            )
-            node.comparators[0] = ast.copy_location(
-                self.callback("right", ast.Constant(site), right), right
-            )
+            new_comps = []
+            for idx, comp in enumerate(node.comparators):
+                op_name = op_names[idx] if idx < len(op_names) else ""
+                is_last = idx == ops_count - 1
+                new_comps.append(
+                    ast.copy_location(
+                        self.callback(
+                            "chain_step",
+                            ast.Constant(chain_site),
+                            ast.Constant(idx),
+                            ast.Constant(op_name),
+                            ast.Constant(is_last),
+                            comp,
+                        ),
+                        comp,
+                    )
+                )
+            node.comparators = new_comps
+            return node
         return node
 
     def visit(self, node):
@@ -451,6 +1241,50 @@ def _folded_constant_spans(source_text: str, target: tuple[int, int, int, int]):
     return frozenset(spans)
 
 
+def _folded_ifexp_branch_span(
+    source_text: str, target: tuple[int, int, int, int]
+) -> tuple[int, int, int, int] | None:
+    """Return the active branch span when `target` is a folded constant IfExp test.
+
+    Follows nested constant-folded IfExp chains upward (e.g.
+    `0 if (1 if (True) else False) else 1` -> `0`).
+    """
+    tree = ast.parse(source_text)
+    parents: dict[int, ast.AST] = {}
+    target_ifexp: ast.IfExp | None = None
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+        if (
+            isinstance(parent, ast.IfExp)
+            and project_location(parent.test) == target
+            and isinstance(parent.test, ast.Constant)
+            and type(parent.test.value) is bool
+        ):
+            target_ifexp = parent
+    if target_ifexp is None:
+        return None
+    current: ast.AST = target_ifexp
+    branch: ast.expr = (
+        target_ifexp.body if target_ifexp.test.value else target_ifexp.orelse
+    )
+    while True:
+        parent = parents.get(id(current))
+        if isinstance(parent, ast.IfExp):
+            if parent.test is current and isinstance(branch, ast.Constant):
+                current = parent
+                branch = parent.body if bool(branch.value) else parent.orelse
+                continue
+            if isinstance(parent.test, ast.Constant) and (
+                (parent.body is current and bool(parent.test.value))
+                or (parent.orelse is current and not bool(parent.test.value))
+            ):
+                current = parent
+                continue
+        break
+    return project_location(branch)
+
+
 def physical_tracer(root, edit, taps):
     path = (root / edit["path"]).resolve()
     filename = str(path)
@@ -461,6 +1295,9 @@ def physical_tracer(root, edit, taps):
     target = expression_span(edit, source) if source is not None else None
     folded_spans = (
         _folded_constant_spans(source.text, target) if target is not None else frozenset()
+    )
+    ifexp_branch = (
+        _folded_ifexp_branch_span(source.text, target) if target is not None else None
     )
     cache = {}
     filename_cache = {}
@@ -511,7 +1348,7 @@ def physical_tracer(root, edit, taps):
                     in folded_spans
                 }
             if not matched:
-                # CPython 3.11 folds constant `if`/`while` conditions into a NOP
+                # CPython 3.11+ folds constant `if`/`while` conditions into a NOP
                 # whose source span encloses the folded condition expression.
                 matched = {
                     ins.offset
@@ -521,6 +1358,18 @@ def physical_tracer(root, edit, taps):
                     and ins.positions.col_offset is not None
                     and (ins.positions.lineno, ins.positions.col_offset) <= first
                     and last <= (ins.positions.end_lineno, ins.positions.end_col_offset)
+                }
+            if not matched and ifexp_branch is not None:
+                # CPython folds constant `a if True else b` directly to the active branch.
+                b_first, b_last = ifexp_branch[:2], ifexp_branch[2:]
+                matched = {
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}
+                    and ins.positions.lineno is not None
+                    and ins.positions.col_offset is not None
+                    and b_first <= (ins.positions.lineno, ins.positions.col_offset)
+                    and (ins.positions.end_lineno, ins.positions.end_col_offset) <= b_last
                 }
             cache[code] = matched
         return cache[code]
@@ -614,11 +1463,14 @@ def physical_tracer(root, edit, taps):
 
 
 class Loader(importlib.machinery.SourceFileLoader):
-    def __init__(self, fullname, path, root, taps, observations, edit):
+    def __init__(
+        self, fullname, path, root, taps, observations, edit, extra_observations=None
+    ):
         super().__init__(fullname, str(path))
         self.taps = taps
         self.source = load_source(path, root)
         self.observations = observations
+        self.extra_observations = extra_observations or ()
         self.edit = edit
         self.runtime_name = "_tmt_observe_" + stable_id(self.source.path)
         while self.runtime_name in self.source.text:
@@ -640,7 +1492,12 @@ class Loader(importlib.machinery.SourceFileLoader):
             if self.edit["is_expression"]:
                 target = expression_span(self.edit, self.source)
         tree = ast.parse(text, filename=self.path)
-        instrument = Instrument(self.runtime_name, self.observations, target)
+        instrument = Instrument(
+            self.runtime_name,
+            self.observations,
+            target,
+            extra_observations=self.extra_observations,
+        )
         tree = ast.fix_missing_locations(instrument.visit(tree))
         if self.edit and not instrument.found:
             raise ValueError("could not locate replaced expression")
@@ -650,10 +1507,11 @@ class Loader(importlib.machinery.SourceFileLoader):
 
 
 class Overlay(importlib.abc.MetaPathFinder):
-    def __init__(self, root, taps, observations, edit):
+    def __init__(self, root, taps, observations, edit, extra_observations=None):
         self.root = root
         self.taps = taps
         self.observations = observations
+        self.extra_observations = extra_observations or {}
         self.edit = edit
 
     def find_spec(self, fullname, path=None, target=None):
@@ -668,7 +1526,11 @@ class Overlay(importlib.abc.MetaPathFinder):
         except ValueError:
             return spec
         active = self.edit if self.edit and self.edit["path"] == relative else None
-        if relative not in self.observations and active is None:
+        if (
+            relative not in self.observations
+            and relative not in self.extra_observations
+            and active is None
+        ):
             return spec
         spec.loader = Loader(
             fullname,
@@ -677,6 +1539,7 @@ class Overlay(importlib.abc.MetaPathFinder):
             self.taps,
             self.observations.get(relative, {}),
             active,
+            extra_observations=self.extra_observations.get(relative, ()),
         )
         return spec
 
@@ -704,10 +1567,15 @@ def main():
         path: {tuple(loc): site for loc, site in sites}
         for path, sites in request.get("observations", {}).items()
     }
+    extra_observations = request.get("extra_observations", {})
     edit = request.get("edit")
-    if observations or request["route"] == "overlay":
+    if observations or extra_observations or request["route"] == "overlay":
         overlay = Overlay(
-            root, taps, observations, edit if request["route"] == "overlay" else None
+            root,
+            taps,
+            observations,
+            edit if request["route"] == "overlay" else None,
+            extra_observations=extra_observations,
         )
         # Keep pytest's assertion rewriting and installed custom import hooks in charge.
         index = sys.meta_path.index(importlib.machinery.PathFinder)
@@ -717,7 +1585,10 @@ def main():
     spawned_globally = False
     spawned_tests = set()
     bypassed = False
-    observed_paths = {str((root / name).resolve()) for name in observations}
+    observed_paths = {
+        str((root / name).resolve())
+        for name in set(observations) | set(extra_observations)
+    }
     if request["route"] == "overlay":
         observed_paths.add(str((root / edit["path"]).resolve()))
 
@@ -905,6 +1776,8 @@ def main():
         "first_failure": plugin.first_failure,
         "outside": sorted(set(outside)),
         "observations": taps.output(),
+        "extra_observations": taps.output_extra(),
+        "chain_hits": taps.output_chain_hits(),
         "startup_hooks": startup_hooks,
         "pytest_origin": str(Path(pytest.__file__).resolve()),
         "spawned": spawned,

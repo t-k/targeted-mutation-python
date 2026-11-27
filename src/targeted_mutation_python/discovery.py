@@ -214,6 +214,12 @@ class Site:
     while_condition: bool = False
     is_expression: bool = True
     deletable_stmt: bool = False
+    pure_condition: bool = False
+    chain_probe: bool = False
+    bool_probe: bool = False
+    in_bool_context: bool = False
+    compare_literal_ctx: tuple | None = None
+    compare_arith_ctx: tuple | None = None
 
     @property
     def expression(self) -> str:
@@ -257,13 +263,181 @@ def suppressions(source: Source) -> dict[int, str]:
     return ignored
 
 
+def _is_pure_const_container(node: ast.AST) -> bool:
+    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return False
+    for elt in node.elts:
+        if isinstance(elt, ast.Constant) and (
+            elt.value is None or type(elt.value) in (bool, int, float, str, bytes)
+        ):
+            continue
+        if numeric_literal(elt) is not None:
+            continue
+        return False
+    return True
+
+
+def is_pure_condition_ast(node: ast.AST) -> bool:
+    """Return True if evaluating `node` has no syntactic side effects."""
+    if isinstance(node, ast.Constant):
+        return node.value is None or type(node.value) in (bool, int, float, str, bytes)
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.UnaryOp):
+        if isinstance(node.op, ast.Not):
+            return is_pure_condition_ast(node.operand)
+        return numeric_literal(node) is not None
+    if isinstance(node, ast.BoolOp):
+        return isinstance(node.op, (ast.And, ast.Or)) and all(
+            is_pure_condition_ast(value) for value in node.values
+        )
+    if isinstance(node, ast.Compare):
+        if not is_pure_condition_ast(node.left):
+            return False
+        for op, comp in zip(node.ops, node.comparators, strict=True):
+            if isinstance(op, (ast.In, ast.NotIn)):
+                if not _is_pure_const_container(comp):
+                    return False
+            elif isinstance(
+                op,
+                (
+                    ast.Is,
+                    ast.IsNot,
+                    ast.Eq,
+                    ast.NotEq,
+                    ast.Lt,
+                    ast.LtE,
+                    ast.Gt,
+                    ast.GtE,
+                ),
+            ):
+                if not is_pure_condition_ast(comp):
+                    return False
+            else:
+                return False
+        return True
+    return False
+
+
 def discover(source: Source, profile: str) -> list[Site]:
     ignored = suppressions(source)
     sites = []
     occurrences: Counter = Counter()
+    observe_full = profile == "full"
+    literal_ctx_by_node: dict[int, tuple] = {}
+    arith_ctx_by_node: dict[int, tuple] = {}
+
+    def register_single_compare_children(node: ast.Compare, site_id: str) -> None:
+        op = COMPARE[type(node.ops[0])]
+        for side_node, shift_left in ((node.left, True), (node.comparators[0], False)):
+            if isinstance(side_node, ast.Constant) and type(side_node.value) in (
+                int,
+                float,
+                str,
+                bytes,
+            ):
+                literal_ctx_by_node[id(side_node)] = (
+                    "single",
+                    site_id,
+                    op,
+                    shift_left,
+                    side_node.value,
+                    False,
+                )
+            elif (
+                isinstance(side_node, ast.UnaryOp)
+                and isinstance(side_node.op, (ast.USub, ast.UAdd))
+                and isinstance(side_node.operand, ast.Constant)
+                and type(side_node.operand.value) in (int, float)
+            ):
+                neg = isinstance(side_node.op, ast.USub)
+                val = -side_node.operand.value if neg else side_node.operand.value
+                literal_ctx_by_node[id(side_node)] = (
+                    "single-unary-lit",
+                    site_id,
+                    op,
+                    shift_left,
+                    val,
+                    neg,
+                )
+                literal_ctx_by_node[id(side_node.operand)] = (
+                    "single",
+                    site_id,
+                    op,
+                    shift_left,
+                    val,
+                    neg,
+                )
+            elif isinstance(side_node, ast.BinOp) and type(side_node.op) in BINARY:
+                arith_ctx_by_node[id(side_node)] = (
+                    "binop",
+                    site_id,
+                    op,
+                    shift_left,
+                    node,
+                )
+            elif isinstance(side_node, ast.UnaryOp) and isinstance(
+                side_node.op, (ast.USub, ast.UAdd, ast.Invert)
+            ):
+                arith_ctx_by_node[id(side_node)] = (
+                    "unaryop",
+                    site_id,
+                    op,
+                    shift_left,
+                    node,
+                )
+
+    def register_chain_compare_children(node: ast.Compare, site_id: str) -> None:
+        ops = [COMPARE[type(o)] for o in node.ops]
+        operands = [node.left, *node.comparators]
+        for idx, expr in enumerate(operands):
+            pairs = []
+            if idx > 0:
+                pairs.append((idx - 1, ops[idx - 1], False))
+            if idx < len(ops):
+                pairs.append((idx, ops[idx], True))
+            pairs_t = tuple(pairs)
+            if isinstance(expr, ast.Constant) and type(expr.value) in (
+                int,
+                float,
+                str,
+                bytes,
+            ):
+                literal_ctx_by_node[id(expr)] = (
+                    "chain",
+                    site_id,
+                    pairs_t,
+                    expr.value,
+                    False,
+                )
+            elif (
+                isinstance(expr, ast.UnaryOp)
+                and isinstance(expr.op, (ast.USub, ast.UAdd))
+                and isinstance(expr.operand, ast.Constant)
+                and type(expr.operand.value) in (int, float)
+            ):
+                neg = isinstance(expr.op, ast.USub)
+                val = -expr.operand.value if neg else expr.operand.value
+                literal_ctx_by_node[id(expr)] = (
+                    "chain-unary-lit",
+                    site_id,
+                    pairs_t,
+                    val,
+                    neg,
+                )
+                literal_ctx_by_node[id(expr.operand)] = (
+                    "chain",
+                    site_id,
+                    pairs_t,
+                    val,
+                    neg,
+                )
 
     def visit(
-        node: ast.AST, scope: tuple[str, ...], parent: ast.AST | None = None
+        node: ast.AST,
+        scope: tuple[str, ...],
+        parent: ast.AST | None = None,
+        bool_context: bool = False,
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
@@ -339,6 +513,29 @@ def discover(source: Source, profile: str) -> list[Site]:
                 ),
                 None,
             )
+            chain_probe = (
+                observe_full
+                and isinstance(node, ast.Compare)
+                and len(node.ops) > 1
+                and all(COMPARE[type(o)] in ORDERED | {"==", "!="} for o in node.ops)
+            )
+            bool_probe = (
+                observe_full
+                and isinstance(node, ast.BoolOp)
+                and not isinstance(parent, ast.BoolOp)
+                and not any(isinstance(v, ast.BoolOp) for v in node.values)
+            )
+            pure_condition = (
+                observe_full
+                and (condition or while_condition)
+                and not isinstance(node, ast.BoolOp)
+                and not (isinstance(node, ast.Compare) and len(node.ops) > 1)
+                and is_pure_condition_ast(node)
+            )
+            if probe and observe_full:
+                register_single_compare_children(node, site_id)
+            elif chain_probe:
+                register_chain_compare_children(node, site_id)
             sites.append(
                 Site(
                     site_id,
@@ -357,17 +554,35 @@ def discover(source: Source, profile: str) -> list[Site]:
                     while_condition,
                     is_expression,
                     deletable_stmt,
+                    pure_condition=pure_condition,
+                    chain_probe=chain_probe,
+                    bool_probe=bool_probe,
+                    in_bool_context=bool_context,
+                    compare_literal_ctx=literal_ctx_by_node.get(id(node)),
+                    compare_arith_ctx=arith_ctx_by_node.get(id(node)),
                 )
             )
         for name, value in ast.iter_fields(node):
             if name in {"annotation", "returns", "type_params"}:
                 continue
+            if isinstance(node, (ast.If, ast.IfExp, ast.While)) and name == "test":
+                child_bool = True
+            elif (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.Not)
+                and name == "operand"
+            ):
+                child_bool = True
+            elif isinstance(node, ast.BoolOp) and name == "values":
+                child_bool = bool_context
+            else:
+                child_bool = False
             if isinstance(value, ast.AST):
-                visit(value, scope, node)
+                visit(value, scope, node, child_bool)
             elif isinstance(value, list):
                 for child in value:
                     if isinstance(child, ast.AST):
-                        visit(child, scope, node)
+                        visit(child, scope, node, child_bool)
 
     visit(ast.parse(source.text, filename=source.path), ())
     return sites
@@ -417,11 +632,16 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
             if site.full and op in ORDERED:
                 alternatives += sorted(ORDERED - {op, *alternatives})
             for other in alternatives:
-                fields = (
-                    {"site_id": site.id, "old_op": op, "new_op": other}
-                    if site.probe
-                    else {}
-                )
+                if site.probe:
+                    fields = {"site_id": site.id, "old_op": op, "new_op": other}
+                elif site.chain_probe:
+                    fields = {
+                        "obs_site_id": f"{site.id}:chain:{index}",
+                        "obs_kind": "chain-op",
+                        "obs_payload": (site.id, op, other),
+                    }
+                else:
+                    fields = {}
                 edits.append(
                     site.edit(
                         "comparison-operator",
@@ -488,13 +708,38 @@ def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Ed
     return edits
 
 
+def _literal_obs_fields(
+    ctx: tuple | None, new_value: int | float | str | bytes
+) -> dict:
+    if ctx is None:
+        return {}
+    kind = ctx[0]
+    if kind == "single":
+        _, parent_id, cmp_op, shift_left, orig_val, negated = ctx
+        mut_val = -new_value if negated else new_value
+        return {
+            "obs_site_id": parent_id,
+            "obs_kind": "compare-literal",
+            "obs_payload": (cmp_op, orig_val, mut_val, shift_left),
+        }
+    if kind == "chain":
+        _, parent_id, pairs_t, orig_val, negated = ctx
+        mut_val = -new_value if negated else new_value
+        return {
+            "obs_site_id": parent_id,
+            "obs_kind": "chain-literal",
+            "obs_payload": (pairs_t, orig_val, mut_val),
+        }
+    return {}
+
+
 def source_proposals(site: Site) -> list[Edit]:
     node = site.node
     edits = []
 
-    def add(rule: str, replacement: ast.expr) -> None:
+    def add(rule: str, replacement: ast.expr, **fields) -> None:
         if safe_ast_dump(replacement) != safe_ast_dump(node):
-            edits.append(site.edit(rule, f"({safe_unparse(replacement)})"))
+            edits.append(site.edit(rule, f"({safe_unparse(replacement)})", **fields))
 
     if isinstance(node, ast.AugAssign):
         for op in BINARY.get(type(node.op), ()):
@@ -509,10 +754,21 @@ def source_proposals(site: Site) -> list[Edit]:
     if site.deletable_stmt:
         edits.append(site.edit("statement-delete", "pass", is_expression=False))
     if isinstance(node, ast.BinOp):
+        arith_ctx = site.compare_arith_ctx
         for op in BINARY.get(type(node.op), ()):
+            fields = (
+                {
+                    "obs_site_id": f"{site.id}:arith",
+                    "obs_kind": "arith-compare",
+                    "obs_payload": (op.__name__,),
+                }
+                if arith_ctx is not None and arith_ctx[0] == "binop"
+                else {}
+            )
             add(
                 "arithmetic-operator",
                 ast.BinOp(left=node.left, op=op(), right=node.right),
+                **fields,
             )
         if isinstance(node.op, (ast.Div, ast.FloorDiv)) and isinstance(
             node.left, ast.BinOp
@@ -529,39 +785,114 @@ def source_proposals(site: Site) -> list[Edit]:
                     )
     elif isinstance(node, ast.BoolOp):
         swap = ast.Or() if isinstance(node.op, ast.And) else ast.And()
-        add("boolean-operator", ast.BoolOp(op=swap, values=node.values))
+        is_and = isinstance(node.op, ast.And)
+        swap_fields = (
+            {
+                "obs_site_id": f"{site.id}:bool",
+                "obs_kind": "bool-operator",
+                "obs_payload": (
+                    is_and,
+                    all(is_pure_condition_ast(v) for v in node.values[1:]),
+                    site.in_bool_context,
+                ),
+            }
+            if site.bool_probe
+            else {}
+        )
+        add("boolean-operator", ast.BoolOp(op=swap, values=node.values), **swap_fields)
         for index in range(len(node.values)):
             terms = node.values[:index] + node.values[index + 1 :]
+            drop_fields = (
+                {
+                    "obs_site_id": f"{site.id}:bool",
+                    "obs_kind": "bool-operand",
+                    "obs_payload": (
+                        is_and,
+                        index,
+                        is_pure_condition_ast(node.values[index]),
+                        site.in_bool_context,
+                    ),
+                }
+                if site.bool_probe
+                else {}
+            )
             add(
                 "boolean-operand",
                 terms[0] if len(terms) == 1 else ast.BoolOp(op=node.op, values=terms),
+                **drop_fields,
             )
     elif isinstance(node, ast.UnaryOp):
+        lit_ctx = site.compare_literal_ctx
+        arith_ctx = site.compare_arith_ctx
         if isinstance(node.op, (ast.Not, ast.Invert)):
-            add("unary-operator", node.operand)
+            fields = (
+                {
+                    "obs_site_id": f"{site.id}:arith",
+                    "obs_kind": "arith-compare",
+                    "obs_payload": ("Identity",),
+                }
+                if isinstance(node.op, ast.Invert)
+                and arith_ctx is not None
+                and arith_ctx[0] == "unaryop"
+                else {}
+            )
+            add("unary-operator", node.operand, **fields)
         else:
             op = ast.USub() if isinstance(node.op, ast.UAdd) else ast.UAdd()
-            add("unary-operator", ast.UnaryOp(op=op, operand=node.operand))
+            fields = {}
+            if lit_ctx is not None and lit_ctx[0] == "single-unary-lit":
+                _, parent_id, cmp_op, shift_left, orig_val, _neg = lit_ctx
+                fields = {
+                    "obs_site_id": parent_id,
+                    "obs_kind": "compare-literal",
+                    "obs_payload": (cmp_op, orig_val, -orig_val, shift_left),
+                }
+            elif lit_ctx is not None and lit_ctx[0] == "chain-unary-lit":
+                _, parent_id, pairs_t, orig_val, _neg = lit_ctx
+                fields = {
+                    "obs_site_id": parent_id,
+                    "obs_kind": "chain-literal",
+                    "obs_payload": (pairs_t, orig_val, -orig_val),
+                }
+            elif arith_ctx is not None and arith_ctx[0] == "unaryop":
+                fields = {
+                    "obs_site_id": f"{site.id}:arith",
+                    "obs_kind": "arith-compare",
+                    "obs_payload": (type(op).__name__,),
+                }
+            add("unary-operator", ast.UnaryOp(op=op, operand=node.operand), **fields)
     elif isinstance(node, ast.Constant):
         value = node.value
         if type(value) is int:
-            for step in (-1, 1):
-                add("integer-step", ast.Constant(value + step))
+            for delta in (-1, 1):
+                new_val = value + delta
+                add(
+                    "integer-step",
+                    ast.Constant(new_val),
+                    **_literal_obs_fields(site.compare_literal_ctx, new_val),
+                )
         elif type(value) is float:
-            for step in (-1.0, 1.0):
-                add("float-step", ast.Constant(value + step))
+            for delta in (-1.0, 1.0):
+                new_val = value + delta
+                add(
+                    "float-step",
+                    ast.Constant(new_val),
+                    **_literal_obs_fields(site.compare_literal_ctx, new_val),
+                )
         elif type(value) is bool:
             add("boolean-literal", ast.Constant(not value))
         elif isinstance(value, (str, bytes)):
+            new_val = (
+                type(value)()
+                if value
+                else type(value)(b"mutated")
+                if isinstance(value, bytes)
+                else "mutated"
+            )
             add(
                 "string-literal",
-                ast.Constant(
-                    type(value)()
-                    if value
-                    else type(value)(b"mutated")
-                    if isinstance(value, bytes)
-                    else "mutated"
-                ),
+                ast.Constant(new_val),
+                **_literal_obs_fields(site.compare_literal_ctx, new_val),
             )
     elif isinstance(node, ast.Call):
         swaps = {
@@ -595,9 +926,27 @@ def source_proposals(site: Site) -> list[Edit]:
             )
     if site.condition:
         for value in (True, False):
-            add("condition-constant", ast.Constant(value))
+            fields = (
+                {
+                    "obs_site_id": f"{site.id}:cond",
+                    "obs_kind": "condition-const",
+                    "obs_payload": (value,),
+                }
+                if site.pure_condition
+                else {}
+            )
+            add("condition-constant", ast.Constant(value), **fields)
     elif site.while_condition:
-        add("condition-constant", ast.Constant(False))
+        fields = (
+            {
+                "obs_site_id": f"{site.id}:cond",
+                "obs_kind": "condition-const",
+                "obs_payload": (False,),
+            }
+            if site.pure_condition
+            else {}
+        )
+        add("condition-constant", ast.Constant(False), **fields)
     # Return-value candidates are restricted to actual return expressions.
     if getattr(node, "_tmt_return", False):
         for value in (None, True, False, 0):
