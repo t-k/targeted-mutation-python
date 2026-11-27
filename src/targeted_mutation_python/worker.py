@@ -1285,6 +1285,41 @@ def _folded_ifexp_branch_span(
     return project_location(branch)
 
 
+def _folded_boolop_prev_span(
+    source_text: str, target: tuple[int, int, int, int]
+) -> tuple[int, int, int, int] | None:
+    """Return the preceding operand span for a constant folded inside a test BoolOp.
+
+    CPython 3.11 folds constant trailing operands of `if`/`while`/`IfExp` BoolOps
+    into a fallthrough `NOP`/`JUMP_FORWARD` carrying the preceding operand's span.
+    """
+    tree = ast.parse(source_text)
+
+    def walk_test(node: ast.AST) -> tuple[int, int, int, int] | None:
+        if isinstance(node, ast.BoolOp):
+            for idx in range(1, len(node.values)):
+                val = node.values[idx]
+                if (
+                    isinstance(val, ast.Constant)
+                    and project_location(val) == target
+                ):
+                    return project_location(node.values[idx - 1])
+            for val in node.values:
+                found = walk_test(val)
+                if found is not None:
+                    return found
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return walk_test(node.operand)
+        return None
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.While, ast.IfExp)):
+            found = walk_test(node.test)
+            if found is not None:
+                return found
+    return None
+
+
 def physical_tracer(root, edit, taps):
     path = (root / edit["path"]).resolve()
     filename = str(path)
@@ -1298,6 +1333,9 @@ def physical_tracer(root, edit, taps):
     )
     ifexp_branch = (
         _folded_ifexp_branch_span(source.text, target) if target is not None else None
+    )
+    boolop_prev = (
+        _folded_boolop_prev_span(source.text, target) if target is not None else None
     )
     cache = {}
     filename_cache = {}
@@ -1370,6 +1408,23 @@ def physical_tracer(root, edit, taps):
                     and ins.positions.col_offset is not None
                     and b_first <= (ins.positions.lineno, ins.positions.col_offset)
                     and (ins.positions.end_lineno, ins.positions.end_col_offset) <= b_last
+                }
+            if not matched and boolop_prev is not None:
+                # CPython 3.11 folds constant BoolOp test operands into a fallthrough
+                # NOP or JUMP_FORWARD attributed to the preceding operand's span.
+                matched = {
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname in {"NOP", "JUMP_FORWARD", "JUMP_BACKWARD"}
+                    and ins.positions.lineno is not None
+                    and ins.positions.col_offset is not None
+                    and (
+                        ins.positions.lineno,
+                        ins.positions.col_offset,
+                        ins.positions.end_lineno,
+                        ins.positions.end_col_offset,
+                    )
+                    == boolop_prev
                 }
             cache[code] = matched
         return cache[code]
