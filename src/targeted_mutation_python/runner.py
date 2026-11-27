@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import Counter
 from contextlib import closing
@@ -68,6 +70,10 @@ class Trial:
     startup_hooks: bool = False
     pytest_origin: str = ""
     transport_error: bool = False
+    first_failure: dict | None = None
+    log_truncated: bool = False
+    log_saved: bool = False
+    log_save_error: str | None = None
 
     @property
     def signature(self):
@@ -200,6 +206,49 @@ def wait_for_exit(process: subprocess.Popen, timeout: float) -> int:
     if _event_wait(process.pid, timeout) and (status := process.poll()) is not None:
         return status
     return process.wait(timeout=max(0.0, deadline - monotonic()))
+
+
+def _atomic_copy_log(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=destination.parent,
+        prefix=f".{destination.name}-",
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _read_log_excerpt(log: Path, limit: int = 6000) -> tuple[str, bool]:
+    if not log.exists():
+        return "", False
+    size = log.stat().st_size
+    if size <= limit:
+        return log.read_bytes().decode(errors="replace").strip(), False
+    head_len = limit // 2
+    tail_len = limit - head_len
+    with log.open("rb") as stream:
+        head_raw = stream.read(head_len)
+        stream.seek(size - tail_len)
+        tail_raw = stream.read(tail_len)
+    head = head_raw.decode(errors="replace")
+    tail = tail_raw.decode(errors="replace")
+    if "\n" in head and not head.endswith("\n"):
+        head = head.rsplit("\n", 1)[0]
+    if "\n" in tail:
+        tail = tail.split("\n", 1)[1]
+    omitted = max(0, size - len(head.encode("utf-8")) - len(tail.encode("utf-8")))
+    excerpt = f"{head}\n... [truncated {omitted} bytes of {size} total] ...\n{tail}"
+    return excerpt.strip(), True
 
 
 class Runner:
@@ -357,6 +406,7 @@ class Runner:
         use_forkserver=True,
         forkserver_fallback=True,
         coverage_paths=None,
+        save_log: Path | None = None,
     ):
         forked = self.forkservers is not None and use_forkserver
         try:
@@ -430,21 +480,37 @@ class Runner:
                     status, timed_out = self._run_spawned(
                         sandbox, project, request, response, log
                     )
-                if not log.exists():
-                    detail = ""
-                else:
-                    with log.open("rb") as stream:
-                        stream.seek(max(0, log.stat().st_size - 6000))
-                        detail = stream.read().decode(errors="replace").strip()
+                log_saved = False
+                log_save_error = None
+                if save_log is not None and log.exists():
+                    try:
+                        _atomic_copy_log(log, save_log)
+                        log_saved = True
+                    except OSError as error:
+                        log_save_error = str(error)
+                detail, log_truncated = _read_log_excerpt(log)
                 if timed_out:
-                    return Trial(detail=detail or "pytest timed out", timed_out=True)
+                    return Trial(
+                        detail=detail or "pytest timed out",
+                        timed_out=True,
+                        log_truncated=log_truncated,
+                        log_saved=log_saved,
+                        log_save_error=log_save_error,
+                    )
                 if status or not response.exists():
-                    return Trial(detail=detail or f"worker exited with status {status}")
+                    return Trial(
+                        detail=detail or f"worker exited with status {status}",
+                        log_truncated=log_truncated,
+                        log_saved=log_saved,
+                        log_save_error=log_save_error,
+                    )
                 result = json.loads(response.read_text())
                 if result["outside"]:
                     return Trial(
                         detail=f"project modules imported outside the snapshot: {result['outside']}",
                         transport_error=forked,
+                        log_saved=log_saved,
+                        log_save_error=log_save_error,
                     )
                 observed = {}
                 digest = hashlib.sha256(
@@ -477,6 +543,11 @@ class Runner:
                     digest,
                     result["startup_hooks"],
                     result["pytest_origin"],
+                    False,
+                    result.get("first_failure"),
+                    log_truncated,
+                    log_saved,
+                    log_save_error,
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             return Trial(detail=str(error), transport_error=forked)

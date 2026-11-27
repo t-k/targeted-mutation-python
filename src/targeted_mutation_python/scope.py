@@ -31,6 +31,29 @@ OMIT = frozenset(
 TEST_DIRS = frozenset({"test", "tests", "testdata", "testing"})
 
 
+def _has_cargo_cachedir_tag(path: Path) -> bool:
+    tag = path / "CACHEDIR.TAG"
+    try:
+        if tag.is_symlink() or not tag.is_file():
+            return False
+        with tag.open("rb") as handle:
+            head = handle.read(512)
+        return b"Signature: 8a477f597d28d172789f06886806bc55" in head and (
+            b"cargo" in head.lower()
+        )
+    except OSError:
+        return False
+
+
+def is_cargo_target_dir(parent: Path, name: str) -> bool:
+    if name != "target":
+        return False
+    candidate = parent / name
+    if not candidate.is_dir() or candidate.is_symlink():
+        return False
+    return (parent / "Cargo.toml").is_file() or _has_cargo_cachedir_tag(candidate)
+
+
 @dataclass(frozen=True)
 class Selection:
     paths: tuple[str, ...]
@@ -147,10 +170,13 @@ def select(
             paths.add(path.relative_to(root).as_posix())
         elif path.is_dir():
             for directory, dirs, files in os.walk(path):
+                current_dir = Path(directory)
                 dirs[:] = [
                     d
                     for d in dirs
-                    if d not in OMIT | TEST_DIRS and not d.startswith(".")
+                    if d not in OMIT | TEST_DIRS
+                    and not d.startswith(".")
+                    and not is_cargo_target_dir(current_dir, d)
                 ]
                 for file in files:
                     current = Path(directory, file)

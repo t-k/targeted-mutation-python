@@ -1,0 +1,4 @@
+CargoMarker: cargo_toml, cachedir_tag, none
+TargetKind: root_target, nested_target
+CopyInclude: none, exact_target, subpath
+CopyExclude: none, target

@@ -241,6 +241,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--no-weakened-tests` | `false` | Skip replaying current gaps against test files restored from `--since` |
 | `--exclude <GLOB>` | — | Exclude matching repository-relative source paths from discovery (repeatable) |
 | `--copy-exclude <GLOB>` | — | Exclude matching files or directories when snapshotting the project workspace (repeatable) |
+| `--copy-include <GLOB>` | — | Override automatic Cargo `target/` snapshot exclusion for matching repository-relative paths or globs (repeatable; does not override `--copy-exclude` or default omits) |
 
 #### Profiles & Filtering
 
@@ -270,6 +271,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, or `sarif` |
 | `--output <FILE>` | `stdout` | Write the rendered report atomically to `<FILE>` |
+| `--baseline-log <FILE>` | — | Atomically write the full baseline pytest log to `<FILE>` (useful when many tests fail and stderr output is truncated) |
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
 | `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` |
 | `--write-baseline <FILE>` | — | Atomically write current gap IDs (excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3` |

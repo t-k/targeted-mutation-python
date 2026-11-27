@@ -1,0 +1,6 @@
+CargoMarker	TargetKind	CopyInclude	CopyExclude
+cargo_toml	root_target	none	none
+cargo_toml	root_target	exact_target	none
+cargo_toml	root_target	subpath	none
+none	root_target	none	none
+cachedir_tag	root_target	none	none

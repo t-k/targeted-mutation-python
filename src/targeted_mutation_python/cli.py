@@ -14,7 +14,7 @@ from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from .campaign import GAPS, Campaign, Options
+from .campaign import GAPS, BaselineError, Campaign, Options
 from .forkserver import supported as forkserver_supported
 from .report import clean, render
 from .scope import select
@@ -24,7 +24,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.1.0"
+        return "0.1.1"
 
 
 def analysis_parser():
@@ -52,6 +52,13 @@ def analysis_parser():
         default=[],
         metavar="GLOB",
         help="exclude matching files or directories from the temporary workspace",
+    )
+    parser.add_argument(
+        "--copy-include",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="override automatic exclusions to include matching paths in the temporary workspace",
     )
     parser.add_argument("--exclude-rule", action="append", default=[])
     group = parser.add_mutually_exclusive_group()
@@ -112,6 +119,11 @@ def analysis_parser():
         "--format", choices=["text", "json", "jsonl", "sarif"], default="text"
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--baseline-log",
+        type=Path,
+        help="write the full baseline pytest log to this file",
+    )
     parser.add_argument(
         "--baseline", type=Path, help="suppress previously recorded finding IDs"
     )
@@ -183,6 +195,7 @@ def apply_project_config(
     list_map = {
         "exclude": ("exclude", ("--exclude",)),
         "copy_exclude": ("copy_exclude", ("--copy-exclude",)),
+        "copy_include": ("copy_include", ("--copy-include",)),
         "exclude_rule": ("exclude_rule", ("--exclude-rule",)),
         "test": ("test", ("--test",)),
         "lines": ("lines", ("--lines",)),
@@ -225,6 +238,11 @@ def apply_project_config(
         if not isinstance(val, str):
             raise ValueError("[tool.tmt].baseline must be a string path")
         options.baseline = Path(val)
+    if "baseline_log" in config and not cli_has("--baseline-log"):
+        val = config["baseline_log"]
+        if not isinstance(val, str):
+            raise ValueError("[tool.tmt].baseline_log must be a string path")
+        options.baseline_log = Path(val)
     if "since" in config and not cli_has("--since"):
         val = config["since"]
         if not isinstance(val, str):
@@ -307,20 +325,30 @@ def run_analyze(arguments):
             options.checkpoint,
             options.write_baseline,
             options.baseline,
+            options.baseline_log,
         )
         if path
     )
     writable = [
         path.resolve()
-        for path in (options.output, options.checkpoint, options.write_baseline)
+        for path in (
+            options.output,
+            options.checkpoint,
+            options.write_baseline,
+            options.baseline_log,
+        )
         if path
     ]
     if len(set(writable)) != len(writable) or (
         options.baseline
         and options.baseline.resolve()
-        in {path.resolve() for path in (options.output, options.checkpoint) if path}
+        in {
+            path.resolve()
+            for path in (options.output, options.checkpoint, options.baseline_log)
+            if path
+        }
     ):
-        parser.error("report, baseline and checkpoint paths must be distinct")
+        parser.error("report, baseline, baseline-log and checkpoint paths must be distinct")
     root = options.root.resolve()
     selection = select(
         root, options.paths, options.lines, options.since, tuple(options.exclude)
@@ -350,6 +378,10 @@ def run_analyze(arguments):
             checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
             output_files=paths,
             copy_exclude=tuple(options.copy_exclude),
+            copy_include=tuple(options.copy_include),
+            baseline_log=(
+                options.baseline_log.resolve() if options.baseline_log else None
+            ),
             since=options.since,
             undo_changes=options.undo_changes,
             check_weakened=not options.no_weakened_tests,
@@ -359,7 +391,32 @@ def run_analyze(arguments):
         ),
         progress=_emit_progress,
     )
-    report = campaign.list() if options.list else campaign.run()
+    try:
+        report = campaign.list() if options.list else campaign.run()
+    except BaselineError as error:
+        for line in error.format_lines():
+            print(f"targeted-mutation-python: {line}", file=sys.stderr)
+        if options.format == "json":
+            content = json.dumps(error.to_dict(), indent=2)
+            if options.output:
+                atomic_text(options.output, content + "\n")
+            else:
+                print(content)
+        elif options.format == "jsonl":
+            payload = {"schema": 1, "type": "error", **error.to_dict()["error"]}
+            content = json.dumps(payload)
+            if options.output:
+                atomic_text(options.output, content + "\n")
+            else:
+                print(content)
+        return 1
+    if report.auto_excluded and not options.quiet:
+        skipped = ", ".join(clean(path) for path in report.auto_excluded)
+        print(
+            f"targeted-mutation-python: skipped Cargo build output in snapshot: {skipped} "
+            "(override with --copy-include)",
+            file=sys.stderr,
+        )
     if report.forkserver_warning and not options.quiet:
         print(
             f"targeted-mutation-python: using fresh subprocesses ({clean(report.forkserver_warning)})",

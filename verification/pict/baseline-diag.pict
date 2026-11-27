@@ -1,0 +1,4 @@
+FailureShape: short_single, long_sequence, collect_error
+OutputFormat: text, json_stdout, json_file
+ControlChars: none, ansi_and_ctrl
+BaselineLog: unset, set

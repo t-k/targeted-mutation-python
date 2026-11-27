@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
-from .scope import OMIT
+from .scope import OMIT, is_cargo_target_dir
 
 
 @cache
@@ -46,37 +46,110 @@ def _mac_clone(source: Path, destination: Path) -> bool:
 
 
 class Workspace:
-    def __init__(self, root: Path, storage: Path, excluded=(), patterns=()):
+    def __init__(
+        self,
+        root: Path,
+        storage: Path,
+        excluded=(),
+        patterns=(),
+        include_patterns=(),
+    ):
         self.root = root
         self.storage = storage.resolve()
         self.seed = self.storage / "seed"
         self.excluded = frozenset(excluded)
         self.patterns = patterns
+        self.include_patterns = tuple(include_patterns)
+        self.auto_excluded: list[str] = []
+
+    def _matches_include_directly(self, rel: str) -> bool:
+        rel_parts = rel.split("/")
+        for pattern in self.include_patterns:
+            normalized = pattern.strip("/")
+            if not normalized:
+                continue
+            if fnmatch.fnmatchcase(rel, normalized):
+                return True
+            pat_parts = normalized.split("/")
+            if len(rel_parts) >= len(pat_parts) and fnmatch.fnmatchcase(
+                "/".join(rel_parts[: len(pat_parts)]), normalized
+            ):
+                return True
+        return False
+
+    def _could_match_include_descendant(self, rel: str) -> bool:
+        for pattern in self.include_patterns:
+            normalized = pattern.strip("/")
+            if not normalized:
+                continue
+            start = 0
+            while (slash := normalized.find("/", start)) != -1:
+                prefix = normalized[:slash]
+                if prefix not in {"*", "**"} and fnmatch.fnmatchcase(rel, prefix):
+                    return True
+                start = slash + 1
+        return False
 
     def prepare(self) -> None:
         prefix = Path(sys.prefix).resolve()
+        self.auto_excluded = []
+        partial_cargo_roots: set[str] = set()
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             parent = Path(directory)
-            return {
-                name
-                for name in names
-                if name in OMIT
-                or name.endswith((".pyc", ".pyo"))
-                or (parent / name) in self.excluded
-                or (parent / name) == self.storage
-                or any(
-                    fnmatch.fnmatchcase(
-                        (parent / name).relative_to(self.root).as_posix(), pattern
+            ignored: set[str] = set()
+            parent_rel = (
+                ""
+                if parent == self.root
+                else parent.relative_to(self.root).as_posix()
+            )
+            in_partial_cargo = bool(parent_rel) and any(
+                parent_rel == root or parent_rel.startswith(root + "/")
+                for root in partial_cargo_roots
+            )
+            for name in names:
+                child = parent / name
+                if (
+                    child in self.excluded
+                    or child == self.storage
+                    or (child == prefix and prefix != self.root)
+                    or (
+                        child.is_symlink()
+                        and not child.resolve().is_relative_to(self.root)
                     )
-                    for pattern in self.patterns
-                )
-                or (parent / name == prefix and prefix != self.root)
-                or (parent / name).is_symlink()
-                and not (parent / name).resolve().is_relative_to(self.root)
-            }
+                ):
+                    ignored.add(name)
+                    continue
+                rel = child.relative_to(self.root).as_posix()
+                if (
+                    name in OMIT
+                    or name.endswith((".pyc", ".pyo"))
+                    or any(
+                        fnmatch.fnmatchcase(rel, pattern) for pattern in self.patterns
+                    )
+                ):
+                    ignored.add(name)
+                    continue
+                if in_partial_cargo:
+                    is_dir = child.is_dir() and not child.is_symlink()
+                    if self._matches_include_directly(rel) or (
+                        is_dir and self._could_match_include_descendant(rel)
+                    ):
+                        continue
+                    ignored.add(name)
+                    continue
+                if is_cargo_target_dir(parent, name):
+                    if self._matches_include_directly(rel):
+                        continue
+                    if self._could_match_include_descendant(rel):
+                        partial_cargo_roots.add(rel)
+                        continue
+                    self.auto_excluded.append(rel)
+                    ignored.add(name)
+            return ignored
 
         shutil.copytree(self.root, self.seed, symlinks=True, ignore=ignore)
+        self.auto_excluded.sort()
         for directory, dirs, files in os.walk(self.seed):
             for name in (*dirs, *files):
                 path = Path(directory, name)

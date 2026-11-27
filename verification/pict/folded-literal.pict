@@ -1,0 +1,5 @@
+Container: tuple_in, set_in, return_tuple, nested_tuple
+Reachability: executed, unvisited_branch, uncalled_func
+TestEffect: fails, passes
+
+IF [Reachability] <> "executed" THEN [TestEffect] = "passes";

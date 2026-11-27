@@ -30,6 +30,19 @@ def clean(value):
     )
 
 
+def clean_lines(value: str) -> list[str]:
+    stripped = ESCAPES.sub("", value).replace("\r\n", "\n").replace("\r", "\n")
+    return [
+        "".join(
+            " " if char == "\t" else char
+            for char in line
+            if char == "\t"
+            or unicodedata.category(char) not in {"Cc", "Cf", "Zl", "Zp"}
+        )
+        for line in stripped.split("\n")
+    ]
+
+
 def counts(report):
     statuses = Counter(r.status for r in report.results)
     killed = statuses["killed"]
@@ -171,15 +184,15 @@ def sarif(report, root):
 
 def render(report, format, root, show_unreached=False):
     if format == "json":
-        return json.dumps(
-            {
-                "schema": 1,
-                "exit_code": report.exit_code,
-                "counts": counts(report),
-                "results": [record(result) for result in report.results],
-            },
-            indent=2,
-        )
+        payload = {
+            "schema": 1,
+            "exit_code": report.exit_code,
+            "counts": counts(report),
+            "results": [record(result) for result in report.results],
+        }
+        if report.auto_excluded:
+            payload["snapshot_excluded"] = list(report.auto_excluded)
+        return json.dumps(payload, indent=2)
     if format == "jsonl":
         lines = [
             {"schema": 1, "type": "result", **record(result)}

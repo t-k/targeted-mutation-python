@@ -55,6 +55,8 @@ class Options:
     checkpoint: Path | None = None
     output_files: tuple[Path, ...] = ()
     copy_exclude: tuple[str, ...] = ()
+    copy_include: tuple[str, ...] = ()
+    baseline_log: Path | None = None
     since: str | None = None
     undo_changes: bool = False
     check_weakened: bool = True
@@ -88,6 +90,7 @@ class Report:
     forkserver_runs: int = 0
     forkserver_warning: str | None = None
     pruning_warning: str | None = None
+    auto_excluded: tuple[str, ...] = ()
 
     @property
     def exit_code(self):
@@ -98,6 +101,99 @@ class Report:
             if any(r.status in GAPS and not r.suppression for r in self.results)
             else 0
         )
+
+
+class BaselineError(RuntimeError):
+    """Structured diagnostic for a failing or mismatched pytest baseline."""
+
+    def __init__(
+        self,
+        kind: str,
+        summary: str,
+        trial: Trial,
+        log_path: Path | None = None,
+        auto_excluded: tuple[str, ...] = (),
+    ):
+        self.kind = kind
+        self.summary = summary
+        self.first_failure = trial.first_failure
+        self.detail = trial.detail
+        self.truncated = trial.log_truncated or bool(
+            trial.first_failure and trial.first_failure.get("truncated")
+        )
+        self.log_path = log_path if trial.log_saved else None
+        self.log_save_error = trial.log_save_error
+        self.auto_excluded = auto_excluded
+        self.exit_code = trial.code
+        super().__init__("\n".join(self.format_lines()))
+
+    def to_dict(self) -> dict:
+        from .report import clean, clean_lines
+
+        sanitized_first = None
+        if self.first_failure is not None:
+            sanitized_first = {
+                "nodeid": "\n".join(clean_lines(self.first_failure.get("nodeid", ""))),
+                "when": self.first_failure.get("when", ""),
+                "message": "\n".join(
+                    clean_lines(self.first_failure.get("message", ""))
+                ),
+                "truncated": bool(self.first_failure.get("truncated")),
+            }
+        error = {
+            "kind": f"{self.kind}-baseline-failed",
+            "message": self.summary,
+            "pytest_exit_code": self.exit_code,
+            "first_failure": sanitized_first,
+            "detail": "\n".join(clean_lines(self.detail)) if self.detail else "",
+            "truncated": self.truncated,
+        }
+        if self.log_path is not None:
+            error["baseline_log"] = str(self.log_path)
+        if self.log_save_error is not None:
+            error["baseline_log_error"] = clean(self.log_save_error)
+        if self.auto_excluded:
+            error["snapshot_excluded"] = list(self.auto_excluded)
+        return {"schema": 1, "exit_code": 1, "error": error}
+
+    def format_lines(self) -> list[str]:
+        from .report import clean, clean_lines
+
+        header = self.summary
+        if self.exit_code is not None:
+            header = f"{header} (pytest exit code {self.exit_code})"
+        lines = [header]
+        if self.first_failure is not None:
+            nodeid = "".join(clean_lines(self.first_failure.get("nodeid", "")))
+            when = self.first_failure.get("when", "call")
+            label = f"{nodeid} ({when})" if nodeid else when
+            lines.append(f"first failure: {label}")
+            for line in clean_lines(self.first_failure.get("message", "")):
+                if line:
+                    lines.append(f"  {line}")
+            if self.first_failure.get("truncated"):
+                lines.append("  ... [first failure message truncated]")
+        elif self.detail:
+            for line in clean_lines(self.detail):
+                if line:
+                    lines.append(f"  {line}")
+        if self.truncated:
+            lines.append(
+                "output truncated; rerun with -- -x or --baseline-log PATH for full output"
+            )
+        if self.log_path is not None:
+            lines.append(f"full baseline log: {clean(str(self.log_path))}")
+        if self.log_save_error is not None:
+            lines.append(
+                f"could not write baseline log: {clean(self.log_save_error)}"
+            )
+        if self.auto_excluded:
+            skipped = ", ".join(clean(path) for path in self.auto_excluded)
+            lines.append(
+                f"skipped Cargo build output in snapshot: {skipped} "
+                "(override with --copy-include)"
+            )
+        return lines
 
 
 def classify(route, observation, run, applied):
@@ -334,6 +430,7 @@ class Campaign:
                 Path(directory),
                 self.options.output_files,
                 self.options.copy_exclude,
+                self.options.copy_include,
             )
             workspace.prepare()
             previous = self._previous(include_tests=self.options.check_weakened)
@@ -350,7 +447,10 @@ class Campaign:
             unchanged_site_ids = {
                 site.id for site in sites if site.id not in changed_site_ids
             }
-            report = Report(sites=len(changed_sites) if changed_sites else len(sites))
+            report = Report(
+                sites=len(changed_sites) if changed_sites else len(sites),
+                auto_excluded=tuple(workspace.auto_excluded),
+            )
             if not sites and not self.options.undo_changes:
                 return report
             observe = {}
@@ -371,18 +471,44 @@ class Campaign:
             resources.callback(runner.close)
             started = monotonic()
             target_paths = sorted({site.source.path for site in sites})
-            baseline = runner.execute(coverage_paths=target_paths)
+            baseline = runner.execute(
+                coverage_paths=target_paths, save_log=self.options.baseline_log
+            )
             baseline_elapsed = monotonic() - started
             if not baseline.passed:
-                raise RuntimeError(
-                    f"ordinary pytest baseline did not pass\n{baseline.detail}"
+                raise BaselineError(
+                    "ordinary",
+                    "ordinary pytest baseline did not pass",
+                    baseline,
+                    self.options.baseline_log,
+                    report.auto_excluded,
+                )
+            if baseline.log_save_error is not None:
+                raise OSError(
+                    f"could not write baseline log {self.options.baseline_log}: "
+                    f"{baseline.log_save_error}"
                 )
             if self.options.timeout is None:
                 runner.timeout = max(5.0, 5.0 + 5.0 * baseline_elapsed)
-            probe = runner.execute(observations=observe) if observe else baseline
+            probe = (
+                runner.execute(
+                    observations=observe, save_log=self.options.baseline_log
+                )
+                if observe
+                else baseline
+            )
             if not probe.passed or probe.signature != baseline.signature:
-                raise RuntimeError(
-                    f"instrumented pytest baseline differed\n{probe.detail}"
+                raise BaselineError(
+                    "instrumented",
+                    "instrumented pytest baseline differed",
+                    probe,
+                    self.options.baseline_log,
+                    report.auto_excluded,
+                )
+            if probe.log_save_error is not None:
+                raise OSError(
+                    f"could not write baseline log {self.options.baseline_log}: "
+                    f"{probe.log_save_error}"
                 )
             baseline = replace(
                 baseline,
@@ -417,7 +543,7 @@ class Campaign:
                 configuration = {
                     key: value
                     for key, value in asdict(self.options).items()
-                    if key not in {"checkpoint", "output_files", "quiet"}
+                    if key not in {"checkpoint", "output_files", "quiet", "baseline_log"}
                 }
                 configuration["baseline"] = (
                     baseline.signature,

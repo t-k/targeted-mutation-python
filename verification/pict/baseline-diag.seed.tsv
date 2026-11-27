@@ -1,0 +1,5 @@
+FailureShape	OutputFormat	ControlChars	BaselineLog
+short_single	text	none	unset
+long_sequence	json_file	none	unset
+long_sequence	json_file	ansi_and_ctrl	set
+collect_error	json_stdout	ansi_and_ctrl	unset

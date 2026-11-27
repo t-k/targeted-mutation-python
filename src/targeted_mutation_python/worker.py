@@ -404,16 +404,63 @@ def coverage_tracker(root: Path, target_paths: list[str], taps: Taps):
     return export_trace, trace, None
 
 
+def _folded_constant_spans(source_text: str, target: tuple[int, int, int, int]):
+    """Return AST spans of constant-foldable ancestors enclosing target.
+
+    Stops at any scope or control-flow boundary so folded constants can never
+    attribute execution to an unvisited branch or uncalled function.
+    """
+    foldable = (
+        ast.Tuple,
+        ast.List,
+        ast.Set,
+        ast.UnaryOp,
+        ast.BinOp,
+        ast.Subscript,
+    )
+    tree = ast.parse(source_text)
+    spans: set[tuple[int, int, int, int]] = set()
+
+    def walk(node, chain):
+        if isinstance(node, ast.expr):
+            loc = project_location(node)
+            if loc == target:
+                spans.update(chain)
+                return True
+            if isinstance(node, ast.Dict):
+                # CPython folds constant dict keys into a tuple LOAD_CONST
+                # spanning the dict literal for BUILD_CONST_KEY_MAP; values
+                # are evaluated separately.
+                key_chain = (*chain, loc)
+                for key in node.keys:
+                    if key is not None and walk(key, key_chain):
+                        return True
+                for value in node.values:
+                    if walk(value, ()):
+                        return True
+                return False
+            next_chain = (*chain, loc) if isinstance(node, foldable) else ()
+        else:
+            next_chain = ()
+        for child in ast.iter_child_nodes(node):
+            if walk(child, next_chain):
+                return True
+        return False
+
+    walk(tree, ())
+    return frozenset(spans)
+
+
 def physical_tracer(root, edit, taps):
     path = (root / edit["path"]).resolve()
     filename = str(path)
     start = edit["line"]
     end = start + edit["replacement"].count("\n")
     is_deletion = (not edit["is_expression"]) and edit["replacement"] == ""
-    target = (
-        expression_span(edit, load_source(path, root))
-        if edit["is_expression"]
-        else None
+    source = load_source(path, root) if edit["is_expression"] else None
+    target = expression_span(edit, source) if source is not None else None
+    folded_spans = (
+        _folded_constant_spans(source.text, target) if target is not None else frozenset()
     )
     cache = {}
     filename_cache = {}
@@ -445,6 +492,24 @@ def physical_tracer(root, edit, taps):
                 and first <= (ins.positions.lineno, ins.positions.col_offset)
                 and (ins.positions.end_lineno, ins.positions.end_col_offset) <= last
             }
+            if not matched and folded_spans:
+                # CPython folds constant tuples/frozensets/arithmetic into a single
+                # constant-loading instruction spanning the enclosing expression.
+                matched = {
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname in {"LOAD_CONST", "RETURN_CONST", "LOAD_SMALL_INT"}
+                    and not isinstance(ins.argval, types.CodeType)
+                    and ins.positions.lineno is not None
+                    and ins.positions.col_offset is not None
+                    and (
+                        ins.positions.lineno,
+                        ins.positions.col_offset,
+                        ins.positions.end_lineno,
+                        ins.positions.end_col_offset,
+                    )
+                    in folded_spans
+                }
             if not matched:
                 # CPython 3.11 folds constant `if`/`while` conditions into a NOP
                 # whose source span encloses the folded condition expression.
@@ -721,6 +786,24 @@ def main():
             self.outcomes = []
             self.failure_after_activation = False
             self.tracing_lost = False
+            self.first_failure = None
+
+        def _record_failure(self, report, default_when):
+            if not getattr(report, "failed", False) or self.first_failure is not None:
+                return
+            longrepr = getattr(report, "longreprtext", "") or str(
+                getattr(report, "longrepr", "") or ""
+            )
+            limit = 4000
+            self.first_failure = {
+                "nodeid": getattr(report, "nodeid", "") or "",
+                "when": getattr(report, "when", default_when) or default_when,
+                "message": longrepr[:limit],
+                "truncated": len(longrepr) > limit,
+            }
+
+        def pytest_collectreport(self, report):
+            self._record_failure(report, "collect")
 
         def pytest_collection_finish(self, session):
             self.collected = [item.nodeid for item in session.items]
@@ -783,6 +866,7 @@ def main():
 
         def pytest_runtest_logreport(self, report):
             self.outcomes.append([report.nodeid, report.when, report.outcome])
+            self._record_failure(report, "call")
             if report.failed and taps.is_activated_for(report.nodeid):
                 self.failure_after_activation = True
 
@@ -818,6 +902,7 @@ def main():
         "outcomes": plugin.outcomes,
         "active": taps.active,
         "failure_after_activation": plugin.failure_after_activation,
+        "first_failure": plugin.first_failure,
         "outside": sorted(set(outside)),
         "observations": taps.output(),
         "startup_hooks": startup_hooks,

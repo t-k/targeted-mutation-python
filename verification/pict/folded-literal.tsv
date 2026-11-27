@@ -1,0 +1,14 @@
+Container	Reachability	TestEffect
+tuple_in	executed	fails
+tuple_in	unvisited_branch	passes
+return_tuple	executed	fails
+tuple_in	uncalled_func	passes
+set_in	unvisited_branch	passes
+set_in	uncalled_func	passes
+return_tuple	uncalled_func	passes
+nested_tuple	executed	passes
+return_tuple	unvisited_branch	passes
+nested_tuple	unvisited_branch	passes
+set_in	executed	fails
+nested_tuple	uncalled_func	passes
+nested_tuple	executed	fails
