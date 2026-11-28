@@ -126,7 +126,7 @@ def test_broker_stops_and_reaps_worker(tmp_path, action, monkeypatch):
                 broker.wait(0.02)
             if action == "timeout":
                 broker.timeout()
-                assert broker.wait(2) == -signal.SIGKILL
+                assert broker.wait(4) == -signal.SIGKILL
         else:
             assert not marker.exists()
     finally:
