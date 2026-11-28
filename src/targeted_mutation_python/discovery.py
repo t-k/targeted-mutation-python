@@ -127,7 +127,44 @@ BINARY = {
     ast.MatMult: (ast.Mult,),
 }
 SUPPRESSION = re.compile(
-    r"^#\s*(?:(tmt:ignore)|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
+    r"^#\s*(?:(tmt:ignore)(?:\[([^\]]*)\])?|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
+)
+LOG_METHODS = frozenset(
+    {
+        "debug",
+        "info",
+        "warning",
+        "warn",
+        "error",
+        "critical",
+        "exception",
+        "fatal",
+        "log",
+    }
+)
+LOG_RECEIVERS = frozenset({"logging", "log", "logger"})
+NON_MESSAGE_EXCEPTIONS = frozenset({"KeyError", "StopIteration", "SystemExit"})
+OS_ERROR_TYPES = frozenset(
+    {
+        "OSError",
+        "IOError",
+        "EnvironmentError",
+        "FileNotFoundError",
+        "FileExistsError",
+        "PermissionError",
+        "IsADirectoryError",
+        "NotADirectoryError",
+        "BlockingIOError",
+        "ChildProcessError",
+        "ConnectionError",
+        "BrokenPipeError",
+        "ConnectionAbortedError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "InterruptedError",
+        "ProcessLookupError",
+        "TimeoutError",
+    }
 )
 STATEMENT_CONTAINERS = (
     ast.FunctionDef,
@@ -220,10 +257,18 @@ class Site:
     in_bool_context: bool = False
     compare_literal_ctx: tuple | None = None
     compare_arith_ctx: tuple | None = None
+    ignore_rules: tuple[tuple[tuple[str, ...] | None, str], ...] = ()
+    message_literal: bool = False
 
     @property
     def expression(self) -> str:
         return self.source.text[self.start : self.end]
+
+    def ignore_for(self, rule: str) -> str | None:
+        for rules, reason in reversed(self.ignore_rules):
+            if rules is None or rule in rules:
+                return reason
+        return self.ignore
 
     def edit(self, rule: str, replacement: str, **fields) -> Edit:
         fields.setdefault("is_expression", self.is_expression)
@@ -239,18 +284,117 @@ class Site:
             self.expression,
             replacement,
             rule,
-            ignore=self.ignore,
+            ignore=self.ignore_for(rule),
             **fields,
         )
 
 
-def suppressions(source: Source) -> dict[int, str]:
-    ignored = {}
+def _is_log_receiver(node: ast.AST, log_aliases: frozenset[str]) -> bool:
+    if isinstance(node, ast.Name):
+        lower = node.id.lower()
+        return (
+            node.id in log_aliases
+            or lower in LOG_RECEIVERS
+            or lower.endswith(("_log", "_logger"))
+        )
+    if isinstance(node, ast.Attribute):
+        lower = node.attr.lower()
+        return lower in LOG_RECEIVERS or lower.endswith(("_log", "_logger"))
+    return False
+
+
+def _message_arg_spec(
+    node: ast.Call,
+    parent: ast.AST | None,
+    log_aliases: frozenset[str],
+    warning_aliases: frozenset[str],
+    warn_names: frozenset[str],
+) -> tuple[int | None, frozenset[str]] | None:
+    """Return (positional_index, keyword_names) for message arguments, or None."""
+    if isinstance(parent, ast.Raise) and parent.exc is node:
+        exc_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else ""
+        )
+        if exc_name in NON_MESSAGE_EXCEPTIONS:
+            return None
+        if exc_name in OS_ERROR_TYPES and len(node.args) >= 2:
+            return 1, frozenset({"strerror", "message", "msg"})
+        return 0, frozenset({"message", "msg"})
+    if isinstance(node.func, ast.Attribute):
+        attr = node.func.attr
+        if attr == "warn" and (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id in warning_aliases
+        ):
+            return 0, frozenset({"message"})
+        if attr in LOG_METHODS and _is_log_receiver(node.func.value, log_aliases):
+            if attr == "log":
+                return 1, frozenset({"msg"})
+            return 0, frozenset({"msg"})
+    if isinstance(node.func, ast.Name) and node.func.id in warn_names:
+        return 0, frozenset({"message"})
+    return None
+
+
+def _collect_message_imports(
+    tree: ast.AST,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    log_aliases = {"logging"}
+    warning_aliases = {"warnings"}
+    warn_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name == "logging":
+                    log_aliases.add(bound)
+                elif alias.name == "warnings":
+                    warning_aliases.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "warnings":
+                for alias in node.names:
+                    if alias.name == "warn":
+                        warn_names.add(alias.asname or alias.name)
+    return (
+        frozenset(log_aliases),
+        frozenset(warning_aliases),
+        frozenset(warn_names),
+    )
+
+
+def ignore_reason_for(
+    ignored: dict[int, list[tuple[tuple[str, ...] | None, str]]],
+    first_line: int,
+    last_line: int,
+    rule: str,
+) -> str | None:
+    for line in range(first_line, last_line + 1):
+        for rules, reason in reversed(ignored.get(line, ())):
+            if rules is None or rule in rules:
+                return reason
+    return None
+
+
+def suppressions(source: Source) -> dict[int, list[tuple[tuple[str, ...] | None, str]]]:
+    ignored: dict[int, list[tuple[tuple[str, ...] | None, str]]] = {}
     for token in tokenize.generate_tokens(io.StringIO(source.text).readline):
         if token.type != tokenize.COMMENT or not (
             match := SUPPRESSION.fullmatch(token.string)
         ):
             continue
+        raw_rules = match[2]
+        rules: tuple[str, ...] | None = None
+        if raw_rules is not None:
+            parsed = tuple(
+                part.strip() for part in raw_rules.split(",") if part.strip()
+            )
+            if not parsed:
+                continue
+            rules = parsed
         line, column = token.start
         if not source.lines[line - 1][:column].strip():
             while line < len(source.lines) and source.lines[line].lstrip().startswith(
@@ -258,8 +402,9 @@ def suppressions(source: Source) -> dict[int, str]:
             ):
                 line += 1
             line += 1
-        default_reason = "pragma: no mutate" if match[2] else "inline directive"
-        ignored[line] = (match[3] or default_reason).strip()
+        default_reason = "pragma: no mutate" if match[3] else "inline directive"
+        reason = (match[4] or default_reason).strip()
+        ignored.setdefault(line, []).append((rules, reason))
     return ignored
 
 
@@ -320,6 +465,8 @@ def is_pure_condition_ast(node: ast.AST) -> bool:
 
 
 def discover(source: Source, profile: str) -> list[Site]:
+    tree = ast.parse(source.text, filename=source.path)
+    log_aliases, warning_aliases, warn_names = _collect_message_imports(tree)
     ignored = suppressions(source)
     sites = []
     occurrences: Counter = Counter()
@@ -438,6 +585,7 @@ def discover(source: Source, profile: str) -> list[Site]:
         scope: tuple[str, ...],
         parent: ast.AST | None = None,
         bool_context: bool = False,
+        message_context: bool = False,
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
@@ -505,11 +653,16 @@ def discover(source: Source, profile: str) -> list[Site]:
             instance = occurrences[key]
             occurrences[key] += 1
             site_id = stable_id(source.path, *key, str(instance))
+            site_ignores = tuple(
+                entry
+                for i in range(node.lineno, node.end_lineno + 1)
+                for entry in ignored.get(i, ())
+            )
             reason = next(
                 (
-                    ignored[i]
-                    for i in range(node.lineno, node.end_lineno + 1)
-                    if i in ignored
+                    entry_reason
+                    for rules, entry_reason in reversed(site_ignores)
+                    if rules is None
                 ),
                 None,
             )
@@ -536,6 +689,11 @@ def discover(source: Source, profile: str) -> list[Site]:
                 register_single_compare_children(node, site_id)
             elif chain_probe:
                 register_chain_compare_children(node, site_id)
+            is_msg_literal = (
+                message_context
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, (str, bytes))
+            )
             sites.append(
                 Site(
                     site_id,
@@ -560,6 +718,8 @@ def discover(source: Source, profile: str) -> list[Site]:
                     in_bool_context=bool_context,
                     compare_literal_ctx=literal_ctx_by_node.get(id(node)),
                     compare_arith_ctx=arith_ctx_by_node.get(id(node)),
+                    ignore_rules=site_ignores,
+                    message_literal=is_msg_literal,
                 )
             )
         for name, value in ast.iter_fields(node):
@@ -577,14 +737,67 @@ def discover(source: Source, profile: str) -> list[Site]:
                 child_bool = bool_context
             else:
                 child_bool = False
+            if isinstance(node, ast.Raise) and name == "exc":
+                child_msg = True
+            elif isinstance(node, ast.Assert) and name == "msg":
+                child_msg = True
+            elif isinstance(node, ast.Call):
+                spec = _message_arg_spec(
+                    node, parent, log_aliases, warning_aliases, warn_names
+                )
+                if spec is not None and name in {"args", "keywords"}:
+                    pos_idx, kw_names = spec
+                    if name == "args" and isinstance(value, list):
+                        for idx, child in enumerate(value):
+                            if isinstance(child, ast.AST):
+                                visit(
+                                    child,
+                                    scope,
+                                    node,
+                                    child_bool,
+                                    idx == pos_idx,
+                                )
+                        continue
+                    if name == "keywords" and isinstance(value, list):
+                        for child in value:
+                            if isinstance(child, ast.keyword):
+                                visit(
+                                    child,
+                                    scope,
+                                    node,
+                                    child_bool,
+                                    child.arg in kw_names,
+                                )
+                        continue
+                if (
+                    message_context
+                    and name == "func"
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "format"
+                ):
+                    child_msg = True
+                else:
+                    child_msg = False
+            elif isinstance(node, ast.Attribute) and name == "value":
+                child_msg = message_context and node.attr == "format"
+            elif isinstance(node, ast.keyword) and name == "value":
+                child_msg = message_context
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                child_msg = message_context
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+                child_msg = message_context and name == "left"
+            elif isinstance(node, ast.IfExp) and name in {"body", "orelse"}:
+                child_msg = message_context
+            else:
+                child_msg = False
             if isinstance(value, ast.AST):
-                visit(value, scope, node, child_bool)
+                visit(value, scope, node, child_bool, child_msg)
             elif isinstance(value, list):
                 for child in value:
                     if isinstance(child, ast.AST):
-                        visit(child, scope, node, child_bool)
+                        visit(child, scope, node, child_bool, child_msg)
 
-    visit(ast.parse(source.text, filename=source.path), ())
+    visit(tree, ())
     return sites
 
 
@@ -892,6 +1105,7 @@ def source_proposals(site: Site) -> list[Edit]:
             add(
                 "string-literal",
                 ast.Constant(new_val),
+                message_literal=site.message_literal,
                 **_literal_obs_fields(site.compare_literal_ctx, new_val),
             )
     elif isinstance(node, ast.Call):

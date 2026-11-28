@@ -61,6 +61,7 @@ class Options:
     profile: str = "targeted"
     jobs: int = 1
     timeout: float | None = None
+    kill_grace: float = 2.0
     deterministic: bool = False
     verify_survivors: bool = False
     audit: bool = False
@@ -68,6 +69,7 @@ class Options:
     shard: tuple[int, int] = (0, 1)
     excluded_rules: tuple[str, ...] = ()
     checkpoint: Path | None = None
+    checkpoint_reset_on_mismatch: bool = False
     output_files: tuple[Path, ...] = ()
     copy_exclude: tuple[str, ...] = ()
     copy_include: tuple[str, ...] = ()
@@ -106,6 +108,7 @@ class Report:
     forkserver_warning: str | None = None
     pruning_warning: str | None = None
     auto_excluded: tuple[str, ...] = ()
+    checkpoint_reset: bool = False
 
     @property
     def exit_code(self):
@@ -539,10 +542,16 @@ class Campaign:
         ]
         if self.options.undo_changes:
             edits.extend(reversions(root, self.selection, previous))
+        exclude_messages = "string-literal:messages" in self.options.excluded_rules
         return [
             edit
             for edit in edits
             if edit.rule not in self.options.excluded_rules
+            and not (
+                exclude_messages
+                and edit.rule == "string-literal"
+                and edit.message_literal
+            )
             and int(edit.id, 16) % count == index
         ]
 
@@ -676,7 +685,12 @@ class Campaign:
             initial_timeout = (
                 300.0 if self.options.timeout is None else self.options.timeout
             )
-            runner = Runner(workspace, initial_timeout, self.options.test_args)
+            runner = Runner(
+                workspace,
+                initial_timeout,
+                self.options.test_args,
+                kill_grace=self.options.kill_grace,
+            )
             resources.callback(runner.close)
             started = monotonic()
             target_paths = sorted({site.source.path for site in sites})
@@ -754,7 +768,15 @@ class Campaign:
                 configuration = {
                     key: value
                     for key, value in asdict(self.options).items()
-                    if key not in {"checkpoint", "output_files", "quiet", "baseline_log"}
+                    if key
+                    not in {
+                        "checkpoint",
+                        "checkpoint_reset_on_mismatch",
+                        "kill_grace",
+                        "output_files",
+                        "quiet",
+                        "baseline_log",
+                    }
                 }
                 configuration["baseline"] = (
                     baseline.signature,
@@ -763,11 +785,15 @@ class Campaign:
                 )
                 configuration["observations"] = probe.observation_digest
                 journal = Checkpoint(
-                    checkpoint_path, identity(workspace.seed, configuration, mutants)
+                    checkpoint_path,
+                    identity(workspace.seed, configuration, mutants),
+                    reset_on_mismatch=self.options.checkpoint_reset_on_mismatch,
                 )
             else:
                 journal = nullcontext()
             with journal as checkpoint:
+                if checkpoint and checkpoint.reset:
+                    report.checkpoint_reset = True
                 if self.options.runner == "forkserver" and any(
                     not checkpoint or edit.id not in checkpoint.records
                     for edit in mutants
@@ -941,7 +967,9 @@ class Campaign:
                 path.write_bytes(data)
             elif path.is_file():
                 path.unlink()
-        runner = Runner(older, timeout, self.options.test_args)
+        runner = Runner(
+            older, timeout, self.options.test_args, kill_grace=self.options.kill_grace
+        )
         baseline = runner.execute()
         replacements = {}
         if not baseline.passed:

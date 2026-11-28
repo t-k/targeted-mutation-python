@@ -6,7 +6,7 @@ import re
 import tokenize
 from pathlib import Path
 
-from .discovery import load_source, suppressions
+from .discovery import ignore_reason_for, load_source, suppressions
 from .model import Edit, stable_id
 
 
@@ -45,14 +45,7 @@ def reversions(root: Path, selection, previous):
             last_line = max(a + 1, b)
             endpoint = len(source.lines[last_line - 1]) + 1 if before else 1
             edit_id = stable_id(path, "git-revert", before, after, str(occurrence))
-            reason = next(
-                (
-                    ignore[line]
-                    for line in range(a + 1, last_line + 1)
-                    if line in ignore
-                ),
-                None,
-            )
+            reason = ignore_reason_for(ignore, a + 1, last_line, "git-revert")
             edits.append(
                 Edit(
                     edit_id,

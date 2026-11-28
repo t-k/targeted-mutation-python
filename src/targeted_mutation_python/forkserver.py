@@ -77,7 +77,15 @@ def _executable_startup_file():
 
 class ForkServer:
     def __init__(
-        self, bootstrap, entry, root, storage, environment, deadline, test_paths=()
+        self,
+        bootstrap,
+        entry,
+        root,
+        storage,
+        environment,
+        deadline,
+        test_paths=(),
+        kill_grace: float = 2.0,
     ):
         if startup := _executable_startup_file():
             raise ValueError(
@@ -107,6 +115,7 @@ class ForkServer:
                         str(root),
                         json.dumps(paths),
                         json.dumps(list(map(str, test_paths))),
+                        str(kill_grace),
                     ],
                     cwd=storage,
                     env=inherited,
@@ -249,7 +258,7 @@ def _preload(root, paths, test_paths):
     return main
 
 
-def _wait_or_disconnect(connection, pid):
+def _wait_or_disconnect(connection, pid, kill_grace: float = 2.0):
     watch = select.poll()
     watch.register(connection, select.POLLIN | select.POLLHUP | select.POLLERR)
     pidfd = None
@@ -269,14 +278,17 @@ def _wait_or_disconnect(connection, pid):
                 delay = math.ceil((deadline - monotonic()) * 1000)
                 if delay <= 0:
                     break
+                delay = min(delay, 60_000)
                 interval = delay if interval < 0 else min(interval, delay)
             events = watch.poll(interval)
             if any(fd == connection.fileno() for fd, _ in events):
                 if _receive(connection) != "timeout" or deadline is not None:
                     return False
+                if kill_grace <= 0:
+                    break
                 with suppress(ProcessLookupError):
                     os.killpg(pid, signal.SIGTERM)
-                deadline = monotonic() + 0.4
+                deadline = monotonic() + kill_grace
         return True
     finally:
         if pidfd is not None:
@@ -317,7 +329,8 @@ def _child(gate, pythonpath, paths, args, main):
 
 
 def serve():
-    descriptor, project, serialized_path, serialized_test_paths = sys.argv[1:]
+    descriptor, project, serialized_path, serialized_test_paths, *rest = sys.argv[1:]
+    kill_grace = float(rest[0]) if rest else 2.0
     pythonpath = json.loads(serialized_path)
     test_paths = json.loads(serialized_test_paths)
     paths = pythonpath.split(os.pathsep) if pythonpath else []
@@ -363,7 +376,7 @@ def serve():
                     if _receive(connection) != "go":
                         return 1
                     gate.sendall(b"g")
-                finished = _wait_or_disconnect(connection, pid)
+                finished = _wait_or_disconnect(connection, pid, kill_grace)
             finally:
                 status = _kill_and_reap(pid)
             if not finished:

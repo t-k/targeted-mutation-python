@@ -18,6 +18,7 @@ OMIT = frozenset(
         ".tox",
         ".nox",
         ".worktree",
+        ".worktrees",
         "__pycache__",
         ".pytest_cache",
         ".ruff_cache",

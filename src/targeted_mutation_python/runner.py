@@ -260,10 +260,17 @@ def _read_log_excerpt(log: Path, limit: int = 6000) -> tuple[str, bool]:
 
 
 class Runner:
-    def __init__(self, workspace: Workspace, timeout: float, args: tuple[str, ...]):
+    def __init__(
+        self,
+        workspace: Workspace,
+        timeout: float,
+        args: tuple[str, ...],
+        kill_grace: float = 2.0,
+    ):
         self.workspace = workspace
         self.timeout = timeout
         self.args = args
+        self.kill_grace = kill_grace
         self.running = set()
         self.lock = threading.Lock()
         self.cancelled = False
@@ -293,6 +300,7 @@ class Runner:
                 environment,
                 max(1.0, min(10.0, self.timeout)),
                 suite_import_roots(self.workspace.root, baseline.collected),
+                kill_grace=self.kill_grace,
             )
         )
         warm = self.execute(
@@ -330,7 +338,7 @@ class Runner:
                         return server.wait(self.timeout), False
                     except TimeoutError:
                         server.timeout()
-                        return server.wait(2), True
+                        return server.wait(self.kill_grace + 2.0), True
                 finally:
                     with self.lock:
                         self.active_forkservers.discard(server)
@@ -373,18 +381,25 @@ class Runner:
                 if hasattr(os, "waitid"):
                     if not _wait_exited_nowait(process.pid, self.timeout):
                         timed_out = True
-                        signal_group(process.pid, signal.SIGTERM)
-                        if not _wait_exited_nowait(process.pid, 0.4):
+                        if self.kill_grace > 0:
+                            signal_group(process.pid, signal.SIGTERM)
+                            if not _wait_exited_nowait(process.pid, self.kill_grace):
+                                signal_group(process.pid, signal.SIGKILL)
+                        else:
                             signal_group(process.pid, signal.SIGKILL)
                 else:
                     try:
                         wait_for_exit(process, self.timeout)
                     except subprocess.TimeoutExpired:
                         timed_out = True
-                        signal_group(process.pid, signal.SIGTERM)
-                        try:
-                            wait_for_exit(process, 0.4)
-                        except subprocess.TimeoutExpired:
+                        if self.kill_grace > 0:
+                            signal_group(process.pid, signal.SIGTERM)
+                            try:
+                                wait_for_exit(process, self.kill_grace)
+                            except subprocess.TimeoutExpired:
+                                signal_group(process.pid, signal.SIGKILL)
+                                process.wait()
+                        else:
                             signal_group(process.pid, signal.SIGKILL)
                             process.wait()
             finally:

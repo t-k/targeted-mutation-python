@@ -24,7 +24,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.1.3"
+        return "0.2.0"
 
 
 def analysis_parser():
@@ -95,6 +95,13 @@ def analysis_parser():
         help="per-trial timeout in seconds (default: adaptive 5s + 5x baseline)",
     )
     parser.add_argument(
+        "--kill-grace",
+        type=float,
+        default=2.0,
+        metavar="SECONDS",
+        help="seconds to wait after SIGTERM before SIGKILL on timeout (default: 2.0)",
+    )
+    parser.add_argument(
         "--deterministic",
         action="store_true",
         help="skip replay of exact comparison edits with identical observed outcomes",
@@ -132,6 +139,11 @@ def analysis_parser():
     )
     parser.add_argument(
         "--checkpoint", type=Path, help="resume an identical incomplete campaign"
+    )
+    parser.add_argument(
+        "--checkpoint-reset-on-mismatch",
+        action="store_true",
+        help="warn and reset the checkpoint instead of failing when its identity no longer matches",
     )
     parser.add_argument(
         "-q", "--quiet", action="store_true", help="suppress progress and advisory output on stderr"
@@ -187,6 +199,10 @@ def apply_project_config(
         "quiet": ("quiet", ("-q", "--quiet")),
         "no_weakened_tests": ("no_weakened_tests", ("--no-weakened-tests",)),
         "undo_changes": ("undo_changes", ("--undo-changes",)),
+        "checkpoint_reset_on_mismatch": (
+            "checkpoint_reset_on_mismatch",
+            ("--checkpoint-reset-on-mismatch",),
+        ),
     }
     for key, (attr, flags) in bool_map.items():
         if key in config and not cli_has(*flags):
@@ -223,6 +239,11 @@ def apply_project_config(
         if type(val) not in (int, float):
             raise ValueError("[tool.tmt].timeout must be a number")
         options.timeout = float(val)
+    if "kill_grace" in config and not cli_has("--kill-grace"):
+        val = config["kill_grace"]
+        if type(val) not in (int, float):
+            raise ValueError("[tool.tmt].kill_grace must be a number")
+        options.kill_grace = float(val)
     if "runner" in config and not cli_has("--runner"):
         val = config["runner"]
         if val not in {"spawn", "forkserver"}:
@@ -275,16 +296,38 @@ def atomic_text(path, text):
             temporary.unlink(missing_ok=True)
 
 
-def baseline_ids(path):
+def load_baseline(path: Path) -> dict[str, str]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
-        or data.get("schema") != 1
+        or type(data.get("schema")) is not int
+        or data.get("schema") not in (1, 2)
         or not isinstance(data.get("findings"), list)
-        or any(not isinstance(item, str) for item in data["findings"])
     ):
         raise ValueError(f"invalid baseline file: {path}")
-    return set(data["findings"])
+    entries: dict[str, str] = {}
+    for item in data["findings"]:
+        if isinstance(item, str):
+            entries.setdefault(item, "")
+        elif isinstance(item, dict):
+            finding_id = item.get("id")
+            reason = item.get("reason", "")
+            if (
+                not isinstance(finding_id, str)
+                or not finding_id
+                or not isinstance(reason, str)
+            ):
+                raise ValueError(f"invalid baseline file: {path}")
+            cleaned = reason.strip()
+            if cleaned or finding_id not in entries:
+                entries[finding_id] = cleaned
+        else:
+            raise ValueError(f"invalid baseline file: {path}")
+    return entries
+
+
+def baseline_ids(path):
+    return set(load_baseline(path))
 
 
 def run_analyze(arguments):
@@ -308,6 +351,12 @@ def run_analyze(arguments):
         and (not math.isfinite(options.timeout) or options.timeout <= 0)
     ):
         parser.error("--jobs and --timeout must be positive")
+    if (
+        not math.isfinite(options.kill_grace)
+        or options.kill_grace < 0
+        or options.kill_grace > 86_400
+    ):
+        parser.error("--kill-grace must be between 0 and 86400 seconds")
     if options.undo_changes and not options.since:
         parser.error("--undo-changes requires --since")
     if options.list and (options.checkpoint or options.write_baseline):
@@ -353,7 +402,7 @@ def run_analyze(arguments):
     selection = select(
         root, options.paths, options.lines, options.since, tuple(options.exclude)
     )
-    previous = baseline_ids(options.baseline) if options.baseline else set()
+    previous = load_baseline(options.baseline) if options.baseline else {}
     def _emit_progress(done, total, killed, gaps, incomplete):
         print(
             f"targeted-mutation-python: {done}/{total} evaluated "
@@ -369,6 +418,7 @@ def run_analyze(arguments):
             profile=options.mutators,
             jobs=options.jobs,
             timeout=options.timeout,
+            kill_grace=options.kill_grace,
             deterministic=options.deterministic,
             verify_survivors=options.verify_survivors,
             audit=options.audit,
@@ -376,6 +426,7 @@ def run_analyze(arguments):
             shard=(index, count),
             excluded_rules=tuple(options.exclude_rule),
             checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
+            checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
             output_files=paths,
             copy_exclude=tuple(options.copy_exclude),
             copy_include=tuple(options.copy_include),
@@ -427,22 +478,52 @@ def run_analyze(arguments):
             f"targeted-mutation-python: observation-based pruning disabled ({clean(report.pruning_warning)})",
             file=sys.stderr,
         )
+    if report.checkpoint_reset and not options.quiet:
+        print(
+            f"targeted-mutation-python: checkpoint identity changed; reset {clean(str(options.checkpoint))}",
+            file=sys.stderr,
+        )
     if previous:
         report.results = [
-            replace(result, suppression=result.suppression or "baseline")
+            replace(
+                result,
+                suppression=result.suppression
+                or (
+                    f"baseline: {previous[result.edit.id]}"
+                    if previous[result.edit.id]
+                    else "baseline"
+                ),
+            )
             if result.edit.id in previous and result.status in GAPS
             else result
             for result in report.results
         ]
     if options.write_baseline and report.exit_code != 3:
-        findings = sorted(
-            result.edit.id
-            for result in report.results
-            if result.status in GAPS and not result.edit.ignore
-        )
+        existing_reasons = dict(previous)
+        if options.write_baseline.exists():
+            for fid, reason in load_baseline(options.write_baseline).items():
+                if reason:
+                    existing_reasons[fid] = reason
+        by_id: dict[str, dict] = {}
+        for result in report.results:
+            if result.status in GAPS and not result.edit.ignore:
+                edit = result.edit
+                by_id.setdefault(
+                    edit.id,
+                    {
+                        "id": edit.id,
+                        "path": edit.path,
+                        "line": edit.line,
+                        "rule": edit.rule,
+                        "expression": edit.expression,
+                        "mutation": edit.replacement,
+                        "reason": existing_reasons.get(edit.id, ""),
+                    },
+                )
+        findings = [by_id[fid] for fid in sorted(by_id)]
         atomic_text(
             options.write_baseline,
-            json.dumps({"schema": 1, "findings": findings}, indent=2) + "\n",
+            json.dumps({"schema": 2, "findings": findings}, indent=2) + "\n",
         )
     content = render(report, options.format, root, options.show_unreached)
     if options.output:

@@ -669,6 +669,7 @@ class Edit:
     threshold: float | None = None
     ignore: str | None = None
     is_expression: bool = True
+    message_literal: bool = False
     obs_site_id: str | None = None
     obs_kind: str | None = None
     obs_payload: tuple = ()

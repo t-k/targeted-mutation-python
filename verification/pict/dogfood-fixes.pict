@@ -1,0 +1,10 @@
+BaselineFormat: none, legacy_str, rich_empty_reason, rich_with_reason, mixed
+WriteBaseline: false, new_file, overwrite_preserving_reason
+InlineIgnore: none, unscoped, scoped_match, scoped_other, multi_scoped
+MessageLiteral: none, raise_arg, logger_arg, assert_msg, business_str
+ExcludeMessages: false, true
+CheckpointState: none, match, mismatch_fail, mismatch_reset
+KillGrace: default, zero, custom
+
+IF [WriteBaseline] = "overwrite_preserving_reason" THEN [BaselineFormat] IN {"rich_with_reason", "mixed"};
+IF [ExcludeMessages] = "true" THEN [MessageLiteral] <> "none";

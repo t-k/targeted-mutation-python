@@ -1,0 +1,7 @@
+BaselineFormat	WriteBaseline	InlineIgnore	MessageLiteral	ExcludeMessages	CheckpointState	KillGrace
+none	false	none	none	false	none	default
+rich_with_reason	overwrite_preserving_reason	none	none	false	none	default
+legacy_str	new_file	scoped_match	raise_arg	true	match	custom
+mixed	overwrite_preserving_reason	scoped_other	logger_arg	true	mismatch_reset	zero
+rich_empty_reason	false	multi_scoped	assert_msg	true	mismatch_fail	default
+none	false	unscoped	business_str	true	mismatch_reset	custom

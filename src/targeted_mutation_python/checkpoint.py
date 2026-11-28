@@ -108,7 +108,15 @@ def identity(root, configuration, edits):
         text(engine.name)
         file(engine)
     for path in sorted(root.rglob("*")):
-        text(path.relative_to(root).as_posix())
+        rel = path.relative_to(root).as_posix()
+        if (
+            rel == ".claude"
+            and path.is_dir()
+            and not path.is_symlink()
+            and not any(path.iterdir())
+        ):
+            continue
+        text(rel)
         status = path.lstat()
         text(str(stat.S_IMODE(status.st_mode)))
         if path.is_symlink():
@@ -127,9 +135,17 @@ def identity(root, configuration, edits):
 
 
 class Checkpoint:
-    def __init__(self, path: Path, campaign_identity: str):
+    def __init__(
+        self,
+        path: Path,
+        campaign_identity: str,
+        *,
+        reset_on_mismatch: bool = False,
+    ):
         self.path = path
         self.identity = campaign_identity
+        self.reset_on_mismatch = reset_on_mismatch
+        self.reset = False
         self.records = {}
         self.handle = None
 
@@ -155,11 +171,30 @@ class Checkpoint:
         handle.seek(0)
         header = {"schema": 1, "identity": self.identity}
         first = handle.readline()
-        if not first.endswith(b"\n"):
+        if not first:
             handle.truncate(0)
             self._append(header)
             return
-        if self._decode(first) != header:
+        if not first.endswith(b"\n"):
+            raise ValueError(f"corrupt checkpoint: {self.path}")
+        decoded = self._decode(first)
+        if decoded != header:
+            is_valid_header = (
+                isinstance(decoded, dict)
+                and set(decoded) == {"schema", "identity"}
+                and type(decoded.get("schema")) is int
+                and decoded.get("schema") == 1
+                and isinstance(decoded.get("identity"), str)
+                and bool(decoded.get("identity"))
+            )
+            if not is_valid_header:
+                raise ValueError(f"corrupt checkpoint: {self.path}")
+            if self.reset_on_mismatch:
+                handle.seek(0)
+                handle.truncate(0)
+                self._append(header)
+                self.reset = True
+                return
             raise ValueError(f"checkpoint identity changed: {self.path}")
         while True:
             start = handle.tell()

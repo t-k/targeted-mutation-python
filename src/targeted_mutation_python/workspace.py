@@ -123,6 +123,7 @@ class Workspace:
                 rel = child.relative_to(self.root).as_posix()
                 if (
                     name in OMIT
+                    or rel == ".claude/worktrees"
                     or name.endswith((".pyc", ".pyo"))
                     or any(
                         fnmatch.fnmatchcase(rel, pattern) for pattern in self.patterns
