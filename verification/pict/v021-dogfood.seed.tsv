@@ -1,0 +1,11 @@
+ScopeMode	BaselineUpdate	FailOnEmpty	RuleFilter	TestSuite	TraceSubprocesses
+full	none	false	none	normal	false
+partial_lines	merge_existing	false	none	normal	false
+empty_no_sites	merge_existing	false	none	normal	false
+empty_no_sites	replace_existing	false	none	normal	false
+out_of_range_lines	merge_existing	false	none	absent_selector	false
+empty_no_sites	none	true	none	normal	false
+full	none	false	typo	normal	false
+full	none	false	none	all_skipped	false
+partial_lines	none	false	none	subprocess_cli	false
+partial_lines	none	false	none	subprocess_cli	true

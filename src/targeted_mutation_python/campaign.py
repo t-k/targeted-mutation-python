@@ -32,7 +32,7 @@ from .model import (
 from .revert import reversions
 from .runner import Runner, Trial
 from .scope import Selection, previous_files, test_file
-from .witness import suggestion, synthesize_in_test_assertion, verify
+from .witness import suggestions, synthesize_in_test_assertion, verify
 from .workspace import Workspace
 
 GAPS = frozenset(
@@ -68,6 +68,7 @@ class Options:
     test_args: tuple[str, ...] = ()
     shard: tuple[int, int] = (0, 1)
     excluded_rules: tuple[str, ...] = ()
+    only_ids: tuple[str, ...] = ()
     checkpoint: Path | None = None
     checkpoint_reset_on_mismatch: bool = False
     output_files: tuple[Path, ...] = ()
@@ -78,6 +79,7 @@ class Options:
     undo_changes: bool = False
     check_weakened: bool = True
     verify_witnesses: bool = False
+    trace_subprocesses: bool = False
     runner: str = "spawn"
     quiet: bool = False
 
@@ -109,9 +111,14 @@ class Report:
     pruning_warning: str | None = None
     auto_excluded: tuple[str, ...] = ()
     checkpoint_reset: bool = False
+    empty_reason: str | None = None
+    list_note: str | None = None
+    exit_code_override: int | None = None
 
     @property
     def exit_code(self):
+        if self.exit_code_override is not None:
+            return self.exit_code_override
         if any(r.status in INCOMPLETE for r in self.results):
             return 3
         return (
@@ -359,7 +366,14 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
     elif trial.code == 0 and trial.signature != baseline.signature:
         reason = "pytest test outcomes differed from baseline"
     elif trial.code == 1 and not trial.failure_after_activation:
-        reason = "pytest failed without activating the mutation in the failing test"
+        if baseline.spawned or trial.spawned:
+            reason = (
+                "pytest failed without activating the mutation in the main process "
+                "(execution inside spawned subprocesses is not observed; "
+                "pass --trace-subprocesses to track Python subprocesses)"
+            )
+        else:
+            reason = "pytest failed without activating the mutation in the failing test"
     elif trial.code == 1 and trial.started != baseline.started[: len(trial.started)]:
         reason = "pytest test execution order differed from baseline"
     elif not trial.active and (baseline.spawned or trial.spawned):
@@ -543,6 +557,7 @@ class Campaign:
         if self.options.undo_changes:
             edits.extend(reversions(root, self.selection, previous))
         exclude_messages = "string-literal:messages" in self.options.excluded_rules
+        only_ids = frozenset(self.options.only_ids)
         return [
             edit
             for edit in edits
@@ -552,6 +567,7 @@ class Campaign:
                 and edit.rule == "string-literal"
                 and edit.message_literal
             )
+            and (not only_ids or edit.id in only_ids)
             and int(edit.id, 16) % count == index
         ]
 
@@ -563,13 +579,36 @@ class Campaign:
 
     def list(self):
         sites = self._sites(self.root)
-        previous = self._previous(include_tests=False)
+        previous = self._previous(include_tests=self.options.check_weakened)
+        list_note = None
+        if (
+            self.options.since
+            and self.options.check_weakened
+            and any(test_file(name) for name in previous)
+        ):
+            list_note = (
+                f"test files changed since {self.options.since}; running without --list "
+                "will also check unchanged source files for weakened tests"
+            )
+        edits = self._edits(sites, {}, self.root, previous)
+        empty_reason = None
+        if not edits:
+            if not self.selection.paths and not self.options.undo_changes:
+                empty_reason = "no source files matched the selected scope"
+            elif not sites and not self.options.undo_changes:
+                empty_reason = "no mutation sites in the selected scope"
+            elif self.options.only_ids:
+                empty_reason = "no mutation candidates matched --id"
+            else:
+                empty_reason = "no mutation candidates matched after filtering"
         return Report(
             [
                 Result(edit, "listed", "static", suppression=edit.ignore)
-                for edit in self._edits(sites, {}, self.root, previous)
+                for edit in edits
             ],
             sites=len(sites),
+            empty_reason=empty_reason,
+            list_note=list_note,
         )
 
     def run(self) -> Report:
@@ -604,6 +643,11 @@ class Campaign:
                 auto_excluded=tuple(workspace.auto_excluded),
             )
             if not sites and not self.options.undo_changes:
+                report.empty_reason = (
+                    "no source files matched the selected scope"
+                    if not self.selection.paths
+                    else "no mutation sites in the selected scope"
+                )
                 return report
             observe = {}
             extra_observe = {}
@@ -699,9 +743,21 @@ class Campaign:
             )
             baseline_elapsed = monotonic() - started
             if not baseline.passed:
+                if (
+                    baseline.code == 0
+                    and baseline.collected
+                    and baseline.called_count == 0
+                    and baseline.skipped_count > 0
+                ):
+                    summary = (
+                        f"ordinary pytest baseline had 0 runnable tests "
+                        f"({baseline.skipped_count} skipped)"
+                    )
+                else:
+                    summary = "ordinary pytest baseline did not pass"
                 raise BaselineError(
                     "ordinary",
-                    "ordinary pytest baseline did not pass",
+                    summary,
                     baseline,
                     self.options.baseline_log,
                     report.auto_excluded,
@@ -753,6 +809,13 @@ class Campaign:
                 report.pruning_warning = "; ".join(reasons)
             report.tests = len(baseline.collected)
             mutants = self._edits(sites, probe.observations, workspace.seed, previous)
+            if not mutants:
+                report.empty_reason = (
+                    "no mutation candidates matched --id"
+                    if self.options.only_ids
+                    else "no mutation candidates matched after filtering"
+                )
+                return report
             unchanged_edit_ids = {
                 edit.id
                 for edit in mutants
@@ -772,7 +835,9 @@ class Campaign:
                     not in {
                         "checkpoint",
                         "checkpoint_reset_on_mismatch",
+                        "jobs",
                         "kill_grace",
+                        "only_ids",
                         "output_files",
                         "quiet",
                         "baseline_log",
@@ -855,6 +920,7 @@ class Campaign:
                         edit,
                         cached["status"],
                         cached["evidence"],
+                        detail=cached.get("detail", ""),
                         test=sample[2] if sample else cached.get("test", obs_test),
                         observed_operands=sample,
                         witness=cached.get("witness"),
@@ -897,6 +963,7 @@ class Campaign:
                         {
                             "status": outcome.status,
                             "evidence": outcome.evidence,
+                            "detail": outcome.detail,
                             "witness": outcome.witness,
                             "has_sample": outcome.observed_operands is not None,
                             "test": outcome.test,
@@ -996,7 +1063,11 @@ class Campaign:
             report.results = [replacements.get(r.edit.id, r) for r in report.results]
             return
         for current in candidates:
-            trial = runner.execute("physical", edit=current.edit)
+            trial = runner.execute(
+                "physical",
+                edit=current.edit,
+                trace_subprocesses=self.options.trace_subprocesses,
+            )
             report.source_runs += 1
             verdict = trial_status(trial, baseline)
             if verdict == "failed":
@@ -1126,6 +1197,8 @@ class Campaign:
             exec_kwargs = {"edit": edit}
             if trial_args != self.options.test_args:
                 exec_kwargs["args"] = trial_args
+            if storage == "physical" and self.options.trace_subprocesses:
+                exec_kwargs["trace_subprocesses"] = True
             trial = runner.execute(storage, **exec_kwargs)
             probe_runs += storage == "overlay"
             source_runs += storage == "physical"
@@ -1141,6 +1214,8 @@ class Campaign:
                 )
             ):
                 storage = "physical"
+                if self.options.trace_subprocesses:
+                    exec_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **exec_kwargs)
                 source_runs += 1
             if trial.spawned or trial.bypassed:
@@ -1155,6 +1230,8 @@ class Campaign:
                 full_kwargs = {"edit": edit}
                 if full_args != self.options.test_args:
                     full_kwargs["args"] = full_args
+                if storage == "physical" and self.options.trace_subprocesses:
+                    full_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **full_kwargs)
                 probe_runs += storage == "overlay"
                 source_runs += storage == "physical"
@@ -1181,6 +1258,15 @@ class Campaign:
                 detail = error_reason(trial, expected_baseline, run)
             elif status in INCOMPLETE:
                 detail = trial.detail
+            elif status == "killed" and self.options.only_ids and trial.first_failure:
+                nodeid = trial.first_failure.get("nodeid") or ""
+                if nodeid and not obs_test:
+                    obs_test = nodeid
+                msg = (trial.first_failure.get("message") or "").strip()
+                last_line = msg.splitlines()[-1].strip() if msg else ""
+                detail = f"killed by {nodeid}: {last_line}" if nodeid and last_line else (
+                    f"killed by {nodeid}" if nodeid else last_line
+                )
             else:
                 detail = ""
         audited = self.options.audit and (
@@ -1193,7 +1279,10 @@ class Campaign:
             )
         )
         if audited:
-            physical = runner.execute("physical", edit=edit, use_forkserver=False)
+            audit_kwargs = {"edit": edit, "use_forkserver": False}
+            if self.options.trace_subprocesses:
+                audit_kwargs["trace_subprocesses"] = True
+            physical = runner.execute("physical", **audit_kwargs)
             if status == "unreached":
                 if trial_status(physical, baseline) != "passed" or physical.active:
                     status = "audit-disagreement"
@@ -1214,15 +1303,35 @@ class Campaign:
             sample,
             suppression=edit.ignore,
         )
-        witness = suggestion(runner.workspace.seed, outcome) if status in GAPS else None
-        if witness and self.options.verify_witnesses and not outcome.suppression:
-            witness = verify(runner, outcome, witness)
-            if witness["status"] == "error":
+        witness_candidates = (
+            suggestions(runner.workspace.seed, outcome, obs) if status in GAPS else []
+        )
+        witness = witness_candidates[0] if witness_candidates else None
+        if witness_candidates and self.options.verify_witnesses and not outcome.suppression:
+            first_unverified = None
+            verified_witness = None
+            error_witness = None
+            for candidate in witness_candidates[:4]:
+                checked = verify(runner, outcome, candidate)
+                if checked["status"] == "verified":
+                    verified_witness = checked
+                    break
+                if checked["status"] == "error":
+                    error_witness = checked
+                    break
+                if first_unverified is None:
+                    first_unverified = checked
+            if verified_witness is not None:
+                witness = verified_witness
+            elif error_witness is not None:
+                witness = error_witness
                 outcome = replace(
                     outcome,
                     status="witness-error",
-                    detail=witness.get("detail", "witness verification failed"),
+                    detail=error_witness.get("detail", "witness verification failed"),
                 )
+            else:
+                witness = first_unverified
         elif (
             witness is None
             and self.options.verify_witnesses

@@ -1,0 +1,9 @@
+ScopeMode: full, partial_lines, out_of_range_lines, empty_no_sites
+BaselineUpdate: none, write_new, merge_existing, replace_existing
+FailOnEmpty: false, true
+RuleFilter: none, valid, typo
+TestSuite: normal, all_skipped, absent_selector, subprocess_cli
+TraceSubprocesses: false, true
+
+IF [TraceSubprocesses] = "true" THEN [TestSuite] = "subprocess_cli";
+IF [ScopeMode] = "out_of_range_lines" THEN [BaselineUpdate] IN {"none", "merge_existing"};

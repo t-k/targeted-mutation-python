@@ -88,6 +88,23 @@ class Trial:
         return self.collected, self.started, self.outcomes
 
     @property
+    def called_count(self) -> int:
+        return sum(
+            1
+            for _, phase, outcome in self.outcomes
+            if phase == "call" and outcome != "skipped"
+        )
+
+    @property
+    def skipped_count(self) -> int:
+        skipped_nodes = {
+            node
+            for node, phase, outcome in self.outcomes
+            if phase in {"setup", "call"} and outcome == "skipped"
+        }
+        return len(skipped_nodes)
+
+    @property
     def passed(self):
         return (
             self.code == 0
@@ -95,6 +112,7 @@ class Trial:
             and self.started == self.collected
             and Counter(self.collected)
             == Counter(node for node, phase, _ in self.outcomes if phase == "setup")
+            and not (self.called_count == 0 and self.skipped_count == len(self.collected))
         )
 
     def called_outcome(self, nodeid: str) -> str | None:
@@ -259,6 +277,157 @@ def _read_log_excerpt(log: Path, limit: int = 6000) -> tuple[str, bool]:
     return excerpt.strip(), True
 
 
+SUBPROCESS_SITECUSTOMIZE = """\
+import dis
+import importlib.util
+import json
+import os
+import sys
+
+_tmt_dir = os.path.dirname(os.path.abspath(__file__))
+_tmt_target = os.environ.get("TMT_SUBPROC_TARGET", "")
+_tmt_hits = os.environ.get("TMT_SUBPROC_HITS", "")
+_tmt_start = int(os.environ.get("TMT_SUBPROC_START", "0") or "0")
+_tmt_end = int(os.environ.get("TMT_SUBPROC_END", "0") or "0")
+_tmt_span_raw = os.environ.get("TMT_SUBPROC_SPAN", "")
+_tmt_span = tuple(json.loads(_tmt_span_raw)) if _tmt_span_raw else None
+_tmt_spawn_test = os.environ.get("TMT_SUBPROC_TEST", "") or None
+_tmt_spawn_scope_raw = os.environ.get("TMT_SUBPROC_SCOPE", "")
+_tmt_spawn_scope = json.loads(_tmt_spawn_scope_raw) if _tmt_spawn_scope_raw else None
+
+def _tmt_chain_sitecustomize():
+    found = None
+    for entry in list(sys.path):
+        if not entry or os.path.abspath(entry) == _tmt_dir:
+            continue
+        candidate = os.path.join(entry, "sitecustomize.py")
+        if os.path.isfile(candidate):
+            found = candidate
+            break
+    if found is not None:
+        spec = importlib.util.spec_from_file_location("sitecustomize", found)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["sitecustomize"] = mod
+            spec.loader.exec_module(mod)
+    else:
+        sys.modules.pop("sitecustomize", None)
+
+_tmt_chain_sitecustomize()
+
+if _tmt_target and _tmt_hits and _tmt_start > 0 and os.environ.get("TMT_IN_WORKER") != "1":
+    _tmt_done = False
+    _tmt_cache = {}
+
+    def _tmt_matches(filename):
+        if not filename or filename.startswith("<"):
+            return False
+        if filename == _tmt_target:
+            return True
+        try:
+            return os.path.realpath(os.path.abspath(filename)) == _tmt_target
+        except OSError:
+            return False
+
+    def _tmt_offsets(code):
+        if code not in _tmt_cache:
+            first, last = _tmt_span[:2], _tmt_span[2:]
+            matched = {
+                ins.offset
+                for ins in dis.get_instructions(code)
+                if ins.opname not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}
+                and ins.positions.lineno is not None
+                and ins.positions.col_offset is not None
+                and first <= (ins.positions.lineno, ins.positions.col_offset)
+                and (ins.positions.end_lineno, ins.positions.end_col_offset) <= last
+            }
+            _tmt_cache[code] = matched
+        return _tmt_cache[code]
+
+    def _tmt_record():
+        global _tmt_done
+        if _tmt_done:
+            return
+        _tmt_done = True
+        try:
+            with open(_tmt_hits, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"test": _tmt_spawn_test, "scope": _tmt_spawn_scope}) + "\\n"
+                )
+                fh.flush()
+        except OSError:
+            pass
+
+    _tmt_mon = getattr(sys, "monitoring", None)
+    _tmt_installed = False
+    if _tmt_mon is not None:
+        _tmt_slot = next((s for s in (4, 3, 2, 1, 0) if _tmt_mon.get_tool(s) is None), None)
+        if _tmt_slot is not None:
+            _tmt_ev = _tmt_mon.events
+            _tmt_mon.use_tool_id(_tmt_slot, "targeted-mutation-python-subproc")
+
+            def _tmt_on_start(code, _offset):
+                if not _tmt_matches(code.co_filename):
+                    return _tmt_mon.DISABLE
+                if _tmt_span is not None:
+                    if not _tmt_offsets(code):
+                        return _tmt_mon.DISABLE
+                    _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.INSTRUCTION)
+                    return _tmt_mon.DISABLE
+                _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.LINE)
+                return _tmt_mon.DISABLE
+
+            def _tmt_on_instruction(code, offset):
+                if offset in _tmt_cache.get(code, ()):
+                    _tmt_record()
+
+            def _tmt_on_line(_code, lineno):
+                if _tmt_start <= lineno <= _tmt_end:
+                    _tmt_record()
+
+            _tmt_mon.register_callback(_tmt_slot, _tmt_ev.PY_START, _tmt_on_start)
+            if _tmt_span is not None:
+                _tmt_mon.register_callback(_tmt_slot, _tmt_ev.INSTRUCTION, _tmt_on_instruction)
+            else:
+                _tmt_mon.register_callback(_tmt_slot, _tmt_ev.LINE, _tmt_on_line)
+            _tmt_mon.set_events(_tmt_slot, _tmt_ev.PY_START)
+            _tmt_installed = True
+
+    if not _tmt_installed:
+        def _tmt_trace(frame, event, _arg):
+            if event == "call":
+                if not _tmt_matches(frame.f_code.co_filename):
+                    return None
+                if _tmt_span is not None:
+                    if not _tmt_offsets(frame.f_code):
+                        return None
+                    frame.f_trace_lines = False
+                    frame.f_trace_opcodes = True
+                return _tmt_trace
+            if _tmt_span is None and event == "line" and _tmt_start <= frame.f_lineno <= _tmt_end:
+                _tmt_record()
+            elif _tmt_span is not None and event == "opcode" and frame.f_lasti in _tmt_cache.get(frame.f_code, ()):
+                _tmt_record()
+            return _tmt_trace
+
+        import threading
+
+        threading.settrace(_tmt_trace)
+        sys.settrace(_tmt_trace)
+"""
+
+
+def _run_spawned_env(sandbox, extra_env=None):
+    environment = {
+        k: v for k, v in os.environ.items() if k not in VOLATILE_ENV
+    }
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
+    if extra_env:
+        environment.update(extra_env)
+    return environment
+
+
 class Runner:
     def __init__(
         self,
@@ -347,12 +516,8 @@ class Runner:
                 raise
             return self._run_spawned(sandbox, project, request, response, log)
 
-    def _run_spawned(self, sandbox, project, request, response, log):
-        environment = {
-            k: v for k, v in os.environ.items() if k not in VOLATILE_ENV
-        }
-        environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment["PYTEST_DEBUG_TEMPROOT"] = str(sandbox)
+    def _run_spawned(self, sandbox, project, request, response, log, extra_env=None):
+        environment = _run_spawned_env(sandbox, extra_env=extra_env)
         entry = Path(__file__).with_name("__init__.py").resolve()
         process = None
         timed_out = False
@@ -432,8 +597,13 @@ class Runner:
         coverage_paths=None,
         save_log: Path | None = None,
         extra_observations=None,
+        trace_subprocesses: bool = False,
     ):
-        forked = self.forkservers is not None and use_forkserver
+        forked = (
+            self.forkservers is not None
+            and use_forkserver
+            and not trace_subprocesses
+        )
         try:
             with self.workspace.trial() as (sandbox, project):
                 source_path = project / edit.path if edit else None
@@ -480,6 +650,36 @@ class Runner:
                     self.workspace.root,
                     project,
                 )
+                extra_env = None
+                subproc_hits_path = None
+                if route == "physical" and edit and trace_subprocesses:
+                    from .worker import expression_span
+
+                    subproc_dir = sandbox / "tmt_subproc"
+                    subproc_dir.mkdir(exist_ok=True)
+                    (subproc_dir / "sitecustomize.py").write_text(
+                        SUBPROCESS_SITECUSTOMIZE, encoding="utf-8"
+                    )
+                    subproc_hits_path = sandbox / "subproc_hits.jsonl"
+                    existing_pypath = os.environ.get("PYTHONPATH", "")
+                    pypath = (
+                        f"{subproc_dir}{os.pathsep}{existing_pypath}"
+                        if existing_pypath
+                        else str(subproc_dir)
+                    )
+                    span_json = ""
+                    if edit.is_expression:
+                        orig_source = load_source(self.workspace.seed / edit.path, self.workspace.seed)
+                        span_json = json.dumps(list(expression_span(data, orig_source)))
+                    extra_env = {
+                        "PYTHONPATH": pypath,
+                        "TMT_IN_WORKER": "1",
+                        "TMT_SUBPROC_TARGET": str((project / edit.path).resolve()),
+                        "TMT_SUBPROC_START": str(edit.line),
+                        "TMT_SUBPROC_END": str(edit.end_line),
+                        "TMT_SUBPROC_SPAN": span_json,
+                        "TMT_SUBPROC_HITS": str(subproc_hits_path),
+                    }
                 request.write_text(
                     json.dumps(
                         {
@@ -490,6 +690,9 @@ class Runner:
                             "route": route,
                             "args": effective_args,
                             "coverage_paths": list(coverage_paths or ()),
+                            "subproc_hits": str(subproc_hits_path)
+                            if subproc_hits_path
+                            else None,
                         }
                     )
                 )
@@ -504,7 +707,7 @@ class Runner:
                     )
                 else:
                     status, timed_out = self._run_spawned(
-                        sandbox, project, request, response, log
+                        sandbox, project, request, response, log, extra_env=extra_env
                     )
                 log_saved = False
                 log_save_error = None

@@ -18,101 +18,191 @@ def literal(value):
     return repr(value)
 
 
-def suggestion(root, result):
+def _first_failure_summary(trial) -> str:
+    if trial.first_failure:
+        message = (trial.first_failure.get("message") or "").strip()
+        for line in reversed(message.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("E "):
+                return stripped[2:].strip()[:160]
+        if message:
+            return message.splitlines()[-1].strip()[:160]
+    if trial.detail:
+        for line in reversed(trial.detail.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("E "):
+                return stripped[2:].strip()[:160]
+    return ""
+
+
+def _candidate_operand_pairs(result, lhs, rhs, observation=None):
+    edit = result.edit
+    pairs: list[tuple[object, object]] = []
+    seen: set[tuple[type, object, type, object]] = set()
+
+    def push(left, right):
+        key = (type(left), left, type(right), right)
+        if key not in seen:
+            seen.add(key)
+            pairs.append((left, right))
+
+    observed = result.observed_operands
+    if observed:
+        push(observed[0], observed[1])
+        return pairs
+    if edit.missing is not None:
+        if edit.rule == "comparison-threshold":
+            if numeric_literal(rhs) is not None:
+                push(edit.missing, numeric_literal(rhs))
+            else:
+                push(numeric_literal(lhs), edit.missing)
+            return pairs
+        # comparison-margin: left - right == edit.missing distinguishes the margin.
+        if observation is not None and getattr(observation, "samples", None):
+            for sample in observation.samples.values():
+                obs_left, obs_right, _ = sample
+                if type(obs_right) is int and type(edit.missing) is int:
+                    push(obs_right + edit.missing, obs_right)
+                if type(obs_left) is int and type(edit.missing) is int:
+                    push(obs_left, obs_left - edit.missing)
+        push(edit.missing, 0)
+        return pairs
+    # Boundary operator input-gap on variable-vs-variable comparison (e.g. a <= b -> a < b):
+    # equal operands (x, x) distinguish <= vs < and >= vs >.
+    if (
+        edit.rule == "comparison-operator"
+        and result.status == "input-gap"
+        and isinstance(lhs, ast.Name)
+        and isinstance(rhs, ast.Name)
+        and {edit.old_op, edit.new_op} in ({"<", "<="}, {">", ">="})
+    ):
+        if observation is not None and getattr(observation, "samples", None):
+            for sample in observation.samples.values():
+                obs_left, obs_right, _ = sample
+                if type(obs_right) in (int, float):
+                    push(obs_right, obs_right)
+                if type(obs_left) in (int, float):
+                    push(obs_left, obs_left)
+        push(0, 0)
+    return pairs
+
+
+def _assigns_any_param(stmts: list[ast.stmt], param_names: set[str]) -> bool:
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and node.id in param_names
+            ):
+                return True
+    return False
+
+
+def _matching_return_compare(
+    function: ast.FunctionDef, line: int, param_names: set[str]
+) -> ast.Compare | None:
+    body = function.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    if not body:
+        return None
+    for idx, stmt in enumerate(body):
+        if (
+            isinstance(stmt, ast.Return)
+            and isinstance(stmt.value, ast.Compare)
+            and stmt.value.lineno == line
+        ):
+            if _assigns_any_param(body[:idx], param_names):
+                return None
+            return stmt.value
+    return None
+
+
+def suggestions(root, result, observation=None) -> list[dict]:
     edit = result.edit
     if result.status not in {"input-gap", "assertion-gap"} or not edit.old_op:
-        return None
+        return []
     parts = list(PurePosixPath(edit.path).with_suffix("").parts)
     if parts[0] == "src":
         parts.pop(0)
     if parts and parts[-1] == "__init__":
         parts.pop()
     if not parts or not all(p.isidentifier() for p in parts):
-        return None
+        return []
     module = ".".join(parts)
     tree = ast.parse(load_source(root / edit.path, root).text)
+    candidates: list[dict] = []
     for function in tree.body:
         if not isinstance(function, ast.FunctionDef) or function.decorator_list:
             continue
-        body = function.body
-        if (
-            body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            body = body[1:]
-        if len(body) != 1 or not isinstance(body[0], ast.Return):
+        args = function.args
+        if args.kwonlyargs or args.vararg or args.kwarg:
             continue
-        comparison = body[0].value
-        if not isinstance(comparison, ast.Compare) or comparison.lineno != edit.line:
-            continue
-        if len(comparison.comparators) != 1:
+        named = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+        comparison = _matching_return_compare(function, edit.line, set(named))
+        if comparison is None or len(comparison.comparators) != 1:
             continue
         lhs = comparison.left
         rhs = comparison.comparators[0]
         if not (isinstance(lhs, ast.Name) or isinstance(rhs, ast.Name)):
             continue
-        args = function.args
-        if args.kwonlyargs or args.vararg or args.kwarg:
-            continue
-        observed = result.observed_operands
-        if observed:
-            left, right, _ = observed
-        elif edit.missing is not None:
-            if edit.rule == "comparison-threshold":
-                if numeric_literal(rhs) is not None:
-                    left, right = edit.missing, numeric_literal(rhs)
-                else:
-                    left, right = numeric_literal(lhs), edit.missing
-            else:
-                left, right = edit.missing, 0
-        else:
-            continue
-        parameters = {}
-        if isinstance(lhs, ast.Name):
-            parameters[lhs.id] = left
-        elif numeric_literal(lhs) != left and not (
-            isinstance(lhs, ast.Constant)
-            and type(lhs.value) is type(left)
-            and lhs.value == left
-        ):
-            continue
-        if isinstance(rhs, ast.Name):
-            if rhs.id in parameters and parameters[rhs.id] != right:
+        for left, right in _candidate_operand_pairs(result, lhs, rhs, observation):
+            parameters = {}
+            if isinstance(lhs, ast.Name):
+                parameters[lhs.id] = left
+            elif numeric_literal(lhs) != left and not (
+                isinstance(lhs, ast.Constant)
+                and type(lhs.value) is type(left)
+                and lhs.value == left
+            ):
                 continue
-            parameters[rhs.id] = right
-        elif numeric_literal(rhs) != right and not (
-            isinstance(rhs, ast.Constant)
-            and type(rhs.value) is type(right)
-            and rhs.value == right
-        ):
-            continue
-        named = [arg.arg for arg in (*args.posonlyargs, *args.args)]
-        if set(named) != set(parameters) or None in parameters.values():
-            continue
-        expected = OPERATORS[edit.old_op](left, right)
-        if isinstance(rhs, ast.Name) and not isinstance(lhs, ast.Name):
-            boundary = edit.threshold if edit.threshold is not None else left
-            if edit.shift:
-                boundary += edit.shift
-            mutated = OPERATORS[edit.new_op](boundary, right)
-        else:
-            boundary = edit.threshold if edit.threshold is not None else right
-            if edit.shift:
-                boundary += edit.shift
-            mutated = OPERATORS[edit.new_op](left, boundary)
-        if expected == mutated:
-            continue
-        values = ", ".join(literal(parameters[name]) for name in named)
-        return {
-            "status": "candidate",
-            "import": f"from {module} import {function.name}",
-            "assertion": f"assert {function.name}({values}) is {expected}",
-            "original": expected,
-            "mutant": mutated,
-        }
-    return None
+            if isinstance(rhs, ast.Name):
+                if rhs.id in parameters and parameters[rhs.id] != right:
+                    continue
+                parameters[rhs.id] = right
+            elif numeric_literal(rhs) != right and not (
+                isinstance(rhs, ast.Constant)
+                and type(rhs.value) is type(right)
+                and rhs.value == right
+            ):
+                continue
+            if set(named) != set(parameters) or None in parameters.values():
+                continue
+            expected = OPERATORS[edit.old_op](left, right)
+            if isinstance(rhs, ast.Name) and not isinstance(lhs, ast.Name):
+                boundary = edit.threshold if edit.threshold is not None else left
+                if edit.shift:
+                    boundary += edit.shift
+                mutated = OPERATORS[edit.new_op](boundary, right)
+            else:
+                boundary = edit.threshold if edit.threshold is not None else right
+                if edit.shift:
+                    boundary += edit.shift
+                mutated = OPERATORS[edit.new_op](left, boundary)
+            if expected == mutated:
+                continue
+            values = ", ".join(literal(parameters[name]) for name in named)
+            candidates.append(
+                {
+                    "status": "candidate",
+                    "import": f"from {module} import {function.name}",
+                    "assertion": f"assert {function.name}({values}) is {expected}",
+                    "original": expected,
+                    "mutant": mutated,
+                }
+            )
+    return candidates
+
+
+def suggestion(root, result, observation=None):
+    items = suggestions(root, result, observation)
+    return items[0] if items else None
 
 
 def verify(runner, result, witness):
@@ -137,7 +227,11 @@ def verify(runner, result, witness):
         or len(original.started) != 1
         or original.called_outcome(original.started[0]) != "passed"
     ):
-        return {**witness, "status": "unverified"}
+        summary = _first_failure_summary(original)
+        out = {**witness, "status": "unverified"}
+        if summary:
+            out["detail"] = f"original raised/failed: {summary}"
+        return out
     mutant = runner.execute(
         "physical", edit=result.edit, extra_file=extra, args=arguments
     )
@@ -155,7 +249,11 @@ def verify(runner, result, witness):
         or not mutant.failure_after_activation
         or f"AssertionError: {marker}" not in mutant.detail
     ):
-        return {**witness, "status": "unverified"}
+        out = {**witness, "status": "unverified"}
+        summary = _first_failure_summary(mutant)
+        if summary:
+            out["detail"] = f"mutant did not fail at witness assertion: {summary}"
+        return out
     return {**witness, "status": "verified"}
 
 

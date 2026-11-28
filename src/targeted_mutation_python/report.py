@@ -182,7 +182,7 @@ def sarif(report, root):
     }
 
 
-def render(report, format, root, show_unreached=False):
+def render(report, format, root, show_unreached=False, show_selected=False):
     if format == "json":
         payload = {
             "schema": 1,
@@ -192,20 +192,23 @@ def render(report, format, root, show_unreached=False):
         }
         if report.auto_excluded:
             payload["snapshot_excluded"] = list(report.auto_excluded)
+        if report.empty_reason:
+            payload["empty_reason"] = report.empty_reason
         return json.dumps(payload, indent=2)
     if format == "jsonl":
         lines = [
             {"schema": 1, "type": "result", **record(result)}
             for result in report.results
         ]
-        lines.append(
-            {
-                "schema": 1,
-                "type": "summary",
-                "exit_code": report.exit_code,
-                "counts": counts(report),
-            }
-        )
+        summary_row = {
+            "schema": 1,
+            "type": "summary",
+            "exit_code": report.exit_code,
+            "counts": counts(report),
+        }
+        if report.empty_reason:
+            summary_row["empty_reason"] = report.empty_reason
+        lines.append(summary_row)
         return "\n".join(json.dumps(row) for row in lines)
     if format == "sarif":
         return json.dumps(sarif(report, root), indent=2)
@@ -216,10 +219,11 @@ def render(report, format, root, show_unreached=False):
             | INCOMPLETE
             | {"listed"}
             | ({"unreached"} if show_unreached else set())
+            | ({"killed", "unreached"} if show_selected else set())
         )
         if result.status not in shown:
             continue
-        if result.suppression and result.status not in INCOMPLETE:
+        if result.suppression and result.status not in INCOMPLETE and not show_selected:
             continue
         edit = result.edit
         label = result.status.upper().replace("-", " ")
@@ -241,11 +245,14 @@ def render(report, format, root, show_unreached=False):
         if result.test:
             lines.append(f"  observed in {clean(result.test)}")
         if result.witness:
-            lines.append(
-                f"  [{result.witness['status']}] {clean(result.witness['assertion'])}"
-            )
+            witness_line = f"  [{result.witness['status']}] {clean(result.witness['assertion'])}"
+            if result.witness.get("detail") and result.witness["status"] == "unverified":
+                witness_line += f" ({clean(result.witness['detail'])})"
+            lines.append(witness_line)
         if result.detail:
             lines.append(f"  {clean(result.detail)}")
+    if report.empty_reason:
+        lines.append(f"skipped: {clean(report.empty_reason)}")
     summary = counts(report)
     lines.append(
         f"{report.sites} sites, {report.tests} tests, {summary['killed']} killed, "

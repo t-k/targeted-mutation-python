@@ -50,6 +50,29 @@ FLIP = {
 }
 BOUNDARY = {"<": "<=", "<=": "<", ">": ">=", ">=": ">"}
 MIRROR = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
+KNOWN_RULES = frozenset(
+    {
+        "comparison-operator",
+        "comparison-threshold",
+        "comparison-margin",
+        "arithmetic-operator",
+        "augassign-operator",
+        "statement-delete",
+        "rounding-order",
+        "boolean-operator",
+        "boolean-operand",
+        "unary-operator",
+        "condition-constant",
+        "integer-step",
+        "float-step",
+        "boolean-literal",
+        "string-literal",
+        "return-value",
+        "call-substitution",
+        "git-revert",
+    }
+)
+KNOWN_RULE_FILTERS = KNOWN_RULES | frozenset({"string-literal:messages"})
 
 
 def _needs_hex_int(value: int) -> bool:

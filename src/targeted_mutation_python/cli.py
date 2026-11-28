@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 import json
 import math
 import os
@@ -15,6 +21,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from .campaign import GAPS, BaselineError, Campaign, Options
+from .discovery import KNOWN_RULE_FILTERS
 from .forkserver import supported as forkserver_supported
 from .report import clean, render
 from .scope import select
@@ -24,7 +31,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.2.0"
+        return "0.2.1"
 
 
 def analysis_parser():
@@ -138,6 +145,29 @@ def analysis_parser():
         "--write-baseline", type=Path, help="write finding IDs to a versioned JSON file"
     )
     parser.add_argument(
+        "--replace-baseline",
+        action="store_true",
+        help="replace the entire baseline file instead of preserving out-of-scope entries",
+    )
+    parser.add_argument(
+        "--fail-on-empty",
+        action="store_true",
+        help="exit with code 1 when no sites, candidates, or reached mutations are evaluated",
+    )
+    parser.add_argument(
+        "--trace-subprocesses",
+        action="store_true",
+        help="inject a temporary sitecustomize hook to observe mutation activation inside Python subprocesses",
+    )
+    parser.add_argument(
+        "--id",
+        dest="only_ids",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="evaluate only the specified mutation ID(s) (repeatable)",
+    )
+    parser.add_argument(
         "--checkpoint", type=Path, help="resume an identical incomplete campaign"
     )
     parser.add_argument(
@@ -203,6 +233,8 @@ def apply_project_config(
             "checkpoint_reset_on_mismatch",
             ("--checkpoint-reset-on-mismatch",),
         ),
+        "fail_on_empty": ("fail_on_empty", ("--fail-on-empty",)),
+        "trace_subprocesses": ("trace_subprocesses", ("--trace-subprocesses",)),
     }
     for key, (attr, flags) in bool_map.items():
         if key in config and not cli_has(*flags):
@@ -296,7 +328,35 @@ def atomic_text(path, text):
             temporary.unlink(missing_ok=True)
 
 
-def load_baseline(path: Path) -> dict[str, str]:
+def validate_rule_filters(rules: list[str] | tuple[str, ...]) -> None:
+    for rule in rules:
+        if rule in KNOWN_RULE_FILTERS:
+            continue
+        suggestion = difflib.get_close_matches(
+            rule, sorted(KNOWN_RULE_FILTERS), n=1, cutoff=0.6
+        )
+        if suggestion:
+            raise ValueError(
+                f"Unknown rule {rule!r}. Did you mean {suggestion[0]!r}?"
+            )
+        raise ValueError(
+            f"Unknown rule {rule!r}. Valid rules: {', '.join(sorted(KNOWN_RULE_FILTERS))}"
+        )
+
+
+def validate_test_selectors(root: Path, selectors: tuple[str, ...]) -> None:
+    for token in selectors:
+        if not token or token.startswith("-"):
+            continue
+        file_part = token.split("::", 1)[0]
+        if file_part:
+            candidate = Path(file_part)
+            resolved = candidate if candidate.is_absolute() else (root / candidate)
+            if not resolved.exists():
+                raise ValueError(f"test path does not exist: {file_part}")
+
+
+def load_baseline_entries(path: Path) -> dict[str, dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
@@ -305,10 +365,12 @@ def load_baseline(path: Path) -> dict[str, str]:
         or not isinstance(data.get("findings"), list)
     ):
         raise ValueError(f"invalid baseline file: {path}")
-    entries: dict[str, str] = {}
+    entries: dict[str, dict] = {}
     for item in data["findings"]:
         if isinstance(item, str):
-            entries.setdefault(item, "")
+            if not item:
+                raise ValueError(f"invalid baseline file: {path}")
+            entries.setdefault(item, {"id": item, "reason": ""})
         elif isinstance(item, dict):
             finding_id = item.get("id")
             reason = item.get("reason", "")
@@ -319,11 +381,28 @@ def load_baseline(path: Path) -> dict[str, str]:
             ):
                 raise ValueError(f"invalid baseline file: {path}")
             cleaned = reason.strip()
-            if cleaned or finding_id not in entries:
-                entries[finding_id] = cleaned
+            existing = entries.get(finding_id)
+            if existing is None:
+                entry = dict(item)
+                entry["id"] = finding_id
+                entry["reason"] = cleaned
+                entries[finding_id] = entry
+            else:
+                if cleaned:
+                    existing["reason"] = cleaned
+                for key, val in item.items():
+                    if key not in existing:
+                        existing[key] = val
         else:
             raise ValueError(f"invalid baseline file: {path}")
     return entries
+
+
+def load_baseline(path: Path) -> dict[str, str]:
+    return {
+        fid: entry.get("reason", "")
+        for fid, entry in load_baseline_entries(path).items()
+    }
 
 
 def baseline_ids(path):
@@ -359,14 +438,28 @@ def run_analyze(arguments):
         parser.error("--kill-grace must be between 0 and 86400 seconds")
     if options.undo_changes and not options.since:
         parser.error("--undo-changes requires --since")
+    if options.replace_baseline and not options.write_baseline:
+        parser.error("--replace-baseline requires --write-baseline")
     if options.list and (options.checkpoint or options.write_baseline):
         parser.error("--list cannot write a checkpoint or baseline")
+    try:
+        validate_rule_filters(options.exclude_rule)
+    except ValueError as error:
+        parser.error(str(error))
     try:
         index, count = map(int, options.shard.split("/"))
         if not 0 <= index < count:
             raise ValueError
     except ValueError:
         parser.error("--shard must use INDEX/COUNT with 0 <= INDEX < COUNT")
+    lock_files = (
+        (
+            options.write_baseline.resolve().parent
+            / f".{options.write_baseline.resolve().name}.lock",
+        )
+        if options.write_baseline
+        else ()
+    )
     paths = tuple(
         path.resolve()
         for path in (
@@ -377,7 +470,7 @@ def run_analyze(arguments):
             options.baseline_log,
         )
         if path
-    )
+    ) + lock_files
     writable = [
         path.resolve()
         for path in (
@@ -399,6 +492,9 @@ def run_analyze(arguments):
     ):
         parser.error("report, baseline, baseline-log and checkpoint paths must be distinct")
     root = options.root.resolve()
+    test_args = (*options.test, *pytest_args)
+    if not options.list:
+        validate_test_selectors(root, tuple(options.test))
     selection = select(
         root, options.paths, options.lines, options.since, tuple(options.exclude)
     )
@@ -422,9 +518,10 @@ def run_analyze(arguments):
             deterministic=options.deterministic,
             verify_survivors=options.verify_survivors,
             audit=options.audit,
-            test_args=(*options.test, *pytest_args),
+            test_args=test_args,
             shard=(index, count),
             excluded_rules=tuple(options.exclude_rule),
+            only_ids=tuple(options.only_ids),
             checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
             checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
             output_files=paths,
@@ -437,6 +534,7 @@ def run_analyze(arguments):
             undo_changes=options.undo_changes,
             check_weakened=not options.no_weakened_tests,
             verify_witnesses=options.verify_witnesses,
+            trace_subprocesses=options.trace_subprocesses,
             runner=options.runner,
             quiet=options.quiet,
         ),
@@ -483,6 +581,11 @@ def run_analyze(arguments):
             f"targeted-mutation-python: checkpoint identity changed; reset {clean(str(options.checkpoint))}",
             file=sys.stderr,
         )
+    if report.list_note and not options.quiet:
+        print(
+            f"targeted-mutation-python: {clean(report.list_note)}",
+            file=sys.stderr,
+        )
     if previous:
         report.results = [
             replace(
@@ -498,34 +601,103 @@ def run_analyze(arguments):
             else result
             for result in report.results
         ]
-    if options.write_baseline and report.exit_code != 3:
-        existing_reasons = dict(previous)
-        if options.write_baseline.exists():
-            for fid, reason in load_baseline(options.write_baseline).items():
-                if reason:
-                    existing_reasons[fid] = reason
-        by_id: dict[str, dict] = {}
-        for result in report.results:
-            if result.status in GAPS and not result.edit.ignore:
-                edit = result.edit
-                by_id.setdefault(
-                    edit.id,
-                    {
-                        "id": edit.id,
-                        "path": edit.path,
-                        "line": edit.line,
-                        "rule": edit.rule,
-                        "expression": edit.expression,
-                        "mutation": edit.replacement,
-                        "reason": existing_reasons.get(edit.id, ""),
-                    },
+    if options.fail_on_empty and not options.list and report.exit_code == 0:
+        evaluated = any(r.status in GAPS | {"killed"} for r in report.results)
+        if not report.results or not evaluated:
+            reason = (
+                report.empty_reason
+                or (
+                    "no mutations were reached by the selected tests"
+                    if report.results
+                    else "no candidates matched the selected scope"
                 )
-        findings = [by_id[fid] for fid in sorted(by_id)]
-        atomic_text(
-            options.write_baseline,
-            json.dumps({"schema": 2, "findings": findings}, indent=2) + "\n",
-        )
-    content = render(report, options.format, root, options.show_unreached)
+            )
+            report.empty_reason = reason
+            report.exit_code_override = 1
+            if not options.quiet:
+                print(
+                    f"targeted-mutation-python: --fail-on-empty triggered: {clean(reason)}",
+                    file=sys.stderr,
+                )
+    if options.write_baseline and report.exit_code not in {1, 3}:
+        baseline_dest = options.write_baseline
+        baseline_dest.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = baseline_dest.parent / f".{baseline_dest.name}.lock"
+        with lock_path.open("a+b") as lock_handle:
+            if fcntl is not None:
+                fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            try:
+                existing_entries: dict[str, dict] = {}
+                if baseline_dest.exists():
+                    existing_entries = load_baseline_entries(baseline_dest)
+                existing_reasons = dict(previous)
+                for fid, entry in existing_entries.items():
+                    if entry.get("reason"):
+                        existing_reasons[fid] = entry["reason"]
+                evaluated_results = [
+                    r for r in report.results if r.status in GAPS | {"killed"}
+                ]
+                if (
+                    not evaluated_results
+                    and existing_entries
+                    and not options.replace_baseline
+                ):
+                    if not options.quiet:
+                        print(
+                            f"targeted-mutation-python: preserved existing baseline "
+                            f"{clean(str(baseline_dest))} ({len(existing_entries)} findings) "
+                            "because no candidates were evaluated (pass --replace-baseline to overwrite)",
+                            file=sys.stderr,
+                        )
+                else:
+                    evaluated_ids = {result.edit.id for result in evaluated_results}
+                    by_id: dict[str, dict] = {}
+                    if not options.replace_baseline:
+                        for fid, entry in existing_entries.items():
+                            if fid not in evaluated_ids:
+                                by_id[fid] = dict(entry)
+                    for result in report.results:
+                        if result.status in GAPS and not result.edit.ignore:
+                            edit = result.edit
+                            by_id.setdefault(
+                                edit.id,
+                                {
+                                    "id": edit.id,
+                                    "path": edit.path,
+                                    "line": edit.line,
+                                    "rule": edit.rule,
+                                    "expression": edit.expression,
+                                    "mutation": edit.replacement,
+                                    "reason": existing_reasons.get(edit.id, ""),
+                                },
+                            )
+                    findings = [by_id[fid] for fid in sorted(by_id)]
+                    removed = sum(1 for fid in existing_entries if fid not in by_id)
+                    preserved = sum(
+                        1
+                        for fid in existing_entries
+                        if fid in by_id and fid not in evaluated_ids
+                    )
+                    atomic_text(
+                        baseline_dest,
+                        json.dumps({"schema": 2, "findings": findings}, indent=2) + "\n",
+                    )
+                    if not options.quiet and (removed or preserved):
+                        print(
+                            f"targeted-mutation-python: wrote {clean(str(baseline_dest))} "
+                            f"({len(findings)} findings, {removed} removed, {preserved} preserved)",
+                            file=sys.stderr,
+                        )
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_handle, fcntl.LOCK_UN)
+    content = render(
+        report,
+        options.format,
+        root,
+        options.show_unreached,
+        show_selected=bool(options.only_ids),
+    )
     if options.output:
         atomic_text(options.output, content + "\n")
     else:

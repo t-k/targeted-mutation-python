@@ -1612,9 +1612,14 @@ def remap_paths(root, original):
 
 
 def main():
+    os.environ.pop("TMT_IN_WORKER", None)
     startup_hooks = bool({"sitecustomize", "usercustomize"} & sys.modules.keys())
     request_path, response_path = map(Path, sys.argv[1:])
     request = json.loads(request_path.read_text())
+    subproc_hits_raw = request.get("subproc_hits")
+    subproc_hits_path = Path(subproc_hits_raw) if subproc_hits_raw else None
+    if subproc_hits_path is not None:
+        startup_hooks = False
     root = Path.cwd()
     remap_paths(root, Path(request["original"]))
     taps = Taps()
@@ -1705,6 +1710,36 @@ def main():
             root, request["coverage_paths"], taps
         )
 
+    def _ingest_subproc_hits():
+        if subproc_hits_path is None or not subproc_hits_path.exists():
+            return
+        try:
+            lines = subproc_hits_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        with taps.lock:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                taps.active = True
+                scope = entry.get("scope")
+                if (
+                    isinstance(scope, list)
+                    and len(scope) == 2
+                    and isinstance(scope[0], str)
+                    and isinstance(scope[1], str)
+                ):
+                    taps.activated_scopes.add((scope[0], scope[1]))
+                node = entry.get("test")
+                if isinstance(node, str) and node:
+                    taps.activated_tests.add((node, "call"))
+                elif scope is None:
+                    taps.activated_globally = True
+
     class Plugin:
         def __init__(self):
             self.collected = ()
@@ -1738,6 +1773,7 @@ def main():
         def pytest_fixture_setup(self, fixturedef, request):
             scope = fixturedef.scope
             previous = taps.active_fixture_scope
+            prev_env_scope = os.environ.get("TMT_SUBPROC_SCOPE")
             if scope != "function":
                 nodeid = getattr(request.node, "nodeid", "")
                 if scope == "package":
@@ -1745,10 +1781,17 @@ def main():
                 else:
                     scope_id = nodeid
                 taps.active_fixture_scope = (scope, scope_id)
+                if subproc_hits_path is not None:
+                    os.environ["TMT_SUBPROC_SCOPE"] = json.dumps([scope, scope_id])
             try:
                 return (yield)
             finally:
                 taps.active_fixture_scope = previous
+                if subproc_hits_path is not None:
+                    if prev_env_scope is None:
+                        os.environ.pop("TMT_SUBPROC_SCOPE", None)
+                    else:
+                        os.environ["TMT_SUBPROC_SCOPE"] = prev_env_scope
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_protocol(self, item, nextitem):
@@ -1760,9 +1803,13 @@ def main():
                 self.tracing_lost = True
             token = taps.context.set(item.nodeid)
             taps.current_test = item.nodeid
+            if subproc_hits_path is not None:
+                os.environ["TMT_SUBPROC_TEST"] = item.nodeid
             try:
                 return (yield)
             finally:
+                if subproc_hits_path is not None:
+                    os.environ.pop("TMT_SUBPROC_TEST", None)
                 taps.current_test = None
                 taps.context.reset(token)
 
@@ -1793,14 +1840,17 @@ def main():
         def pytest_runtest_logreport(self, report):
             self.outcomes.append([report.nodeid, report.when, report.outcome])
             self._record_failure(report, "call")
-            if report.failed and taps.is_activated_for(report.nodeid):
-                self.failure_after_activation = True
+            if report.failed:
+                _ingest_subproc_hits()
+                if taps.is_activated_for(report.nodeid):
+                    self.failure_after_activation = True
 
     plugin = Plugin()
     coverage = {}
     try:
         status = pytest.main(["-q", *request["args"]], plugins=[plugin])
     finally:
+        _ingest_subproc_hits()
         if monitor_cleanup is not None:
             monitor_cleanup()
         if coverage_export is not None:

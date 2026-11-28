@@ -155,11 +155,25 @@ def select(
         if not 1 <= first <= last:
             raise ValueError(f"invalid line range: {selector!r}")
         target = (root / name).resolve()
+        rel = target.relative_to(root).as_posix()
         if not target.is_file():
             raise ValueError(f"no such source file: {name}")
-        requested.setdefault(target.relative_to(root).as_posix(), []).append(
-            (first, last)
+        normalized = (
+            target.read_bytes()
+            .decode("utf-8", errors="replace")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
         )
+        line_count = (
+            0
+            if not normalized
+            else len(normalized.split("\n")) - (1 if normalized.endswith("\n") else 0)
+        )
+        if line_count == 0 or first > line_count or last > line_count:
+            raise ValueError(
+                f"line range {selector!r} exceeds {name} ({line_count} lines)"
+            )
+        requested.setdefault(rel, []).append((first, last))
     paths = set()
     default = ["src"] if (root / "src").is_dir() else ["."]
     for entry in entries or list(requested) or default:

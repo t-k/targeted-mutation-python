@@ -45,7 +45,13 @@ python -m pip install targeted-mutation
 
 ### 1. Find a missing boundary input (`INPUT GAP`)
 
-Create a small project with `src/shipping.py` and `test_shipping.py`:
+Create a small project with `pyproject.toml`, `src/shipping.py`, and `test_shipping.py`:
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+```
 
 ```python
 # src/shipping.py
@@ -68,7 +74,11 @@ def test_discount():
     assert discount(200, 15) == 30
 ```
 
-Run `tmtpy analyze --deterministic --verify-witnesses`:
+First verify that ordinary pytest passes, then run `tmtpy analyze --deterministic --verify-witnesses`:
+
+```sh
+python -m pytest -q
+```
 
 ```text
 $ tmtpy analyze --deterministic --verify-witnesses
@@ -249,8 +259,10 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--mutators <PROFILE>` | `targeted` | Select `targeted`, `conventional`, `full`, or `source-only` |
 | `--full` / `--source-only` / `--conventional` | — | Shorthand flags for `--mutators` (mutually exclusive) |
-| `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; see rule catalogue above; also accepts `string-literal:messages` to skip `str`/`bytes` literals inside `raise`, `assert` messages, `warnings.warn`, and logger calls) |
+| `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; validated against known rules at startup; also accepts `string-literal:messages` to skip `str`/`bytes` literals inside `raise`, `assert` messages, `warnings.warn`, and logger calls) |
+| `--id <ID>` | — | Evaluate only the specified mutation ID(s) (repeatable; useful for re-checking a single finding from JSON output) |
 | `--list` | `false` | List static mutation candidates without running pytest (observation-synthesized thresholds/margins require a live run) |
+| `--fail-on-empty` | `false` | Exit with code `1` when no sites, candidates, or reached mutations are evaluated (recommended for strict CI gates) |
 
 #### Execution, Determinism & Verification
 
@@ -265,6 +277,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |
 | `--audit` | `false` | Re-run pruned and overlay verdicts against independent physical source edits and report mismatches as `audit-disagreement` |
 | `--verify-witnesses`, `--suggest-assertions` | `false` | Verify synthesized pytest assertions against both the original snapshot and physical source mutants |
+| `--trace-subprocesses` | `false` | Inject a temporary `sitecustomize.py` hook on `PYTHONPATH` during physical replays to observe mutation activation inside Python child subprocesses |
 
 #### Output, Baselines, Sharding & Checkpoints
 
@@ -275,9 +288,10 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--baseline-log <FILE>` | — | Atomically write the full baseline pytest log to `<FILE>` (useful when many tests fail and stderr output is truncated) |
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
 | `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` (accepts both legacy string IDs and structured entries with optional `"reason"`) |
-| `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3` |
+| `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3`. Preserves existing non-empty baselines when 0 candidates are evaluated and merges out-of-scope entries during partial runs unless `--replace-baseline` is passed |
+| `--replace-baseline` | `false` | Replace the entire `--write-baseline` file instead of preserving out-of-scope entries or guarding empty runs |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
-| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan |
+| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan (reusable across `-j/--jobs` changes) |
 | `--checkpoint-reset-on-mismatch` | `false` | Warn and reset `--checkpoint` instead of exiting with code `1` when its campaign identity no longer matches |
 | `-q, --quiet` | `false` | Suppress progress updates and advisory warnings on `stderr` |
 | `--no-config` | `false` | Ignore `[tool.tmt]` defaults in `pyproject.toml` |
@@ -324,7 +338,7 @@ flowchart LR
 
 - **Determinism contract:** `--deterministic` assumes repeatable test collection, execution order, operand values, and side effects. Nondeterministic suites should stick to the default physical mode or pair `--deterministic` with `--verify-survivors` / `--audit`.
 - **Serial pytest inside workers:** Run pytest in its standard serial mode inside each trial (do not pass `pytest-xdist` `-n` flags); scale horizontally with `tmtpy analyze -j <N>` or `tmtpy analyze --shard <INDEX/COUNT>`.
-- **Tracing & loader boundaries:** Child subprocesses, C extensions, custom import loaders, or pytest plugins that replace `sys.settrace` (such as coverage tracers) can prevent activation or observation tracking; detected subprocess spawns and observed-file loader bypasses disable pruning, while lost trace hooks surface as incomplete evidence (exit `3`).
+- **Tracing & loader boundaries:** Child subprocesses, C extensions, custom import loaders, or pytest plugins that replace `sys.settrace` (such as coverage tracers) can prevent activation or observation tracking; detected subprocess spawns and observed-file loader bypasses disable pruning, while lost trace hooks surface as incomplete evidence (exit `3`). For tests that exercise Python CLIs via `subprocess`, pass `--trace-subprocesses` to observe mutation activation inside Python child processes.
 - **Witness synthesis scope:** Concrete `[verified]` assertions cover both direct comparison-returning functions (for `INPUT GAP` and `ASSERTION GAP`) and in-place assertion strengthening for bare calls in existing tests (including class methods, multi-line functions, and `SOURCE SURVIVOR` gaps). Reported distinguishing operands are algebraic comparison witnesses that may still be constrained by higher-level callers.
 - **External side effects:** Relative file writes stay inside each disposable trial copy, whereas tests writing to hardcoded absolute paths or external network services carry the same side effects as running `pytest` directly.
 
