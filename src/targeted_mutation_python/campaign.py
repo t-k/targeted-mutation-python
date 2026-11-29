@@ -1478,7 +1478,8 @@ class Campaign:
         extra_observations: dict[str, object] | None = None,
         chain_hits: dict[str, tuple[int, bool]] | None = None,
     ):
-        if runner.failed_trial_hook_error is not None:
+        hook_error = getattr(runner, "failed_trial_hook_error", None)
+        if hook_error is not None:
             return (
                 Result(
                     edit,
@@ -1486,7 +1487,7 @@ class Campaign:
                     "source-replay",
                     detail=(
                         "aborted after --after-failed-trial hook failed: "
-                        f"{runner.failed_trial_hook_error}"
+                        f"{hook_error}"
                     ),
                     suppression=edit.ignore,
                 ),
