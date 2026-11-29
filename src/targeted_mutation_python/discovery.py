@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
 import io
 import re
 import tokenize
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .model import (
@@ -257,6 +258,53 @@ def load_source(path: Path, root: Path) -> Source:
 
 
 @dataclass(frozen=True)
+class IgnoreRuleSpec:
+    rule: str
+    mutation: str | None = None
+    column: int | None = None
+
+    def matches(
+        self,
+        rule: str,
+        replacement: str,
+        column: int,
+        *,
+        new_op: str | None = None,
+        dropped_term: str | None = None,
+    ) -> bool:
+        if self.rule != rule:
+            return False
+        if self.column is not None and self.column != column:
+            return False
+        if self.mutation is not None:
+            target = self.mutation
+            stripped = (
+                replacement[1:-1]
+                if replacement.startswith("(") and replacement.endswith(")")
+                else replacement
+            )
+            candidates = {replacement, stripped, replacement.strip()}
+            if new_op:
+                candidates.add(new_op)
+            if dropped_term:
+                candidates.add(dropped_term)
+            if target not in candidates:
+                return False
+        return True
+
+
+@dataclass(frozen=True)
+class IgnoreDirective:
+    source_line: int
+    target_line: int
+    specs: tuple[IgnoreRuleSpec, ...] | None
+    reason: str
+    raw_rules: str | None = None
+    unknown_rules: tuple[str, ...] = ()
+    invalid_specs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Site:
     id: str
     source: Source
@@ -281,6 +329,7 @@ class Site:
     compare_literal_ctx: tuple | None = None
     compare_arith_ctx: tuple | None = None
     ignore_rules: tuple[tuple[tuple[str, ...] | None, str], ...] = ()
+    ignore_directives: tuple[IgnoreDirective, ...] = ()
     message_literal: bool = False
 
     @property
@@ -293,8 +342,77 @@ class Site:
                 return reason
         return self.ignore
 
-    def edit(self, rule: str, replacement: str, **fields) -> Edit:
+    def match_ignore_directive(
+        self,
+        rule: str,
+        replacement: str,
+        *,
+        new_op: str | None = None,
+        dropped_term: str | None = None,
+        term_lines: tuple[int, int] | None = None,
+    ) -> IgnoreDirective | None:
+        if self.ignore_directives:
+            for directive in reversed(self.ignore_directives):
+                if directive.specs is None:
+                    return directive
+                if (
+                    rule == "boolean-operand"
+                    and term_lines is not None
+                    and self.end_line > self.line
+                    and directive.target_line > self.line
+                ):
+                    if not (term_lines[0] <= directive.target_line <= term_lines[1]):
+                        continue
+                if any(
+                    spec.matches(
+                        rule,
+                        replacement,
+                        self.column,
+                        new_op=new_op,
+                        dropped_term=dropped_term,
+                    )
+                    for spec in directive.specs
+                ):
+                    return directive
+            return None
+        return None
+
+    def ignore_for_edit(
+        self,
+        rule: str,
+        replacement: str,
+        *,
+        new_op: str | None = None,
+        dropped_term: str | None = None,
+        term_lines: tuple[int, int] | None = None,
+    ) -> str | None:
+        if self.ignore_directives:
+            matched = self.match_ignore_directive(
+                rule,
+                replacement,
+                new_op=new_op,
+                dropped_term=dropped_term,
+                term_lines=term_lines,
+            )
+            return matched.reason if matched is not None else None
+        return self.ignore_for(rule)
+
+    def edit(
+        self,
+        rule: str,
+        replacement: str,
+        *,
+        dropped_term: str | None = None,
+        term_lines: tuple[int, int] | None = None,
+        op_hint: str | None = None,
+        **fields,
+    ) -> Edit:
         fields.setdefault("is_expression", self.is_expression)
+        new_op = fields.get("new_op") or op_hint
+        if new_op is None and fields.get("obs_kind") == "chain-op":
+            payload = fields.get("obs_payload")
+            if isinstance(payload, tuple) and len(payload) >= 3:
+                new_op = payload[2]
         return Edit(
             stable_id(self.id, rule, replacement),
             self.source.path,
@@ -307,7 +425,13 @@ class Site:
             self.expression,
             replacement,
             rule,
-            ignore=self.ignore_for(rule),
+            ignore=self.ignore_for_edit(
+                rule,
+                replacement,
+                new_op=new_op,
+                dropped_term=dropped_term,
+                term_lines=term_lines,
+            ),
             **fields,
         )
 
@@ -389,6 +513,100 @@ def _collect_message_imports(
     )
 
 
+def _parse_ignore_spec(raw: str) -> tuple[IgnoreRuleSpec | None, str | None, str | None]:
+    """Parse one item inside `# tmt:ignore[...]`.
+
+    Supports `rule`, `rule@col`, `rule:mutation`, and `rule@col:mutation`.
+    Returns `(spec, unknown_rule, invalid_spec)`.
+    """
+    part = raw.strip()
+    if not part:
+        return None, None, None
+    mutation: str | None = None
+    if ":" in part:
+        rule_part, mut_part = part.split(":", 1)
+        rule_part = rule_part.strip()
+        mutation = mut_part.strip()
+        if not rule_part or not mutation:
+            return None, None, part
+    else:
+        rule_part = part
+    column: int | None = None
+    if "@" in rule_part:
+        rule_name, col_str = rule_part.split("@", 1)
+        rule_name = rule_name.strip()
+        col_str = col_str.strip()
+        if not rule_name or not col_str.isascii() or not col_str.isdigit():
+            return None, None, part
+        try:
+            col_val = int(col_str)
+        except ValueError:
+            return None, None, part
+        if col_val < 1:
+            return None, None, part
+        column = col_val
+    else:
+        rule_name = rule_part
+    if not rule_name:
+        return None, None, part
+    unknown = rule_name if rule_name not in KNOWN_RULES else None
+    return IgnoreRuleSpec(rule_name, mutation=mutation, column=column), unknown, None
+
+
+def suppressions_detailed(
+    source: Source,
+) -> tuple[dict[int, list[IgnoreDirective]], list[IgnoreDirective]]:
+    by_line: dict[int, list[IgnoreDirective]] = {}
+    all_directives: list[IgnoreDirective] = []
+    for token in tokenize.generate_tokens(io.StringIO(source.text).readline):
+        if token.type != tokenize.COMMENT or not (
+            match := SUPPRESSION.fullmatch(token.string)
+        ):
+            continue
+        source_line, column = token.start
+        target_line = source_line
+        if not source.lines[target_line - 1][:column].strip():
+            while target_line < len(source.lines) and source.lines[
+                target_line
+            ].lstrip().startswith("#"):
+                target_line += 1
+            target_line += 1
+        default_reason = "pragma: no mutate" if match[3] else "inline directive"
+        reason = (match[4] or default_reason).strip()
+        raw_rules = match[2]
+        specs: tuple[IgnoreRuleSpec, ...] | None = None
+        unknown_rules: list[str] = []
+        invalid_specs: list[str] = []
+        if raw_rules is not None:
+            parsed: list[IgnoreRuleSpec] = []
+            parts = [part.strip() for part in raw_rules.split(",") if part.strip()]
+            if not parts:
+                invalid_specs.append("[]")
+            else:
+                for part in parts:
+                    spec, unknown, invalid = _parse_ignore_spec(part)
+                    if invalid is not None:
+                        invalid_specs.append(invalid)
+                    elif spec is not None:
+                        parsed.append(spec)
+                        if unknown is not None:
+                            unknown_rules.append(unknown)
+            specs = tuple(parsed)
+        directive = IgnoreDirective(
+            source_line=source_line,
+            target_line=target_line,
+            specs=specs,
+            reason=reason,
+            raw_rules=raw_rules,
+            unknown_rules=tuple(unknown_rules),
+            invalid_specs=tuple(invalid_specs),
+        )
+        all_directives.append(directive)
+        if specs is None or specs:
+            by_line.setdefault(target_line, []).append(directive)
+    return by_line, all_directives
+
+
 def ignore_reason_for(
     ignored: dict[int, list[tuple[tuple[str, ...] | None, str]]],
     first_line: int,
@@ -403,32 +621,159 @@ def ignore_reason_for(
 
 
 def suppressions(source: Source) -> dict[int, list[tuple[tuple[str, ...] | None, str]]]:
+    by_line, _ = suppressions_detailed(source)
     ignored: dict[int, list[tuple[tuple[str, ...] | None, str]]] = {}
-    for token in tokenize.generate_tokens(io.StringIO(source.text).readline):
-        if token.type != tokenize.COMMENT or not (
-            match := SUPPRESSION.fullmatch(token.string)
+    for line, directives in by_line.items():
+        for directive in directives:
+            rules = (
+                None
+                if directive.specs is None
+                else tuple(spec.rule for spec in directive.specs)
+            )
+            ignored.setdefault(line, []).append((rules, directive.reason))
+    return ignored
+
+
+def match_directive_for_lines(
+    by_line: dict[int, list[IgnoreDirective]],
+    first_line: int,
+    last_line: int,
+    rule: str,
+    replacement: str,
+    column: int,
+) -> IgnoreDirective | None:
+    for line in range(first_line, last_line + 1):
+        for directive in reversed(by_line.get(line, ())):
+            if directive.specs is None:
+                return directive
+            if any(
+                spec.matches(rule, replacement, column)
+                for spec in directive.specs
+            ):
+                return directive
+    return None
+
+
+def collect_ignore_warnings(
+    source: Source,
+    sites: list[Site],
+    edits: list[Edit],
+    *,
+    include_line=None,
+) -> list[str]:
+    """Return advisory warnings for unknown rules, invalid syntax, or unused tmt:ignore directives."""
+    by_line, directives = suppressions_detailed(source)
+    if not directives:
+        return []
+    warnings: list[str] = []
+    # Match each directive against generated edits in this file.
+    sites_by_id = {site.id: site for site in sites}
+    matched_directives: set[tuple[int, int, str | None]] = set()
+    for edit in edits:
+        if edit.path != source.path or not edit.ignore:
+            continue
+        if edit.rule == "git-revert":
+            directive = match_directive_for_lines(
+                by_line,
+                edit.line,
+                edit.end_line,
+                edit.rule,
+                edit.replacement,
+                edit.column,
+            )
+            if directive is not None:
+                matched_directives.add(
+                    (directive.source_line, directive.target_line, directive.raw_rules)
+                )
+            continue
+        # Find matching site(s) covering this edit span.
+        site = sites_by_id.get(edit.site_id) if edit.site_id else None
+        candidate_sites = (
+            [site]
+            if site is not None
+            else [
+                s
+                for s in sites
+                if s.start == edit.start and s.end == edit.end
+            ]
+        )
+        for s in candidate_sites:
+            if edit.rule == "boolean-operand" and isinstance(s.node, ast.BoolOp):
+                for idx, term in enumerate(s.node.values):
+                    terms = s.node.values[:idx] + s.node.values[idx + 1 :]
+                    cand = (
+                        terms[0]
+                        if len(terms) == 1
+                        else ast.BoolOp(op=s.node.op, values=terms)
+                    )
+                    if f"({safe_unparse(cand)})" == edit.replacement:
+                        directive = s.match_ignore_directive(
+                            edit.rule,
+                            edit.replacement,
+                            dropped_term=safe_unparse(term),
+                            term_lines=(term.lineno, term.end_lineno),
+                        )
+                        if directive is not None:
+                            matched_directives.add(
+                                (
+                                    directive.source_line,
+                                    directive.target_line,
+                                    directive.raw_rules,
+                                )
+                            )
+                continue
+            op_hint = edit.new_op
+            if (
+                op_hint is None
+                and edit.rule == "comparison-operator"
+                and isinstance(s.node, ast.Compare)
+            ):
+                for idx in range(len(s.node.ops)):
+                    for op_name in COMPARE.values():
+                        if comparison_text(s.node, idx, op_name) == edit.replacement:
+                            op_hint = op_name
+                            break
+                    if op_hint is not None:
+                        break
+            directive = s.match_ignore_directive(
+                edit.rule,
+                edit.replacement,
+                new_op=op_hint,
+            )
+            if directive is not None:
+                matched_directives.add(
+                    (directive.source_line, directive.target_line, directive.raw_rules)
+                )
+    for directive in directives:
+        if include_line is not None and not include_line(
+            directive.source_line, directive.target_line
         ):
             continue
-        raw_rules = match[2]
-        rules: tuple[str, ...] | None = None
-        if raw_rules is not None:
-            parsed = tuple(
-                part.strip() for part in raw_rules.split(",") if part.strip()
+        for invalid in directive.invalid_specs:
+            warnings.append(
+                f"{source.path}:{directive.source_line}: invalid tmt:ignore specification {invalid!r}"
             )
-            if not parsed:
-                continue
-            rules = parsed
-        line, column = token.start
-        if not source.lines[line - 1][:column].strip():
-            while line < len(source.lines) and source.lines[line].lstrip().startswith(
-                "#"
-            ):
-                line += 1
-            line += 1
-        default_reason = "pragma: no mutate" if match[3] else "inline directive"
-        reason = (match[4] or default_reason).strip()
-        ignored.setdefault(line, []).append((rules, reason))
-    return ignored
+        for unknown in directive.unknown_rules:
+            suggestion = difflib.get_close_matches(
+                unknown, sorted(KNOWN_RULES), n=1, cutoff=0.6
+            )
+            hint = f" (did you mean {suggestion[0]!r}?)" if suggestion else ""
+            warnings.append(
+                f"{source.path}:{directive.source_line}: unknown rule {unknown!r} in tmt:ignore{hint}"
+            )
+        if directive.invalid_specs or directive.unknown_rules:
+            continue
+        key = (directive.source_line, directive.target_line, directive.raw_rules)
+        if key not in matched_directives:
+            if directive.raw_rules is not None:
+                warnings.append(
+                    f"{source.path}:{directive.source_line}: tmt:ignore[{directive.raw_rules}] matched no mutations"
+                )
+            else:
+                warnings.append(
+                    f"{source.path}:{directive.source_line}: tmt:ignore matched no mutations"
+                )
+    return warnings
 
 
 def _is_pure_const_container(node: ast.AST) -> bool:
@@ -490,7 +835,7 @@ def is_pure_condition_ast(node: ast.AST) -> bool:
 def discover(source: Source, profile: str) -> list[Site]:
     tree = ast.parse(source.text, filename=source.path)
     log_aliases, warning_aliases, warn_names = _collect_message_imports(tree)
-    ignored = suppressions(source)
+    ignored_directives, _ = suppressions_detailed(source)
     sites = []
     occurrences: Counter = Counter()
     observe_full = profile == "full"
@@ -676,16 +1021,39 @@ def discover(source: Source, profile: str) -> list[Site]:
             instance = occurrences[key]
             occurrences[key] += 1
             site_id = stable_id(source.path, *key, str(instance))
-            site_ignores = tuple(
+            ignore_start_line = node.lineno
+            if (
+                parent is not None
+                and getattr(parent, "lineno", None) is not None
+                and parent.lineno < node.lineno
+                and (
+                    (isinstance(parent, (ast.If, ast.While)) and parent.test is node)
+                    or (
+                        isinstance(parent, (ast.Return, ast.Assign, ast.AnnAssign))
+                        and parent.value is node
+                    )
+                )
+            ):
+                ignore_start_line = parent.lineno
+            site_directives = tuple(
                 entry
-                for i in range(node.lineno, node.end_lineno + 1)
-                for entry in ignored.get(i, ())
+                for i in range(ignore_start_line, node.end_lineno + 1)
+                for entry in ignored_directives.get(i, ())
+            )
+            site_ignores = tuple(
+                (
+                    None
+                    if d.specs is None
+                    else tuple(spec.rule for spec in d.specs),
+                    d.reason,
+                )
+                for d in site_directives
             )
             reason = next(
                 (
-                    entry_reason
-                    for rules, entry_reason in reversed(site_ignores)
-                    if rules is None
+                    d.reason
+                    for d in reversed(site_directives)
+                    if d.specs is None
                 ),
                 None,
             )
@@ -742,6 +1110,7 @@ def discover(source: Source, profile: str) -> list[Site]:
                     compare_literal_ctx=literal_ctx_by_node.get(id(node)),
                     compare_arith_ctx=arith_ctx_by_node.get(id(node)),
                     ignore_rules=site_ignores,
+                    ignore_directives=site_directives,
                     message_literal=is_msg_literal,
                 )
             )
@@ -882,6 +1251,7 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
                     site.edit(
                         "comparison-operator",
                         comparison_text(node, index, other),
+                        op_hint=other,
                         **fields,
                     )
                 )
@@ -891,7 +1261,11 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
         edits.extend(source_proposals(site))
     unique = {}
     for edit in edits:
-        unique.setdefault(edit.replacement, edit)
+        existing = unique.get(edit.replacement)
+        if existing is None:
+            unique[edit.replacement] = edit
+        elif existing.ignore is None and edit.ignore is not None:
+            unique[edit.replacement] = replace(existing, ignore=edit.ignore)
     return list(unique.values())
 
 
@@ -1037,6 +1411,7 @@ def source_proposals(site: Site) -> list[Edit]:
         )
         add("boolean-operator", ast.BoolOp(op=swap, values=node.values), **swap_fields)
         for index in range(len(node.values)):
+            dropped = node.values[index]
             terms = node.values[:index] + node.values[index + 1 :]
             drop_fields = (
                 {
@@ -1045,7 +1420,7 @@ def source_proposals(site: Site) -> list[Edit]:
                     "obs_payload": (
                         is_and,
                         index,
-                        is_pure_condition_ast(node.values[index]),
+                        is_pure_condition_ast(dropped),
                         site.in_bool_context,
                     ),
                 }
@@ -1055,6 +1430,8 @@ def source_proposals(site: Site) -> list[Edit]:
             add(
                 "boolean-operand",
                 terms[0] if len(terms) == 1 else ast.BoolOp(op=node.op, values=terms),
+                dropped_term=safe_unparse(dropped),
+                term_lines=(dropped.lineno, dropped.end_lineno),
                 **drop_fields,
             )
     elif isinstance(node, ast.UnaryOp):

@@ -1,0 +1,12 @@
+IgnoreSpec	Outcome	BaselineTimeout	ConfigKeys	Format
+none	survived	default	valid	text
+none	survived	exceeded	valid	json
+none	timeout_graceful	default	valid	json
+none	timeout_forced	default	valid	json
+none	interrupted	default	valid	json
+none	interrupted	default	valid	jsonl
+rule_mutation	survived	default	valid	json
+rule_col	survived	default	valid	text
+multiline_term	survived	default	valid	json
+line	killed	default	unknown	text
+unknown_rule	survived	explicit	unknown	json

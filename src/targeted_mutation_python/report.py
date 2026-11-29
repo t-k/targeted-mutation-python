@@ -70,6 +70,11 @@ def counts(report):
 
     if report.forkserver_runs:
         result["forkserver_runs"] = report.forkserver_runs
+    if report.graceful_timeouts or report.forced_kills:
+        result["graceful_timeouts"] = report.graceful_timeouts
+        result["forced_kills"] = report.forced_kills
+    if report.suppressed_killed:
+        result["suppressed_killed"] = report.suppressed_killed
     return result
 
 
@@ -174,7 +179,7 @@ def sarif(report, root):
                         "rules": list(rules.values()),
                     }
                 },
-                "invocations": [{"executionSuccessful": report.exit_code != 3}],
+                "invocations": [{"executionSuccessful": report.exit_code not in {3, 130}}],
                 "columnKind": "utf16CodeUnits",
                 "results": entries,
             }
@@ -190,6 +195,9 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             "counts": counts(report),
             "results": [record(result) for result in report.results],
         }
+        if report.interrupted:
+            payload["incomplete"] = True
+            payload["interrupted"] = True
         if report.auto_excluded:
             payload["snapshot_excluded"] = list(report.auto_excluded)
         if report.empty_reason:
@@ -206,6 +214,9 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             "exit_code": report.exit_code,
             "counts": counts(report),
         }
+        if report.interrupted:
+            summary_row["incomplete"] = True
+            summary_row["interrupted"] = True
         if report.empty_reason:
             summary_row["empty_reason"] = report.empty_reason
         lines.append(summary_row)

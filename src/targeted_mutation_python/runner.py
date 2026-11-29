@@ -82,6 +82,7 @@ class Trial:
     log_save_error: str | None = None
     extra_observations: dict[str, object] = field(default_factory=dict)
     chain_hits: dict[str, tuple[int, bool]] = field(default_factory=dict)
+    kill_grace_expired: bool = False
 
     @property
     def signature(self):
@@ -446,6 +447,15 @@ class Runner:
         self.forkservers = None
         self.active_forkservers = set()
         self.forkserver_runs = 0
+        self.graceful_timeouts = 0
+        self.forced_kills = 0
+
+    def _record_timeout(self, grace_expired: bool) -> None:
+        with self.lock:
+            if grace_expired:
+                self.forced_kills += 1
+            else:
+                self.graceful_timeouts += 1
 
     def close(self):
         if self.forkservers is not None:
@@ -507,7 +517,12 @@ class Runner:
                         return server.wait(self.timeout), False
                     except TimeoutError:
                         server.timeout()
-                        return server.wait(self.kill_grace + 2.0), True
+                        status = server.wait(self.kill_grace + 2.0)
+                        grace_expired = self.kill_grace <= 0 or status == -int(
+                            signal.SIGKILL
+                        )
+                        self._record_timeout(grace_expired)
+                        return status, True
                 finally:
                     with self.lock:
                         self.active_forkservers.discard(server)
@@ -521,6 +536,7 @@ class Runner:
         entry = Path(__file__).with_name("__init__.py").resolve()
         process = None
         timed_out = False
+        kill_grace_expired = False
         with log.open("wb") as stream:
             try:
                 with self.lock:
@@ -549,8 +565,10 @@ class Runner:
                         if self.kill_grace > 0:
                             signal_group(process.pid, signal.SIGTERM)
                             if not _wait_exited_nowait(process.pid, self.kill_grace):
+                                kill_grace_expired = True
                                 signal_group(process.pid, signal.SIGKILL)
                         else:
+                            kill_grace_expired = True
                             signal_group(process.pid, signal.SIGKILL)
                 else:
                     try:
@@ -562,18 +580,31 @@ class Runner:
                             try:
                                 wait_for_exit(process, self.kill_grace)
                             except subprocess.TimeoutExpired:
+                                kill_grace_expired = True
                                 signal_group(process.pid, signal.SIGKILL)
                                 process.wait()
                         else:
+                            kill_grace_expired = True
                             signal_group(process.pid, signal.SIGKILL)
                             process.wait()
             finally:
                 if process is not None:
                     with self.lock:
                         self.running.discard(process.pid)
+                    if timed_out and not kill_grace_expired:
+                        if process.returncode is None:
+                            process.wait()
+                        try:
+                            os.killpg(process.pid, 0)
+                            # Child processes remained in the process group after parent exited.
+                            kill_grace_expired = True
+                        except (ProcessLookupError, PermissionError):
+                            pass
                     signal_group(process.pid, signal.SIGKILL)
                     if process.returncode is None:
                         process.wait()
+        if timed_out:
+            self._record_timeout(kill_grace_expired)
         return process.returncode, timed_out
 
     def cancel(self):
@@ -727,8 +758,19 @@ class Runner:
                         log_save_error=log_save_error,
                     )
                 if status or not response.exists():
+                    if status is not None and status < 0:
+                        try:
+                            sig_name = signal.Signals(-status).name
+                        except ValueError:
+                            sig_name = f"signal {-status}"
+                        sig_detail = f"worker terminated by {sig_name} (status {status})"
+                        merged_detail = (
+                            f"{sig_detail}\n{detail}" if detail else sig_detail
+                        )
+                    else:
+                        merged_detail = detail or f"worker exited with status {status}"
                     return Trial(
-                        detail=detail or f"worker exited with status {status}",
+                        detail=merged_detail,
                         log_truncated=log_truncated,
                         log_saved=log_saved,
                         log_save_error=log_save_error,

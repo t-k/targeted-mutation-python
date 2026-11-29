@@ -6,7 +6,7 @@ import re
 import tokenize
 from pathlib import Path
 
-from .discovery import ignore_reason_for, load_source, suppressions
+from .discovery import load_source, match_directive_for_lines, suppressions_detailed
 from .model import Edit, stable_id
 
 
@@ -28,7 +28,7 @@ def reversions(root: Path, selection, previous):
         offsets = [0]
         for line in current:
             offsets.append(offsets[-1] + len(line))
-        ignore = suppressions(source)
+        ignore_by_line, _ = suppressions_detailed(source)
         occurrences = {}
         for action, a, b, c, d in difflib.SequenceMatcher(
             None, current, past, autojunk=False
@@ -45,7 +45,10 @@ def reversions(root: Path, selection, previous):
             last_line = max(a + 1, b)
             endpoint = len(source.lines[last_line - 1]) + 1 if before else 1
             edit_id = stable_id(path, "git-revert", before, after, str(occurrence))
-            reason = ignore_reason_for(ignore, a + 1, last_line, "git-revert")
+            directive = match_directive_for_lines(
+                ignore_by_line, a + 1, last_line, "git-revert", after, 1
+            )
+            reason = directive.reason if directive is not None else None
             edits.append(
                 Edit(
                     edit_id,

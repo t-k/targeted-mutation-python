@@ -1,0 +1,8 @@
+IgnoreSpec: none, line, rule, rule_mutation, rule_col, unknown_rule, multiline_term
+Outcome: killed, survived, timeout_graceful, timeout_forced, interrupted
+BaselineTimeout: default, explicit, exceeded
+ConfigKeys: valid, unknown
+Format: text, json, jsonl, sarif
+
+IF [BaselineTimeout] = "exceeded" THEN [Outcome] = "survived" AND [IgnoreSpec] = "none";
+IF [Outcome] IN {"timeout_graceful", "timeout_forced", "interrupted"} THEN [IgnoreSpec] = "none";

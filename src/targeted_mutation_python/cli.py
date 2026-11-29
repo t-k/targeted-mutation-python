@@ -31,7 +31,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.2.1"
+        return "0.3.0"
 
 
 def analysis_parser():
@@ -100,6 +100,13 @@ def analysis_parser():
         default=None,
         metavar="SECONDS",
         help="per-trial timeout in seconds (default: adaptive 5s + 5x baseline)",
+    )
+    parser.add_argument(
+        "--baseline-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="baseline pytest timeout in seconds (default: --timeout if set, else 300)",
     )
     parser.add_argument(
         "--kill-grace",
@@ -271,6 +278,11 @@ def apply_project_config(
         if type(val) not in (int, float):
             raise ValueError("[tool.tmt].timeout must be a number")
         options.timeout = float(val)
+    if "baseline_timeout" in config and not cli_has("--baseline-timeout"):
+        val = config["baseline_timeout"]
+        if type(val) not in (int, float):
+            raise ValueError("[tool.tmt].baseline_timeout must be a number")
+        options.baseline_timeout = float(val)
     if "kill_grace" in config and not cli_has("--kill-grace"):
         val = config["kill_grace"]
         if type(val) not in (int, float):
@@ -306,6 +318,37 @@ def apply_project_config(
         if not isinstance(val, str):
             raise ValueError("[tool.tmt].shard must be a string")
         options.shard = val
+
+    known_keys = (
+        set(bool_map)
+        | set(list_map)
+        | {
+            "paths",
+            "mutators",
+            "jobs",
+            "timeout",
+            "baseline_timeout",
+            "kill_grace",
+            "runner",
+            "format",
+            "baseline",
+            "baseline_log",
+            "since",
+            "shard",
+        }
+    )
+    unknown_keys = sorted(key for key in config if key not in known_keys)
+    if unknown_keys and not options.quiet:
+        tool_ver = _version()
+        sorted_known = sorted(known_keys)
+        for key in unknown_keys:
+            suggestion = difflib.get_close_matches(key, sorted_known, n=1, cutoff=0.6)
+            hint = f" — did you mean {suggestion[0]!r}?" if suggestion else ""
+            print(
+                f"targeted-mutation-python {tool_ver}: unknown key {clean(repr(key))} "
+                f"in [tool.tmt] (ignored){hint}",
+                file=sys.stderr,
+            )
 
 
 def atomic_text(path, text):
@@ -430,6 +473,10 @@ def run_analyze(arguments):
         and (not math.isfinite(options.timeout) or options.timeout <= 0)
     ):
         parser.error("--jobs and --timeout must be positive")
+    if options.baseline_timeout is not None and (
+        not math.isfinite(options.baseline_timeout) or options.baseline_timeout <= 0
+    ):
+        parser.error("--baseline-timeout must be positive")
     if (
         not math.isfinite(options.kill_grace)
         or options.kill_grace < 0
@@ -514,6 +561,7 @@ def run_analyze(arguments):
             profile=options.mutators,
             jobs=options.jobs,
             timeout=options.timeout,
+            baseline_timeout=options.baseline_timeout,
             kill_grace=options.kill_grace,
             deterministic=options.deterministic,
             verify_survivors=options.verify_survivors,
@@ -586,6 +634,45 @@ def run_analyze(arguments):
             f"targeted-mutation-python: {clean(report.list_note)}",
             file=sys.stderr,
         )
+    if report.ignore_warnings and not options.quiet:
+        for warning in report.ignore_warnings:
+            print(
+                f"targeted-mutation-python: warning: {clean(warning)}",
+                file=sys.stderr,
+            )
+    if report.suppressed_killed and not options.quiet:
+        example_list = [
+            f"{clean(r.edit.path)}:{r.edit.line} [{clean(r.edit.rule)}]"
+            for r in report.results
+            if r.status == "killed" and r.edit.ignore
+        ]
+        shown = ", ".join(example_list[:3])
+        if len(example_list) > 3:
+            shown = f"{shown}, +{len(example_list) - 3} more"
+        print(
+            f"targeted-mutation-python: warning: inline tmt:ignore matched "
+            f"{report.suppressed_killed} killed mutation(s) ({shown}) — "
+            "consider narrowing with # tmt:ignore[rule:mutation]",
+            file=sys.stderr,
+        )
+    if report.forced_kills and not options.quiet:
+        print(
+            f"targeted-mutation-python: {report.forced_kills} timed-out trial(s) did not exit "
+            f"within --kill-grace {options.kill_grace:g}s and were terminated with SIGKILL",
+            file=sys.stderr,
+        )
+    if report.interrupted:
+        evaluated_count = sum(1 for r in report.results if r.status != "not-evaluated")
+        resume_hint = (
+            "; rerun with the same --checkpoint to resume remaining mutations"
+            if options.checkpoint
+            else ""
+        )
+        print(
+            f"targeted-mutation-python: analysis interrupted "
+            f"({evaluated_count}/{len(report.results)} evaluated){resume_hint}",
+            file=sys.stderr,
+        )
     if previous:
         report.results = [
             replace(
@@ -619,7 +706,7 @@ def run_analyze(arguments):
                     f"targeted-mutation-python: --fail-on-empty triggered: {clean(reason)}",
                     file=sys.stderr,
                 )
-    if options.write_baseline and report.exit_code not in {1, 3}:
+    if options.write_baseline and report.exit_code not in {1, 3, 130}:
         baseline_dest = options.write_baseline
         baseline_dest.parent.mkdir(parents=True, exist_ok=True)
         lock_path = baseline_dest.parent / f".{baseline_dest.name}.lock"

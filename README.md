@@ -156,7 +156,7 @@ Each result carries an `evidence` tag (`[...]` in text):
 | **`1`** | Invalid CLI arguments, missing/broken `--baseline` or mismatched `--checkpoint`, or failing/inconsistent pytest baseline |
 | **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap (`input-gap`, `assertion-gap`, `source-survivor`, `untested-change`, `weakened-test`) |
 | **`3`** | Incomplete run (`incomplete > 0`); `--write-baseline` does not overwrite the baseline file |
-| **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped) |
+| **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped; completed verdicts plus remaining `not-evaluated` entries are written with `"incomplete": true` and `"interrupted": true` in JSON/JSONL, and `--write-baseline` is skipped) |
 
 Every JSON report (`--format json`) and JSONL `summary` row (`--format jsonl`) satisfies two exact accounting identities:
 - `counts.mutants_run == counts.killed + counts.survived`
@@ -169,7 +169,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 - **Terminal safety (`text`):** Strips 7-bit/8-bit ANSI escape sequences, C0/C1 control characters, Unicode BiDi overrides, and embedded newlines from untrusted project strings on `stdout` and `stderr`, while leaving string fields unstripped in `json`, `jsonl`, and `sarif`.
 - **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
 - **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
-- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line. Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (e.g., `# tmt:ignore[condition-constant:True]`, `# tmt:ignore[comparison-operator:>=]`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line. In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules, unmatched directives, and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
 - **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
 
 ---
@@ -272,8 +272,9 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--test <SELECTOR>` | — | Pytest file path or node ID passed to baseline and mutation trials (repeatable; additional raw pytest flags follow `--`, while witness verification runs its own synthetic test file) |
 | `-j, --jobs <N>` | `1` | Concurrent mutation trial workers |
-| `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest process execution |
-| `--kill-grace <SECONDS>` | `2.0` | Seconds to wait after `SIGTERM` before sending `SIGKILL` on timeout (`0` sends `SIGKILL` immediately) |
+| `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest mutation trial execution |
+| `--baseline-timeout <SECONDS>` | `--timeout` if set, else `300` | Timeout for the ordinary and instrumented pytest baseline runs |
+| `--kill-grace <SECONDS>` | `2.0` | Seconds to wait after `SIGTERM` before sending `SIGKILL` on timeout (`0` sends `SIGKILL` immediately). When timeouts occur, JSON `counts` reports `graceful_timeouts` vs `forced_kills` so you can tune `--kill-grace` (note: Python tests using external containers or fixtures only run cleanup during the grace window if they handle `SIGTERM`) |
 | `--runner <spawn\|forkserver>` | `spawn` | Trial process backend (`forkserver` is experimental and supported on Linux only) |
 | `--deterministic` | `false` | Enable observation-based replay pruning for equivalent comparisons and in-memory import overlays |
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |
@@ -293,7 +294,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3`. Preserves existing non-empty baselines when 0 candidates are evaluated and merges out-of-scope entries during partial runs unless `--replace-baseline` is passed |
 | `--replace-baseline` | `false` | Replace the entire `--write-baseline` file instead of preserving out-of-scope entries or guarding empty runs |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
-| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan (reusable across `-j/--jobs` changes) |
+| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan (reusable across `-j/--jobs` changes). Incomplete verdicts (`error`, `timeout`, or interrupted `not-evaluated` items) are never cached, so re-running with the same `--checkpoint` reuses completed results and re-evaluates only remaining or incomplete mutations |
 | `--checkpoint-reset-on-mismatch` | `false` | Warn and reset `--checkpoint` instead of exiting with code `1` when its campaign identity no longer matches |
 | `-q, --quiet` | `false` | Suppress progress updates and advisory warnings on `stderr` |
 | `--no-config` | `false` | Ignore `[tool.tmt]` defaults in `pyproject.toml` |
