@@ -379,6 +379,9 @@ Design notes:
 - **Rust (`cargo tmt`):** [github.com/t-k/targeted-mutation](https://github.com/t-k/targeted-mutation)
 - **JavaScript / TypeScript (`targeted-mutation`):** [github.com/t-k/targeted-mutation-ts](https://github.com/t-k/targeted-mutation-ts)
 - **Go (`targeted-mutation-go`):** [github.com/t-k/targeted-mutation-go](https://github.com/t-k/targeted-mutation-go)
+- **Kotlin:** [github.com/t-k/targeted-mutation-kotlin](https://github.com/t-k/targeted-mutation-kotlin)
+- **F\* and Pulse:** [github.com/t-k/targeted-mutation-fstar](https://github.com/t-k/targeted-mutation-fstar)
+- **Swift:** [github.com/t-k/targeted-mutation-swift](https://github.com/t-k/targeted-mutation-swift)
 
 Generating mutants from runtime test observations is known in the literature as *test-aware mutant generation*, alongside related lines of work such as SEMu (symbolic execution to kill surviving mutants), DSpot (assertion amplification), the W-method (distinguishing sequences for finite state machines), and Meta's ACH. Like its Rust, TypeScript, and Go siblings, `targeted-mutation-python` occupies the **SMT-solver-free, AI-free** corner of that design space: record compact runtime extrema and solve undistinguished intervals directly.
 
