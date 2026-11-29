@@ -1,0 +1,15 @@
+BaselineDiag	ConfigRunner	FailedHook	SkipKilled	TrialResult
+pass	default_spawn	none	none	killed
+instrumented_diff_tests	default_spawn	none	none	survived
+instrumented_diff_order	default_spawn	none	none	survived
+instrumented_failed	default_spawn	none	none	survived
+instrumented_timeout	default_spawn	none	none	survived
+pass	toml_runner_table	none	none	survived
+pass	toml_forkserver_nonlinux	none	none	killed
+pass	cli_override	cli_ok	none	killed
+pass	default_spawn	toml_list_ok	none	survived
+pass	default_spawn	hook_fail	none	timeout_mid_test
+pass	default_spawn	cli_ok	none	signal_crash
+pass	default_spawn	none	json_partial	killed
+pass	default_spawn	none	jsonl_partial	survived
+pass	default_spawn	none	all_killed	survived

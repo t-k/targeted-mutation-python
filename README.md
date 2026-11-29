@@ -169,7 +169,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 - **Terminal safety (`text`):** Strips 7-bit/8-bit ANSI escape sequences, C0/C1 control characters, Unicode BiDi overrides, and embedded newlines from untrusted project strings on `stdout` and `stderr`, while leaving string fields unstripped in `json`, `jsonl`, and `sarif`.
 - **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
 - **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
-- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (e.g., `# tmt:ignore[condition-constant:True]`, `# tmt:ignore[comparison-operator:>=]`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line. In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules, unmatched directives, and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (e.g., `# tmt:ignore[condition-constant:True]`, `# tmt:ignore[comparison-operator:>=]`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (when auto-formatters such as `ruff format` or `black` move trailing comments across wrapped lines, prefer a standalone comment line immediately above the target expression). In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules, unmatched directives, and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
 - **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
 
 ---
@@ -228,6 +228,10 @@ tmtpy analyze --since origin/main --undo-changes --format sarif --output tmt.sar
 tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
 tmtpy analyze --deterministic --baseline .tmt-baseline.json
 
+# Two-stage unit -> E2E workflow: skip mutations already killed by fast unit tests
+tmtpy analyze --test tests/unit --format json --output unit-report.json
+tmtpy analyze --test tests/e2e --skip-killed-from unit-report.json --checkpoint .tmt-e2e.jsonl
+
 # 4-way CI sharding with per-shard crash-recoverable checkpoint journals
 tmtpy analyze --full --shard 0/4 --checkpoint .tmt-shard-0.jsonl --format jsonl
 tmtpy analyze --full --list --shard 0/4 --format json
@@ -272,10 +276,11 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--test <SELECTOR>` | — | Pytest file path or node ID passed to baseline and mutation trials (repeatable; additional raw pytest flags follow `--`, while witness verification runs its own synthetic test file) |
 | `-j, --jobs <N>` | `1` | Concurrent mutation trial workers |
-| `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest mutation trial execution |
-| `--baseline-timeout <SECONDS>` | `--timeout` if set, else `300` | Timeout for the ordinary and instrumented pytest baseline runs (on timeout, reports the currently running test and slowest completed test files in stderr and JSON/JSONL) |
+| `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest mutation trial execution (on timeout, reports the currently running test and completed test count in `detail`) |
+| `--baseline-timeout <SECONDS>` | `--timeout` if set, else `300` | Timeout for the ordinary and instrumented pytest baseline runs (on timeout, reports the currently running test and slowest completed test files; on instrumented mismatch, reports test differences and wall-clock elapsed vs timeout timing in stderr and JSON/JSONL) |
 | `--kill-grace <SECONDS>` | `2.0` | Seconds to wait after `SIGTERM` before sending `SIGKILL` on timeout (`0` sends `SIGKILL` immediately). JSON/JSONL `counts` always reports `graceful_timeouts` and `forced_kills` (including `0`) so you can distinguish zero timeouts from older builds and tune `--kill-grace` (note: Python tests using external containers or fixtures only run cleanup during the grace window if they handle `SIGTERM`) |
-| `--after-abnormal-exit <COMMAND>` | — | Shell command (or string / string-list under `[tool.tmt].after_abnormal_exit`) run serially in `--root` after any timed-out or crashed trial (useful for reaping leaked testcontainers); skipped on `SIGINT`/`SIGTERM` cancellation and ignored by `--checkpoint` identity |
+| `--after-abnormal-exit <COMMAND>` | — | Shell command (or string / string-list under `[tool.tmt].after_abnormal_exit`) run serially in `--root` after any timed-out or crashed trial (`TMT_ABNORMAL_EXIT_REASON`, `TMT_ABNORMAL_EXIT_STATUS`); skipped on `SIGINT`/`SIGTERM` cancellation, and CLI changes to this option do not invalidate `--checkpoint` identity (editing `pyproject.toml` still changes the snapshot hash). Note: when reaping leaked testcontainers mid-campaign, session labels tied to the parent `tmtpy` process remain "alive" until the whole run ends—label containers with the test worker PID and start time instead |
+| `--after-failed-trial <COMMAND>` | — | Shell command (or string / string-list under `[tool.tmt].after_failed_trial`) run serially in `--root` after any failed (`pytest` non-zero), timed-out, or crashed mutation trial (`TMT_FAILED_TRIAL_REASON`, `TMT_FAILED_TRIAL_STATUS`; not run for baseline failures or `SIGINT`/`SIGTERM` cancellation, and included in `--checkpoint` identity). If the hook fails, remaining unstarted trials are aborted as `error` (exit `3`) so polluted external state is never cached. Tests that mutate shared external state (such as a live database) should either be idempotent or run with `-j 1 --after-failed-trial` to reset state between trials |
 | `--runner <spawn\|forkserver>` | `spawn` | Trial process backend (`forkserver` is experimental and supported on Linux only) |
 | `--deterministic` | `false` | Enable observation-based replay pruning for equivalent comparisons and in-memory import overlays |
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |
@@ -292,6 +297,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--baseline-log <FILE>` | — | Atomically write the full baseline pytest log to `<FILE>` (useful when many tests fail and stderr output is truncated) |
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
 | `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` (accepts both legacy string IDs and structured entries with optional `"reason"`) |
+| `--skip-killed-from <FILE>` | — | Skip mutation IDs already marked `killed` in a prior `--format json` or `--format jsonl` report (repeatable; useful for running slower E2E suites only on mutations that survived or were unreached in unit tests; records `counts.skipped_killed`; when all candidates are skipped, the run exits before opening `--checkpoint`) |
 | `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3`. Preserves existing non-empty baselines when 0 candidates are evaluated and merges out-of-scope entries during partial runs unless `--replace-baseline` is passed |
 | `--replace-baseline` | `false` | Replace the entire `--write-baseline` file instead of preserving out-of-scope entries or guarding empty runs |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
@@ -302,15 +308,20 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 
 ### Project configuration (`pyproject.toml`)
 
-You can store default `analyze` options under `[tool.tmt]` in `<root>/pyproject.toml` (loaded automatically unless `--no-config` is passed; explicit CLI flags always override):
+You can store default `analyze` options under `[tool.tmt]` in `<root>/pyproject.toml` (loaded automatically unless `--no-config` is passed; explicit CLI flags always override). Runner-specific overrides can be placed under `[tool.tmt.spawn]` or `[tool.tmt.forkserver]`, keeping shared settings such as `exclude` and `copy_exclude` in `[tool.tmt]`. When `[tool.tmt].runner = "forkserver"` is read on a non-Linux host without an explicit `--runner forkserver` CLI flag, `tmtpy` warns and falls back to `spawn` (applying `[tool.tmt.spawn]` if present):
 
 ```toml
 [tool.tmt]
 paths = ["src"]
 deterministic = true
-jobs = 4
 format = "text"
 exclude_rule = ["return-value"]
+
+[tool.tmt.spawn]
+jobs = 2
+
+[tool.tmt.forkserver]
+jobs = 4
 ```
 
 ---

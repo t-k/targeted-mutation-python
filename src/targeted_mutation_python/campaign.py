@@ -31,7 +31,7 @@ from .model import (
     Sample,
 )
 from .revert import reversions
-from .runner import Runner, Trial, summarize_signature_diff
+from .runner import Runner, Trial, describe_signature_diff, summarize_signature_diff
 from .scope import Selection, previous_files, test_file
 from .witness import suggestions, synthesize_in_test_assertion, verify
 from .workspace import Workspace
@@ -65,6 +65,7 @@ class Options:
     baseline_timeout: float | None = None
     kill_grace: float = 2.0
     after_abnormal_exit: str | tuple[str, ...] | None = None
+    after_failed_trial: str | tuple[str, ...] | None = None
     deterministic: bool = False
     verify_survivors: bool = False
     audit: bool = False
@@ -72,6 +73,7 @@ class Options:
     shard: tuple[int, int] = (0, 1)
     excluded_rules: tuple[str, ...] = ()
     only_ids: tuple[str, ...] = ()
+    skip_killed_ids: frozenset[str] = frozenset()
     checkpoint: Path | None = None
     checkpoint_reset_on_mismatch: bool = False
     output_files: tuple[Path, ...] = ()
@@ -114,6 +116,7 @@ class Report:
     forced_kills: int = 0
     interrupted: bool = False
     suppressed_killed: int = 0
+    skipped_killed: int = 0
     ignore_warnings: tuple[str, ...] = ()
     hook_warnings: tuple[str, ...] = ()
     forkserver_warning: str | None = None
@@ -152,6 +155,10 @@ class BaselineError(RuntimeError):
         hook_warnings: tuple[str, ...] = (),
         graceful_timeouts: int = 0,
         forced_kills: int = 0,
+        signature_diff: dict | None = None,
+        elapsed_seconds: float | None = None,
+        timeout_seconds: float | None = None,
+        ordinary_elapsed_seconds: float | None = None,
     ):
         self.kind = kind
         self.summary = summary
@@ -168,6 +175,10 @@ class BaselineError(RuntimeError):
         self.forced_kills = forced_kills
         self.exit_code = trial.code
         self.baseline_progress = trial.baseline_progress
+        self.signature_diff = signature_diff
+        self.elapsed_seconds = elapsed_seconds
+        self.timeout_seconds = timeout_seconds
+        self.ordinary_elapsed_seconds = ordinary_elapsed_seconds
         super().__init__("\n".join(self.format_lines()))
 
     def to_dict(self) -> dict:
@@ -191,6 +202,34 @@ class BaselineError(RuntimeError):
             "detail": "\n".join(clean_lines(self.detail)) if self.detail else "",
             "truncated": self.truncated,
         }
+        if self.elapsed_seconds is not None:
+            error["elapsed_seconds"] = round(self.elapsed_seconds, 3)
+        if self.timeout_seconds is not None:
+            error["timeout_seconds"] = self.timeout_seconds
+        if self.ordinary_elapsed_seconds is not None:
+            error["ordinary_elapsed_seconds"] = round(self.ordinary_elapsed_seconds, 3)
+        if self.signature_diff is not None:
+            diff_out: dict[str, object] = {
+                "kind": self.signature_diff["kind"],
+                "summary": self.signature_diff["summary"],
+            }
+            if "added" in self.signature_diff:
+                diff_out["added"] = list(self.signature_diff["added"])
+                diff_out["added_total"] = self.signature_diff["added_total"]
+                diff_out["missing"] = list(self.signature_diff["missing"])
+                diff_out["missing_total"] = self.signature_diff["missing_total"]
+            if "position" in self.signature_diff:
+                diff_out["position"] = self.signature_diff["position"]
+                diff_out["expected"] = self.signature_diff["expected"]
+                diff_out["got"] = self.signature_diff["got"]
+            if "trial_count" in self.signature_diff:
+                diff_out["trial_count"] = self.signature_diff["trial_count"]
+                diff_out["baseline_count"] = self.signature_diff["baseline_count"]
+            if "differences" in self.signature_diff:
+                diff_out["differences"] = [
+                    dict(item) for item in self.signature_diff["differences"]
+                ]
+            error["signature_diff"] = diff_out
         if self.baseline_progress is not None:
             bp = self.baseline_progress
             if bp.get("collected") is not None:
@@ -227,10 +266,25 @@ class BaselineError(RuntimeError):
     def format_lines(self) -> list[str]:
         from .report import clean, clean_lines
 
-        header = self.summary
+        header = clean(self.summary)
         if self.exit_code is not None:
             header = f"{header} (pytest exit code {self.exit_code})"
         lines = [header]
+        if self.signature_diff is not None:
+            lines.append(f"test difference: {clean(self.signature_diff['summary'])}")
+        if self.elapsed_seconds is not None:
+            timeout_part = (
+                f", timeout {self.timeout_seconds:g}s"
+                if self.timeout_seconds is not None
+                else ""
+            )
+            if self.ordinary_elapsed_seconds is not None:
+                lines.append(
+                    f"timing: instrumented {self.elapsed_seconds:.2f}s "
+                    f"(ordinary {self.ordinary_elapsed_seconds:.2f}s{timeout_part})"
+                )
+            else:
+                lines.append(f"timing: {self.elapsed_seconds:.2f}s{timeout_part}")
         has_progress_summary = False
         if self.baseline_progress is not None:
             bp = self.baseline_progress
@@ -681,7 +735,7 @@ class Campaign:
             )
         return tuple(warnings)
 
-    def _edits(self, sites, summaries, root, previous, *, all_edits=None):
+    def _edits_with_skipped(self, sites, summaries, root, previous, *, all_edits=None):
         index, count = self.options.shard
         edits = (
             self._unfiltered_edits(sites, summaries, root, previous)
@@ -690,7 +744,8 @@ class Campaign:
         )
         exclude_messages = "string-literal:messages" in self.options.excluded_rules
         only_ids = frozenset(self.options.only_ids)
-        return [
+        skip_killed = self.options.skip_killed_ids
+        filtered = [
             edit
             for edit in edits
             if edit.rule not in self.options.excluded_rules
@@ -702,6 +757,16 @@ class Campaign:
             and (not only_ids or edit.id in only_ids)
             and int(edit.id, 16) % count == index
         ]
+        if not skip_killed:
+            return filtered, 0
+        kept = [edit for edit in filtered if edit.id not in skip_killed]
+        return kept, len(filtered) - len(kept)
+
+    def _edits(self, sites, summaries, root, previous, *, all_edits=None):
+        kept, _ = self._edits_with_skipped(
+            sites, summaries, root, previous, all_edits=all_edits
+        )
+        return kept
 
     def _previous(self, include_tests):
         if not self.options.since or not (self.options.undo_changes or include_tests):
@@ -724,13 +789,20 @@ class Campaign:
             )
         all_edits = self._unfiltered_edits(sites, {}, self.root, previous)
         ignore_warnings = self._ignore_warnings(self.root, sites, all_edits)
-        edits = self._edits(sites, {}, self.root, previous, all_edits=all_edits)
+        edits, skipped_killed = self._edits_with_skipped(
+            sites, {}, self.root, previous, all_edits=all_edits
+        )
         empty_reason = None
         if not edits:
             if not self.selection.paths and not self.options.undo_changes:
                 empty_reason = "no source files matched the selected scope"
             elif not sites and not self.options.undo_changes:
                 empty_reason = "no mutation sites in the selected scope"
+            elif skipped_killed:
+                empty_reason = (
+                    f"all {skipped_killed} mutation candidate(s) were already killed "
+                    "in --skip-killed-from"
+                )
             elif self.options.only_ids:
                 empty_reason = "no mutation candidates matched --id"
             else:
@@ -741,6 +813,7 @@ class Campaign:
                 for edit in edits
             ],
             sites=len(sites),
+            skipped_killed=skipped_killed,
             ignore_warnings=ignore_warnings,
             empty_reason=empty_reason,
             list_note=list_note,
@@ -872,6 +945,7 @@ class Campaign:
                 self.options.test_args,
                 kill_grace=self.options.kill_grace,
                 after_abnormal_exit=self.options.after_abnormal_exit,
+                after_failed_trial=self.options.after_failed_trial,
             )
             resources.callback(runner.close)
             started = monotonic()
@@ -917,6 +991,8 @@ class Campaign:
                     hook_warnings=tuple(runner.hook_warnings),
                     graceful_timeouts=runner.graceful_timeouts,
                     forced_kills=runner.forced_kills,
+                    elapsed_seconds=baseline_elapsed,
+                    timeout_seconds=initial_timeout,
                 )
             if baseline.log_save_error is not None:
                 raise OSError(
@@ -930,6 +1006,7 @@ class Campaign:
             )
             probe_timeout = initial_timeout
             runner.timeout = probe_timeout
+            probe_started = monotonic()
             try:
                 probe = (
                     runner.execute(
@@ -949,14 +1026,25 @@ class Campaign:
                 report.forced_kills += runner.forced_kills
                 report.hook_warnings = tuple(runner.hook_warnings)
                 return report
+            probe_elapsed = monotonic() - probe_started
             runner.timeout = trial_timeout
             if not probe.passed or probe.signature != baseline.signature:
-                summary = (
-                    f"instrumented pytest baseline timed out after {probe_timeout:g}s "
-                    "(increase with --baseline-timeout)"
-                    if probe.timed_out
-                    else "instrumented pytest baseline differed"
+                sig_diff = (
+                    describe_signature_diff(probe, baseline)
+                    if not probe.timed_out and probe.signature != baseline.signature
+                    else None
                 )
+                if probe.timed_out:
+                    summary = (
+                        f"instrumented pytest baseline timed out after {probe_timeout:g}s "
+                        "(increase with --baseline-timeout)"
+                    )
+                elif sig_diff is not None:
+                    summary = (
+                        f"instrumented pytest baseline differed ({sig_diff['summary']})"
+                    )
+                else:
+                    summary = "instrumented pytest baseline did not pass"
                 raise BaselineError(
                     "instrumented",
                     summary,
@@ -966,6 +1054,10 @@ class Campaign:
                     hook_warnings=tuple(runner.hook_warnings),
                     graceful_timeouts=runner.graceful_timeouts,
                     forced_kills=runner.forced_kills,
+                    signature_diff=sig_diff,
+                    elapsed_seconds=probe_elapsed,
+                    timeout_seconds=probe_timeout,
+                    ordinary_elapsed_seconds=baseline_elapsed,
                 )
             if probe.log_save_error is not None:
                 raise OSError(
@@ -995,15 +1087,20 @@ class Campaign:
             report.ignore_warnings = self._ignore_warnings(
                 workspace.seed, sites, all_edits
             )
-            mutants = self._edits(
+            mutants, skipped_killed = self._edits_with_skipped(
                 sites, probe.observations, workspace.seed, previous, all_edits=all_edits
             )
+            report.skipped_killed = skipped_killed
             if not mutants:
-                report.empty_reason = (
-                    "no mutation candidates matched --id"
-                    if self.options.only_ids
-                    else "no mutation candidates matched after filtering"
-                )
+                if skipped_killed:
+                    report.empty_reason = (
+                        f"all {skipped_killed} mutation candidate(s) were already killed "
+                        "in --skip-killed-from"
+                    )
+                elif self.options.only_ids:
+                    report.empty_reason = "no mutation candidates matched --id"
+                else:
+                    report.empty_reason = "no mutation candidates matched after filtering"
                 return report
             unchanged_edit_ids = {
                 edit.id
@@ -1032,6 +1129,7 @@ class Campaign:
                         "output_files",
                         "quiet",
                         "baseline_log",
+                        "skip_killed_ids",
                     }
                 }
                 configuration["baseline"] = (
@@ -1295,6 +1393,7 @@ class Campaign:
             self.options.test_args,
             kill_grace=self.options.kill_grace,
             after_abnormal_exit=self.options.after_abnormal_exit,
+            after_failed_trial=self.options.after_failed_trial,
         )
         try:
             baseline = runner.execute()
@@ -1379,6 +1478,23 @@ class Campaign:
         extra_observations: dict[str, object] | None = None,
         chain_hits: dict[str, tuple[int, bool]] | None = None,
     ):
+        if runner.failed_trial_hook_error is not None:
+            return (
+                Result(
+                    edit,
+                    "error",
+                    "source-replay",
+                    detail=(
+                        "aborted after --after-failed-trial hook failed: "
+                        f"{runner.failed_trial_hook_error}"
+                    ),
+                    suppression=edit.ignore,
+                ),
+                0,
+                0,
+                False,
+                False,
+            )
         has_obs = bool(
             edit.site_id or (edit.obs_site_id and self.options.deterministic)
         )

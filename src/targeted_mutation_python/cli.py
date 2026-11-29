@@ -31,11 +31,13 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.4.0"
+        return "0.5.0"
 
 
 def analysis_parser():
-    parser = argparse.ArgumentParser(prog="targeted-mutation-python analyze")
+    parser = argparse.ArgumentParser(
+        prog="targeted-mutation-python analyze", allow_abbrev=False
+    )
     parser.add_argument(
         "paths", nargs="*", help="Python files or directories relative to the project"
     )
@@ -122,6 +124,12 @@ def analysis_parser():
         help="shell command to run after a timed-out or crashed trial (e.g. to reap containers)",
     )
     parser.add_argument(
+        "--after-failed-trial",
+        default=None,
+        metavar="COMMAND",
+        help="shell command to run after any failed, timed-out, or crashed trial (e.g. to reset shared DB state)",
+    )
+    parser.add_argument(
         "--deterministic",
         action="store_true",
         help="skip replay of exact comparison edits with identical observed outcomes",
@@ -153,6 +161,14 @@ def analysis_parser():
     )
     parser.add_argument(
         "--baseline", type=Path, help="suppress previously recorded finding IDs"
+    )
+    parser.add_argument(
+        "--skip-killed-from",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="FILE",
+        help="skip mutation IDs already killed in a prior JSON or JSONL report (repeatable)",
     )
     parser.add_argument(
         "--write-baseline", type=Path, help="write finding IDs to a versioned JSON file"
@@ -210,170 +226,245 @@ def load_project_config(root: Path) -> dict:
     return section
 
 
+def _cli_has_flag(cli_args: list[str], *flags: str) -> bool:
+    for token in cli_args:
+        for flag in flags:
+            if token == flag or (flag.startswith("--") and token.startswith(flag + "=")):
+                return True
+            if flag == "-j" and token.startswith("-") and not token.startswith("--") and len(token) > 2:
+                # Handle attached short values (-j3) and bundled short flags (-qj3, -qj).
+                rest = token[1:].lstrip("q")
+                if rest.startswith("j"):
+                    return True
+            if flag == "-q" and token.startswith("-") and not token.startswith("--") and len(token) > 2:
+                # Handle bundled short flags starting with q (e.g., -qj3).
+                if token[1] == "q":
+                    return True
+    return False
+
+
+def _parse_hook_command(section_name: str, key: str, value: object) -> str | tuple[str, ...]:
+    if isinstance(value, str):
+        if not value.strip() or "\x00" in value:
+            raise ValueError(
+                f"{section_name}.{key} must be a non-empty string without NUL bytes"
+            )
+        return value
+    if (
+        isinstance(value, list)
+        and value
+        and all(
+            isinstance(item, str) and item.strip() and "\x00" not in item
+            for item in value
+        )
+    ):
+        return tuple(value)
+    raise ValueError(
+        f"{section_name}.{key} must be a non-empty string or list of non-empty strings without NUL bytes"
+    )
+
+
 def apply_project_config(
     options: argparse.Namespace, config: dict, cli_args: list[str]
 ) -> None:
     def cli_has(*flags: str) -> bool:
-        for token in cli_args:
-            for flag in flags:
-                if token == flag or (flag.startswith("--") and token.startswith(flag + "=")):
-                    return True
-        return False
+        return _cli_has_flag(cli_args, *flags)
 
-    def expect_bool(key: str, value: object) -> bool:
-        if type(value) is not bool:
-            raise ValueError(f"[tool.tmt].{key} must be a boolean")
-        return value
+    def _apply_table(
+        table: dict,
+        section_name: str,
+        *,
+        allow_runner_tables: bool,
+        cli_paths_supplied: bool,
+    ) -> None:
+        def expect_bool(key: str, value: object) -> bool:
+            if type(value) is not bool:
+                raise ValueError(f"{section_name}.{key} must be a boolean")
+            return value
 
-    def expect_str_list(key: str, value: object) -> list[str]:
-        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-            raise ValueError(f"[tool.tmt].{key} must be a list of strings")
-        return list(value)
+        def expect_str_list(key: str, value: object) -> list[str]:
+            if not isinstance(value, list) or any(
+                not isinstance(item, str) for item in value
+            ):
+                raise ValueError(f"{section_name}.{key} must be a list of strings")
+            return list(value)
 
-    bool_map = {
-        "deterministic": ("deterministic", ("--deterministic",)),
-        "verify_survivors": ("verify_survivors", ("--verify-survivors",)),
-        "audit": ("audit", ("--audit",)),
-        "verify_witnesses": (
-            "verify_witnesses",
-            ("--verify-witnesses", "--suggest-assertions"),
-        ),
-        "show_unreached": ("show_unreached", ("--show-unreached",)),
-        "quiet": ("quiet", ("-q", "--quiet")),
-        "no_weakened_tests": ("no_weakened_tests", ("--no-weakened-tests",)),
-        "undo_changes": ("undo_changes", ("--undo-changes",)),
-        "checkpoint_reset_on_mismatch": (
-            "checkpoint_reset_on_mismatch",
-            ("--checkpoint-reset-on-mismatch",),
-        ),
-        "fail_on_empty": ("fail_on_empty", ("--fail-on-empty",)),
-        "trace_subprocesses": ("trace_subprocesses", ("--trace-subprocesses",)),
-    }
-    for key, (attr, flags) in bool_map.items():
-        if key in config and not cli_has(*flags):
-            setattr(options, attr, expect_bool(key, config[key]))
-
-    list_map = {
-        "exclude": ("exclude", ("--exclude",)),
-        "copy_exclude": ("copy_exclude", ("--copy-exclude",)),
-        "copy_include": ("copy_include", ("--copy-include",)),
-        "exclude_rule": ("exclude_rule", ("--exclude-rule",)),
-        "test": ("test", ("--test",)),
-        "lines": ("lines", ("--lines",)),
-    }
-    for key, (attr, flags) in list_map.items():
-        if key in config and not cli_has(*flags):
-            setattr(options, attr, expect_str_list(key, config[key]))
-
-    if "paths" in config and not options.paths:
-        options.paths = expect_str_list("paths", config["paths"])
-    if "mutators" in config and not cli_has(
-        "--mutators", "--full", "--source-only", "--conventional"
-    ):
-        val = config["mutators"]
-        if val not in {"targeted", "full", "source-only", "conventional"}:
-            raise ValueError(f"invalid [tool.tmt].mutators: {val!r}")
-        options.mutators = val
-    if "jobs" in config and not cli_has("-j", "--jobs"):
-        val = config["jobs"]
-        if type(val) is not int:
-            raise ValueError("[tool.tmt].jobs must be an integer")
-        options.jobs = val
-    if "timeout" in config and not cli_has("--timeout"):
-        val = config["timeout"]
-        if type(val) not in (int, float):
-            raise ValueError("[tool.tmt].timeout must be a number")
-        options.timeout = float(val)
-    if "baseline_timeout" in config and not cli_has("--baseline-timeout"):
-        val = config["baseline_timeout"]
-        if type(val) not in (int, float):
-            raise ValueError("[tool.tmt].baseline_timeout must be a number")
-        options.baseline_timeout = float(val)
-    if "kill_grace" in config and not cli_has("--kill-grace"):
-        val = config["kill_grace"]
-        if type(val) not in (int, float):
-            raise ValueError("[tool.tmt].kill_grace must be a number")
-        options.kill_grace = float(val)
-    if "after_abnormal_exit" in config and not cli_has("--after-abnormal-exit"):
-        val = config["after_abnormal_exit"]
-        if isinstance(val, str):
-            if not val.strip() or "\x00" in val:
-                raise ValueError(
-                    "[tool.tmt].after_abnormal_exit must be a non-empty string without NUL bytes"
-                )
-            options.after_abnormal_exit = val
-        elif (
-            isinstance(val, list)
-            and val
-            and all(isinstance(item, str) and item.strip() and "\x00" not in item for item in val)
-        ):
-            options.after_abnormal_exit = tuple(val)
-        else:
-            raise ValueError(
-                "[tool.tmt].after_abnormal_exit must be a non-empty string or list of non-empty strings without NUL bytes"
-            )
-    if "runner" in config and not cli_has("--runner"):
-        val = config["runner"]
-        if val not in {"spawn", "forkserver"}:
-            raise ValueError(f"invalid [tool.tmt].runner: {val!r}")
-        options.runner = val
-    if "format" in config and not cli_has("--format"):
-        val = config["format"]
-        if val not in {"text", "json", "jsonl", "sarif"}:
-            raise ValueError(f"invalid [tool.tmt].format: {val!r}")
-        options.format = val
-    if "baseline" in config and not cli_has("--baseline"):
-        val = config["baseline"]
-        if not isinstance(val, str):
-            raise ValueError("[tool.tmt].baseline must be a string path")
-        options.baseline = Path(val)
-    if "baseline_log" in config and not cli_has("--baseline-log"):
-        val = config["baseline_log"]
-        if not isinstance(val, str):
-            raise ValueError("[tool.tmt].baseline_log must be a string path")
-        options.baseline_log = Path(val)
-    if "since" in config and not cli_has("--since"):
-        val = config["since"]
-        if not isinstance(val, str):
-            raise ValueError("[tool.tmt].since must be a string")
-        options.since = val
-    if "shard" in config and not cli_has("--shard"):
-        val = config["shard"]
-        if not isinstance(val, str):
-            raise ValueError("[tool.tmt].shard must be a string")
-        options.shard = val
-
-    known_keys = (
-        set(bool_map)
-        | set(list_map)
-        | {
-            "paths",
-            "mutators",
-            "jobs",
-            "timeout",
-            "baseline_timeout",
-            "kill_grace",
-            "after_abnormal_exit",
-            "runner",
-            "format",
-            "baseline",
-            "baseline_log",
-            "since",
-            "shard",
+        bool_map = {
+            "deterministic": ("deterministic", ("--deterministic",)),
+            "verify_survivors": ("verify_survivors", ("--verify-survivors",)),
+            "audit": ("audit", ("--audit",)),
+            "verify_witnesses": (
+                "verify_witnesses",
+                ("--verify-witnesses", "--suggest-assertions"),
+            ),
+            "show_unreached": ("show_unreached", ("--show-unreached",)),
+            "quiet": ("quiet", ("-q", "--quiet")),
+            "no_weakened_tests": ("no_weakened_tests", ("--no-weakened-tests",)),
+            "undo_changes": ("undo_changes", ("--undo-changes",)),
+            "checkpoint_reset_on_mismatch": (
+                "checkpoint_reset_on_mismatch",
+                ("--checkpoint-reset-on-mismatch",),
+            ),
+            "fail_on_empty": ("fail_on_empty", ("--fail-on-empty",)),
+            "trace_subprocesses": ("trace_subprocesses", ("--trace-subprocesses",)),
         }
+        for key, (attr, flags) in bool_map.items():
+            if key in table and not cli_has(*flags):
+                setattr(options, attr, expect_bool(key, table[key]))
+
+        list_map = {
+            "exclude": ("exclude", ("--exclude",)),
+            "copy_exclude": ("copy_exclude", ("--copy-exclude",)),
+            "copy_include": ("copy_include", ("--copy-include",)),
+            "exclude_rule": ("exclude_rule", ("--exclude-rule",)),
+            "test": ("test", ("--test",)),
+            "lines": ("lines", ("--lines",)),
+        }
+        for key, (attr, flags) in list_map.items():
+            if key in table and not cli_has(*flags):
+                setattr(options, attr, expect_str_list(key, table[key]))
+
+        if "skip_killed_from" in table and not cli_has("--skip-killed-from"):
+            options.skip_killed_from = [
+                Path(item)
+                for item in expect_str_list("skip_killed_from", table["skip_killed_from"])
+            ]
+        if "paths" in table and not cli_paths_supplied:
+            options.paths = expect_str_list("paths", table["paths"])
+        if "mutators" in table and not cli_has(
+            "--mutators", "--full", "--source-only", "--conventional"
+        ):
+            val = table["mutators"]
+            if val not in {"targeted", "full", "source-only", "conventional"}:
+                raise ValueError(f"invalid {section_name}.mutators: {val!r}")
+            options.mutators = val
+        if "jobs" in table and not cli_has("-j", "--jobs"):
+            val = table["jobs"]
+            if type(val) is not int:
+                raise ValueError(f"{section_name}.jobs must be an integer")
+            options.jobs = val
+        if "timeout" in table and not cli_has("--timeout"):
+            val = table["timeout"]
+            if type(val) not in (int, float):
+                raise ValueError(f"{section_name}.timeout must be a number")
+            options.timeout = float(val)
+        if "baseline_timeout" in table and not cli_has("--baseline-timeout"):
+            val = table["baseline_timeout"]
+            if type(val) not in (int, float):
+                raise ValueError(f"{section_name}.baseline_timeout must be a number")
+            options.baseline_timeout = float(val)
+        if "kill_grace" in table and not cli_has("--kill-grace"):
+            val = table["kill_grace"]
+            if type(val) not in (int, float):
+                raise ValueError(f"{section_name}.kill_grace must be a number")
+            options.kill_grace = float(val)
+        if "after_abnormal_exit" in table and not cli_has("--after-abnormal-exit"):
+            options.after_abnormal_exit = _parse_hook_command(
+                section_name, "after_abnormal_exit", table["after_abnormal_exit"]
+            )
+        if "after_failed_trial" in table and not cli_has("--after-failed-trial"):
+            options.after_failed_trial = _parse_hook_command(
+                section_name, "after_failed_trial", table["after_failed_trial"]
+            )
+        if allow_runner_tables and "runner" in table and not cli_has("--runner"):
+            val = table["runner"]
+            if val not in {"spawn", "forkserver"}:
+                raise ValueError(f"invalid {section_name}.runner: {val!r}")
+            options.runner = val
+        if "format" in table and not cli_has("--format"):
+            val = table["format"]
+            if val not in {"text", "json", "jsonl", "sarif"}:
+                raise ValueError(f"invalid {section_name}.format: {val!r}")
+            options.format = val
+        if "baseline" in table and not cli_has("--baseline"):
+            val = table["baseline"]
+            if not isinstance(val, str):
+                raise ValueError(f"{section_name}.baseline must be a string path")
+            options.baseline = Path(val)
+        if "baseline_log" in table and not cli_has("--baseline-log"):
+            val = table["baseline_log"]
+            if not isinstance(val, str):
+                raise ValueError(f"{section_name}.baseline_log must be a string path")
+            options.baseline_log = Path(val)
+        if "since" in table and not cli_has("--since"):
+            val = table["since"]
+            if not isinstance(val, str):
+                raise ValueError(f"{section_name}.since must be a string")
+            options.since = val
+        if "shard" in table and not cli_has("--shard"):
+            val = table["shard"]
+            if not isinstance(val, str):
+                raise ValueError(f"{section_name}.shard must be a string")
+            options.shard = val
+
+        known_keys = (
+            set(bool_map)
+            | set(list_map)
+            | {
+                "paths",
+                "mutators",
+                "jobs",
+                "timeout",
+                "baseline_timeout",
+                "kill_grace",
+                "after_abnormal_exit",
+                "after_failed_trial",
+                "skip_killed_from",
+                "format",
+                "baseline",
+                "baseline_log",
+                "since",
+                "shard",
+            }
+        )
+        if allow_runner_tables:
+            known_keys |= {"runner", "spawn", "forkserver"}
+        unknown_keys = sorted(key for key in table if key not in known_keys)
+        if unknown_keys and not options.quiet:
+            tool_ver = _version()
+            sorted_known = sorted(known_keys)
+            for key in unknown_keys:
+                suggestion = difflib.get_close_matches(
+                    key, sorted_known, n=1, cutoff=0.6
+                )
+                hint = f" — did you mean {suggestion[0]!r}?" if suggestion else ""
+                print(
+                    f"targeted-mutation-python {tool_ver}: unknown key {clean(repr(key))} "
+                    f"in {section_name} (ignored){hint}",
+                    file=sys.stderr,
+                )
+
+    cli_paths_supplied = bool(options.paths)
+    for runner_key in ("spawn", "forkserver"):
+        if runner_key in config and not isinstance(config[runner_key], dict):
+            raise ValueError(f"[tool.tmt.{runner_key}] must be a table")
+
+    _apply_table(
+        config,
+        "[tool.tmt]",
+        allow_runner_tables=True,
+        cli_paths_supplied=cli_paths_supplied,
     )
-    unknown_keys = sorted(key for key in config if key not in known_keys)
-    if unknown_keys and not options.quiet:
-        tool_ver = _version()
-        sorted_known = sorted(known_keys)
-        for key in unknown_keys:
-            suggestion = difflib.get_close_matches(key, sorted_known, n=1, cutoff=0.6)
-            hint = f" — did you mean {suggestion[0]!r}?" if suggestion else ""
+    if (
+        options.runner == "forkserver"
+        and not cli_has("--runner")
+        and not forkserver_supported()
+    ):
+        options.runner = "spawn"
+        if not options.quiet:
             print(
-                f"targeted-mutation-python {tool_ver}: unknown key {clean(repr(key))} "
-                f"in [tool.tmt] (ignored){hint}",
+                "targeted-mutation-python: [tool.tmt].runner = 'forkserver' is "
+                "supported on Linux only; falling back to 'spawn'",
                 file=sys.stderr,
             )
+    runner_table = config.get(options.runner)
+    if isinstance(runner_table, dict):
+        _apply_table(
+            runner_table,
+            f"[tool.tmt.{options.runner}]",
+            allow_runner_tables=False,
+            cli_paths_supplied=cli_paths_supplied,
+        )
 
 
 def atomic_text(path, text):
@@ -477,6 +568,64 @@ def baseline_ids(path):
     return set(load_baseline(path))
 
 
+def load_killed_ids(paths: list[Path]) -> frozenset[str]:
+    killed: set[str] = set()
+    for path in paths:
+        raw = path.read_text(encoding="utf-8")
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+            for item in parsed["results"]:
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"invalid report entry in --skip-killed-from: {path}"
+                    )
+                if item.get("status") == "killed":
+                    fid = item.get("id")
+                    if not isinstance(fid, str) or not fid:
+                        raise ValueError(
+                            f"invalid killed ID in --skip-killed-from: {path}"
+                        )
+                    killed.add(fid)
+            continue
+        saw_row = False
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"invalid JSONL report file for --skip-killed-from: {path}:{lineno}"
+                ) from error
+            row_type = row.get("type") if isinstance(row, dict) else None
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row_type, str)
+                or row_type not in {"result", "summary", "error"}
+            ):
+                raise ValueError(
+                    f"invalid JSONL row in --skip-killed-from: {path}:{lineno}"
+                )
+            saw_row = True
+            if row_type == "result" and row.get("status") == "killed":
+                fid = row.get("id")
+                if not isinstance(fid, str) or not fid:
+                    raise ValueError(
+                        f"invalid killed ID in --skip-killed-from: {path}:{lineno}"
+                    )
+                killed.add(fid)
+        if not saw_row:
+            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
+    return frozenset(killed)
+
+
 def run_analyze(arguments):
     parser = analysis_parser()
     pytest_args = []
@@ -512,6 +661,10 @@ def run_analyze(arguments):
         not options.after_abnormal_exit.strip() or "\x00" in options.after_abnormal_exit
     ):
         parser.error("--after-abnormal-exit must be non-empty and contain no NUL bytes")
+    if isinstance(options.after_failed_trial, str) and (
+        not options.after_failed_trial.strip() or "\x00" in options.after_failed_trial
+    ):
+        parser.error("--after-failed-trial must be non-empty and contain no NUL bytes")
     if options.undo_changes and not options.since:
         parser.error("--undo-changes requires --since")
     if options.replace_baseline and not options.write_baseline:
@@ -536,17 +689,22 @@ def run_analyze(arguments):
         if options.write_baseline
         else ()
     )
-    paths = tuple(
-        path.resolve()
-        for path in (
-            options.output,
-            options.checkpoint,
-            options.write_baseline,
-            options.baseline,
-            options.baseline_log,
+    skip_killed_paths = tuple(path.resolve() for path in options.skip_killed_from)
+    paths = (
+        tuple(
+            path.resolve()
+            for path in (
+                options.output,
+                options.checkpoint,
+                options.write_baseline,
+                options.baseline,
+                options.baseline_log,
+            )
+            if path
         )
-        if path
-    ) + lock_files
+        + skip_killed_paths
+        + lock_files
+    )
     writable = [
         path.resolve()
         for path in (
@@ -557,16 +715,23 @@ def run_analyze(arguments):
         )
         if path
     ]
-    if len(set(writable)) != len(writable) or (
-        options.baseline
-        and options.baseline.resolve()
-        in {
-            path.resolve()
-            for path in (options.output, options.checkpoint, options.baseline_log)
-            if path
-        }
+    writable_set = set(writable)
+    if (
+        len(writable_set) != len(writable)
+        or (
+            options.baseline
+            and options.baseline.resolve()
+            in {
+                path.resolve()
+                for path in (options.output, options.checkpoint, options.baseline_log)
+                if path
+            }
+        )
+        or any(path in writable_set for path in skip_killed_paths)
     ):
-        parser.error("report, baseline, baseline-log and checkpoint paths must be distinct")
+        parser.error(
+            "report, baseline, baseline-log, skip-killed-from and checkpoint paths must be distinct"
+        )
     root = options.root.resolve()
     test_args = (*options.test, *pytest_args)
     if not options.list:
@@ -575,6 +740,11 @@ def run_analyze(arguments):
         root, options.paths, options.lines, options.since, tuple(options.exclude)
     )
     previous = load_baseline(options.baseline) if options.baseline else {}
+    skip_killed_ids = (
+        load_killed_ids(options.skip_killed_from)
+        if options.skip_killed_from
+        else frozenset()
+    )
     def _emit_progress(done, total, killed, gaps, incomplete):
         print(
             f"targeted-mutation-python: {done}/{total} evaluated "
@@ -593,6 +763,7 @@ def run_analyze(arguments):
             baseline_timeout=options.baseline_timeout,
             kill_grace=options.kill_grace,
             after_abnormal_exit=options.after_abnormal_exit,
+            after_failed_trial=options.after_failed_trial,
             deterministic=options.deterministic,
             verify_survivors=options.verify_survivors,
             audit=options.audit,
@@ -600,6 +771,7 @@ def run_analyze(arguments):
             shard=(index, count),
             excluded_rules=tuple(options.exclude_rule),
             only_ids=tuple(options.only_ids),
+            skip_killed_ids=skip_killed_ids,
             checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
             checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
             output_files=paths,

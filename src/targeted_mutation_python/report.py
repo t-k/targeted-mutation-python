@@ -74,6 +74,8 @@ def counts(report):
         result["forkserver_runs"] = report.forkserver_runs
     if report.suppressed_killed:
         result["suppressed_killed"] = report.suppressed_killed
+    if report.skipped_killed:
+        result["skipped_killed"] = report.skipped_killed
     return result
 
 

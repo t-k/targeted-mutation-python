@@ -149,8 +149,10 @@ def _remap_test_args(
     return remapped
 
 
-def summarize_signature_diff(trial: Trial, baseline: Trial, limit: int = 3) -> str:
-    """Return a concise description of the first differences between trial and baseline."""
+def describe_signature_diff(
+    trial: Trial, baseline: Trial, limit: int = 5
+) -> dict | None:
+    """Return structured details of the first differences between trial and baseline."""
     if trial.collected != baseline.collected:
         base_set = set(baseline.collected)
         trial_set = set(trial.collected)
@@ -158,23 +160,78 @@ def summarize_signature_diff(trial: Trial, baseline: Trial, limit: int = 3) -> s
         removed = [n for n in baseline.collected if n not in trial_set]
         parts = []
         if added:
-            parts.append(f"added {', '.join(added[:limit])}")
+            shown = ", ".join(added[:limit])
+            if len(added) > limit:
+                shown = f"{shown} (+{len(added) - limit} more)"
+            parts.append(f"added {shown}")
         if removed:
-            parts.append(f"missing {', '.join(removed[:limit])}")
+            shown = ", ".join(removed[:limit])
+            if len(removed) > limit:
+                shown = f"{shown} (+{len(removed) - limit} more)"
+            parts.append(f"missing {shown}")
         if not parts:
-            parts.append(
-                f"order changed ({len(trial.collected)} vs {len(baseline.collected)} tests)"
-            )
-        return "; ".join(parts)
+            trial_counts = Counter(trial.collected)
+            base_counts = Counter(baseline.collected)
+            if trial_counts != base_counts:
+                dup_diffs = []
+                dup_items = []
+                for node in dict.fromkeys((*baseline.collected, *trial.collected)):
+                    b_cnt = base_counts[node]
+                    t_cnt = trial_counts[node]
+                    if b_cnt != t_cnt:
+                        dup_diffs.append(f"{node}: {b_cnt} -> {t_cnt}")
+                        dup_items.append(
+                            {"nodeid": node, "baseline": b_cnt, "trial": t_cnt}
+                        )
+                        if len(dup_diffs) >= limit:
+                            break
+                return {
+                    "kind": "collected-duplicates",
+                    "trial_count": len(trial.collected),
+                    "baseline_count": len(baseline.collected),
+                    "differences": dup_items,
+                    "summary": (
+                        f"duplicate test counts changed ({'; '.join(dup_diffs)})"
+                        if dup_diffs
+                        else f"duplicate test counts changed ({len(trial.collected)} vs {len(baseline.collected)} tests)"
+                    ),
+                }
+            summary = f"order changed ({len(trial.collected)} vs {len(baseline.collected)} tests)"
+            return {
+                "kind": "collected-order",
+                "trial_count": len(trial.collected),
+                "baseline_count": len(baseline.collected),
+                "summary": summary,
+            }
+        return {
+            "kind": "collected",
+            "added": added[:limit],
+            "added_total": len(added),
+            "missing": removed[:limit],
+            "missing_total": len(removed),
+            "summary": "; ".join(parts),
+        }
     if trial.started != baseline.started:
         for idx, (exp, got) in enumerate(zip(baseline.started, trial.started, strict=False)):
             if exp != got:
-                return f"execution order diverged at #{idx + 1}: expected {exp}, got {got}"
-        return f"started {len(trial.started)} tests vs baseline {len(baseline.started)}"
+                return {
+                    "kind": "started-order",
+                    "position": idx + 1,
+                    "expected": exp,
+                    "got": got,
+                    "summary": f"execution order diverged at #{idx + 1}: expected {exp}, got {got}",
+                }
+        return {
+            "kind": "started-count",
+            "trial_count": len(trial.started),
+            "baseline_count": len(baseline.started),
+            "summary": f"started {len(trial.started)} tests vs baseline {len(baseline.started)}",
+        }
     if trial.outcomes != baseline.outcomes:
         base_map = {(n, p): o for n, p, o in baseline.outcomes}
         trial_map = {(n, p): o for n, p, o in trial.outcomes}
         diffs = []
+        items = []
         seen = set()
         for key in [*base_map, *trial_map]:
             if key in seen:
@@ -188,11 +245,54 @@ def summarize_signature_diff(trial: Trial, baseline: Trial, limit: int = 3) -> s
                 t_str = t_out or "missing"
                 label = node if phase == "call" else f"{node} ({phase})"
                 diffs.append(f"{label}: {b_str} -> {t_str}")
+                items.append(
+                    {
+                        "nodeid": node,
+                        "phase": phase,
+                        "baseline": b_str,
+                        "trial": t_str,
+                    }
+                )
                 if len(diffs) >= limit:
                     break
         if diffs:
-            return "; ".join(diffs)
-    return ""
+            return {
+                "kind": "outcomes",
+                "differences": items,
+                "summary": "; ".join(diffs),
+            }
+        for idx, (exp, got) in enumerate(
+            zip(baseline.outcomes, trial.outcomes, strict=False)
+        ):
+            if exp != got:
+                exp_label = exp[0] if exp[1] == "call" else f"{exp[0]} ({exp[1]})"
+                got_label = got[0] if got[1] == "call" else f"{got[0]} ({got[1]})"
+                return {
+                    "kind": "outcomes-order",
+                    "position": idx + 1,
+                    "expected": f"{exp_label}: {exp[2]}",
+                    "got": f"{got_label}: {got[2]}",
+                    "summary": (
+                        f"outcome sequence diverged at #{idx + 1}: "
+                        f"expected {exp_label}: {exp[2]}, got {got_label}: {got[2]}"
+                    ),
+                }
+        return {
+            "kind": "outcomes-count",
+            "trial_count": len(trial.outcomes),
+            "baseline_count": len(baseline.outcomes),
+            "summary": (
+                f"recorded {len(trial.outcomes)} outcomes vs "
+                f"baseline {len(baseline.outcomes)}"
+            ),
+        }
+    return None
+
+
+def summarize_signature_diff(trial: Trial, baseline: Trial, limit: int = 3) -> str:
+    """Return a concise description of the first differences between trial and baseline."""
+    info = describe_signature_diff(trial, baseline, limit=limit)
+    return info["summary"] if info is not None else ""
 
 
 def warm_matches(cold: Trial, warm: Trial) -> bool:
@@ -602,6 +702,7 @@ class Runner:
         args: tuple[str, ...],
         kill_grace: float = 2.0,
         after_abnormal_exit: str | tuple[str, ...] | None = None,
+        after_failed_trial: str | tuple[str, ...] | None = None,
         abnormal_exit_hook_timeout: float = 60.0,
     ):
         self.workspace = workspace
@@ -609,6 +710,7 @@ class Runner:
         self.args = args
         self.kill_grace = kill_grace
         self.after_abnormal_exit = after_abnormal_exit
+        self.after_failed_trial = after_failed_trial
         self.abnormal_exit_hook_timeout = abnormal_exit_hook_timeout
         self.running = set()
         self.lock = threading.Lock()
@@ -622,25 +724,39 @@ class Runner:
         self.forced_kills = 0
         self.abnormal_exit_hooks_run = 0
         self.abnormal_exit_hooks_failed = 0
+        self.failed_trial_hooks_run = 0
+        self.failed_trial_hooks_failed = 0
+        self.failed_trial_hook_error: str | None = None
         self.hook_warnings: list[str] = []
 
-    def _record_hook_warning(self, message: str) -> None:
+    def _record_hook_warning(self, message: str, *, failed_trial: bool = False) -> None:
         with self.lock:
-            self.abnormal_exit_hooks_failed += 1
+            if failed_trial:
+                self.failed_trial_hooks_failed += 1
+                if self.failed_trial_hook_error is None:
+                    self.failed_trial_hook_error = message
+            else:
+                self.abnormal_exit_hooks_failed += 1
             if len(self.hook_warnings) < 5:
                 self.hook_warnings.append(message)
 
-    def _run_abnormal_exit_hook(self, reason: str, status: int | None) -> None:
-        if not self.after_abnormal_exit or self.cancelled:
+    def _run_hook(
+        self,
+        command: str | tuple[str, ...] | None,
+        hook_name: str,
+        extra_env: dict[str, str],
+        *,
+        failed_trial: bool = False,
+    ) -> None:
+        if not command or self.cancelled:
             return
         argv = (
-            ["/bin/sh", "-c", self.after_abnormal_exit]
-            if isinstance(self.after_abnormal_exit, str)
-            else list(self.after_abnormal_exit)
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else list(command)
         )
         env = dict(os.environ)
-        env["TMT_ABNORMAL_EXIT_REASON"] = reason
-        env["TMT_ABNORMAL_EXIT_STATUS"] = "" if status is None else str(status)
+        env.update(extra_env)
         with self._hook_lock:
             proc = None
             hook_timed_out = False
@@ -650,7 +766,10 @@ class Runner:
                         with self.lock:
                             if self.cancelled:
                                 return
-                            self.abnormal_exit_hooks_run += 1
+                            if failed_trial:
+                                self.failed_trial_hooks_run += 1
+                            else:
+                                self.abnormal_exit_hooks_run += 1
                             proc = subprocess.Popen(
                                 argv,
                                 cwd=self.workspace.root,
@@ -682,7 +801,8 @@ class Runner:
                     if hook_timed_out:
                         if not self.cancelled:
                             self._record_hook_warning(
-                                f"after_abnormal_exit hook timed out after {self.abnormal_exit_hook_timeout:g}s"
+                                f"{hook_name} hook timed out after {self.abnormal_exit_hook_timeout:g}s",
+                                failed_trial=failed_trial,
                             )
                         return
                     if proc.returncode != 0 and not self.cancelled:
@@ -693,13 +813,37 @@ class Runner:
                         excerpt = tail_raw.decode(errors="replace").strip().splitlines()
                         tail = f": {excerpt[-1][:200]}" if excerpt else ""
                         self._record_hook_warning(
-                            f"after_abnormal_exit hook exited with code {proc.returncode}{tail}"
+                            f"{hook_name} hook exited with code {proc.returncode}{tail}",
+                            failed_trial=failed_trial,
                         )
             except (OSError, ValueError) as error:
                 if not self.cancelled:
                     self._record_hook_warning(
-                        f"after_abnormal_exit hook could not start: {error}"
+                        f"{hook_name} hook could not start: {error}",
+                        failed_trial=failed_trial,
                     )
+
+    def _run_abnormal_exit_hook(self, reason: str, status: int | None) -> None:
+        self._run_hook(
+            self.after_abnormal_exit,
+            "after_abnormal_exit",
+            {
+                "TMT_ABNORMAL_EXIT_REASON": reason,
+                "TMT_ABNORMAL_EXIT_STATUS": "" if status is None else str(status),
+            },
+            failed_trial=False,
+        )
+
+    def _run_failed_trial_hook(self, reason: str, status: int | None) -> None:
+        self._run_hook(
+            self.after_failed_trial,
+            "after_failed_trial",
+            {
+                "TMT_FAILED_TRIAL_REASON": reason,
+                "TMT_FAILED_TRIAL_STATUS": "" if status is None else str(status),
+            },
+            failed_trial=True,
+        )
 
     def _record_timeout(self, grace_expired: bool) -> None:
         with self.lock:
@@ -767,6 +911,7 @@ class Runner:
                     try:
                         return server.wait(self.timeout), False
                     except TimeoutError:
+                        self._thread_local.timeout_wall = wall_time()
                         server.timeout()
                         status = server.wait(self.kill_grace + 2.0)
                         grace_expired = self.kill_grace <= 0 or status == -int(
@@ -913,8 +1058,11 @@ class Runner:
                 request = sandbox / "request.json"
                 response = sandbox / "response.json"
                 log = sandbox / "pytest.log"
+                track_trial_progress = track_progress or route in {"physical", "overlay"}
                 progress_path = (
-                    sandbox / "baseline_progress.jsonl" if track_progress else None
+                    sandbox / "baseline_progress.jsonl"
+                    if track_trial_progress
+                    else None
                 )
                 data = (
                     {
@@ -1027,8 +1175,36 @@ class Runner:
                         else None
                     )
                     self._run_abnormal_exit_hook("timeout", status)
+                    if route in {"physical", "overlay"}:
+                        self._run_failed_trial_hook("timeout", status)
+                    timeout_detail = detail or "pytest timed out"
+                    if route in {"physical", "overlay"} and baseline_progress is not None:
+                        parts = []
+                        running = baseline_progress.get("running")
+                        if running is not None:
+                            parts.append(
+                                f"timed out during {running['nodeid']} "
+                                f"(>{running['elapsed_seconds']:.1f}s)"
+                            )
+                        completed = baseline_progress.get("completed", 0)
+                        collected = baseline_progress.get("collected")
+                        if collected is not None:
+                            parts.append(
+                                f"completed {completed}/{collected} tests before timeout"
+                            )
+                        elif completed:
+                            parts.append(
+                                f"completed {completed} tests before timeout"
+                            )
+                        if parts:
+                            summary_prefix = "; ".join(parts)
+                            timeout_detail = (
+                                f"{summary_prefix}\n{detail}"
+                                if detail
+                                else summary_prefix
+                            )
                     return Trial(
-                        detail=detail or "pytest timed out",
+                        detail=timeout_detail,
                         timed_out=True,
                         log_truncated=log_truncated,
                         log_saved=log_saved,
@@ -1050,6 +1226,8 @@ class Runner:
                         hook_reason = "exit" if status else "missing-response"
                         merged_detail = detail or f"worker exited with status {status}"
                     self._run_abnormal_exit_hook(hook_reason, status)
+                    if route in {"physical", "overlay"}:
+                        self._run_failed_trial_hook(hook_reason, status)
                     return Trial(
                         detail=merged_detail,
                         log_truncated=log_truncated,
@@ -1057,6 +1235,8 @@ class Runner:
                         log_save_error=log_save_error,
                     )
                 result = json.loads(response.read_text())
+                if route in {"physical", "overlay"} and result.get("code") not in (0, None):
+                    self._run_failed_trial_hook("failed", result.get("code"))
                 if result["outside"]:
                     return Trial(
                         detail=f"project modules imported outside the snapshot: {result['outside']}",

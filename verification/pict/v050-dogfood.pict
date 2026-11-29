@@ -1,0 +1,9 @@
+BaselineDiag: pass, instrumented_diff_tests, instrumented_diff_order, instrumented_failed, instrumented_timeout
+ConfigRunner: default_spawn, toml_runner_table, toml_forkserver_nonlinux, cli_override
+FailedHook: none, cli_ok, toml_list_ok, hook_fail
+SkipKilled: none, json_partial, jsonl_partial, all_killed
+TrialResult: killed, survived, timeout_mid_test, signal_crash
+
+IF [BaselineDiag] <> "pass" THEN [FailedHook] = "none" AND [SkipKilled] = "none" AND [TrialResult] = "survived";
+IF [SkipKilled] = "all_killed" THEN [FailedHook] = "none" AND [TrialResult] = "survived";
+IF [TrialResult] = "survived" AND [BaselineDiag] = "pass" THEN [FailedHook] <> "hook_fail";
