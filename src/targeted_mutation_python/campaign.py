@@ -31,7 +31,7 @@ from .model import (
     Sample,
 )
 from .revert import reversions
-from .runner import Runner, Trial
+from .runner import Runner, Trial, summarize_signature_diff
 from .scope import Selection, previous_files, test_file
 from .witness import suggestions, synthesize_in_test_assertion, verify
 from .workspace import Workspace
@@ -64,6 +64,7 @@ class Options:
     timeout: float | None = None
     baseline_timeout: float | None = None
     kill_grace: float = 2.0
+    after_abnormal_exit: str | tuple[str, ...] | None = None
     deterministic: bool = False
     verify_survivors: bool = False
     audit: bool = False
@@ -114,6 +115,7 @@ class Report:
     interrupted: bool = False
     suppressed_killed: int = 0
     ignore_warnings: tuple[str, ...] = ()
+    hook_warnings: tuple[str, ...] = ()
     forkserver_warning: str | None = None
     pruning_warning: str | None = None
     auto_excluded: tuple[str, ...] = ()
@@ -147,6 +149,9 @@ class BaselineError(RuntimeError):
         trial: Trial,
         log_path: Path | None = None,
         auto_excluded: tuple[str, ...] = (),
+        hook_warnings: tuple[str, ...] = (),
+        graceful_timeouts: int = 0,
+        forced_kills: int = 0,
     ):
         self.kind = kind
         self.summary = summary
@@ -158,7 +163,11 @@ class BaselineError(RuntimeError):
         self.log_path = log_path if trial.log_saved else None
         self.log_save_error = trial.log_save_error
         self.auto_excluded = auto_excluded
+        self.hook_warnings = tuple(hook_warnings)
+        self.graceful_timeouts = graceful_timeouts
+        self.forced_kills = forced_kills
         self.exit_code = trial.code
+        self.baseline_progress = trial.baseline_progress
         super().__init__("\n".join(self.format_lines()))
 
     def to_dict(self) -> dict:
@@ -182,12 +191,37 @@ class BaselineError(RuntimeError):
             "detail": "\n".join(clean_lines(self.detail)) if self.detail else "",
             "truncated": self.truncated,
         }
+        if self.baseline_progress is not None:
+            bp = self.baseline_progress
+            if bp.get("collected") is not None:
+                error["collected_tests"] = bp["collected"]
+            error["completed_tests"] = bp.get("completed", 0)
+            running = bp.get("running")
+            if running is not None:
+                error["timed_out_test"] = {
+                    "nodeid": clean(running["nodeid"]),
+                    "elapsed_seconds": running["elapsed_seconds"],
+                }
+            file_timings = bp.get("file_timings") or []
+            if file_timings:
+                error["file_timings"] = [
+                    {
+                        "file": clean(item["file"]),
+                        "tests": item["tests"],
+                        "duration_seconds": item["duration_seconds"],
+                    }
+                    for item in file_timings
+                ]
         if self.log_path is not None:
             error["baseline_log"] = str(self.log_path)
         if self.log_save_error is not None:
             error["baseline_log_error"] = clean(self.log_save_error)
         if self.auto_excluded:
             error["snapshot_excluded"] = list(self.auto_excluded)
+        if self.hook_warnings:
+            error["hook_warnings"] = [clean(w) for w in self.hook_warnings]
+        error["graceful_timeouts"] = self.graceful_timeouts
+        error["forced_kills"] = self.forced_kills
         return {"schema": 1, "exit_code": 1, "error": error}
 
     def format_lines(self) -> list[str]:
@@ -197,6 +231,37 @@ class BaselineError(RuntimeError):
         if self.exit_code is not None:
             header = f"{header} (pytest exit code {self.exit_code})"
         lines = [header]
+        has_progress_summary = False
+        if self.baseline_progress is not None:
+            bp = self.baseline_progress
+            running = bp.get("running")
+            completed = bp.get("completed", 0)
+            collected = bp.get("collected")
+            file_timings = bp.get("file_timings") or []
+            if running is not None:
+                has_progress_summary = True
+                lines.append(
+                    f"timed out during: {clean(running['nodeid'])} "
+                    f"(>{running['elapsed_seconds']:.1f}s)"
+                )
+            if collected is not None:
+                has_progress_summary = True
+                lines.append(
+                    f"completed {completed}/{collected} tests before timeout"
+                )
+            elif completed:
+                has_progress_summary = True
+                lines.append(f"completed {completed} tests before timeout")
+            if file_timings:
+                has_progress_summary = True
+                lines.append("slowest completed test files:")
+                for item in file_timings[:8]:
+                    lines.append(
+                        f"  {clean(item['file'])}: {item['duration_seconds']:.2f}s "
+                        f"({item['tests']} tests)"
+                    )
+                if len(file_timings) > 8:
+                    lines.append(f"  ... and {len(file_timings) - 8} more file(s)")
         if self.first_failure is not None:
             nodeid = "".join(clean_lines(self.first_failure.get("nodeid", "")))
             when = self.first_failure.get("when", "call")
@@ -207,11 +272,11 @@ class BaselineError(RuntimeError):
                     lines.append(f"  {line}")
             if self.first_failure.get("truncated"):
                 lines.append("  ... [first failure message truncated]")
-        elif self.detail:
+        elif self.detail and not has_progress_summary:
             for line in clean_lines(self.detail):
                 if line:
                     lines.append(f"  {line}")
-        if self.truncated:
+        if self.truncated or (has_progress_summary and self.detail and self.log_path is None):
             lines.append(
                 "output truncated; rerun with -- -x or --baseline-log PATH for full output"
             )
@@ -227,6 +292,8 @@ class BaselineError(RuntimeError):
                 f"skipped Cargo build output in snapshot: {skipped} "
                 "(override with --copy-include)"
             )
+        for warning in self.hook_warnings:
+            lines.append(f"warning: {clean(warning)}")
         return lines
 
 
@@ -371,20 +438,45 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
     elif trial.code not in (0, 1):
         reason = f"pytest exited with code {trial.code}"
     elif trial.collected != baseline.collected:
-        reason = "pytest collected test inventory differed from baseline"
+        diff = summarize_signature_diff(trial, baseline)
+        reason = (
+            f"pytest collected test inventory differed from baseline ({diff})"
+            if diff
+            else "pytest collected test inventory differed from baseline"
+        )
     elif trial.code == 0 and trial.signature != baseline.signature:
-        reason = "pytest test outcomes differed from baseline"
+        diff = summarize_signature_diff(trial, baseline)
+        reason = (
+            f"pytest test outcomes differed from baseline ({diff})"
+            if diff
+            else "pytest test outcomes differed from baseline"
+        )
     elif trial.code == 1 and not trial.failure_after_activation:
+        failing = (
+            trial.first_failure.get("nodeid", "")
+            if isinstance(trial.first_failure, dict)
+            else ""
+        )
+        where = f" in {failing}" if failing else ""
         if baseline.spawned or trial.spawned:
             reason = (
-                "pytest failed without activating the mutation in the main process "
+                f"pytest failed{where} without activating the mutation in the main process "
                 "(execution inside spawned subprocesses is not observed; "
                 "pass --trace-subprocesses to track Python subprocesses)"
             )
         else:
-            reason = "pytest failed without activating the mutation in the failing test"
+            reason = (
+                f"pytest failed{where} without activating the mutation in the failing test"
+            )
     elif trial.code == 1 and trial.started != baseline.started[: len(trial.started)]:
-        reason = "pytest test execution order differed from baseline"
+        mismatch = ""
+        for idx, (exp, got) in enumerate(
+            zip(baseline.started, trial.started, strict=False)
+        ):
+            if exp != got:
+                mismatch = f" at #{idx + 1}: expected {exp}, got {got}"
+                break
+        reason = f"pytest test execution order differed from baseline{mismatch}"
     elif not trial.active and (baseline.spawned or trial.spawned):
         reason = "mutation was not activated in the main process (subprocess was spawned)"
     elif not trial.active and not trial.activation_known:
@@ -779,19 +871,23 @@ class Campaign:
                 initial_timeout,
                 self.options.test_args,
                 kill_grace=self.options.kill_grace,
+                after_abnormal_exit=self.options.after_abnormal_exit,
             )
             resources.callback(runner.close)
             started = monotonic()
             target_paths = sorted({site.source.path for site in sites})
             try:
                 baseline = runner.execute(
-                    coverage_paths=target_paths, save_log=self.options.baseline_log
+                    coverage_paths=target_paths,
+                    save_log=self.options.baseline_log,
+                    track_progress=True,
                 )
             except KeyboardInterrupt:
                 runner.cancel()
                 report.interrupted = True
                 report.graceful_timeouts += runner.graceful_timeouts
                 report.forced_kills += runner.forced_kills
+                report.hook_warnings = tuple(runner.hook_warnings)
                 return report
             baseline_elapsed = monotonic() - started
             if not baseline.passed:
@@ -818,6 +914,9 @@ class Campaign:
                     baseline,
                     self.options.baseline_log,
                     report.auto_excluded,
+                    hook_warnings=tuple(runner.hook_warnings),
+                    graceful_timeouts=runner.graceful_timeouts,
+                    forced_kills=runner.forced_kills,
                 )
             if baseline.log_save_error is not None:
                 raise OSError(
@@ -837,6 +936,7 @@ class Campaign:
                         observations=observe,
                         extra_observations=extra_observe,
                         save_log=self.options.baseline_log,
+                        track_progress=True,
                     )
                     if (observe or extra_observe)
                     else baseline
@@ -847,6 +947,7 @@ class Campaign:
                 report.tests = len(baseline.collected)
                 report.graceful_timeouts += runner.graceful_timeouts
                 report.forced_kills += runner.forced_kills
+                report.hook_warnings = tuple(runner.hook_warnings)
                 return report
             runner.timeout = trial_timeout
             if not probe.passed or probe.signature != baseline.signature:
@@ -862,6 +963,9 @@ class Campaign:
                     probe,
                     self.options.baseline_log,
                     report.auto_excluded,
+                    hook_warnings=tuple(runner.hook_warnings),
+                    graceful_timeouts=runner.graceful_timeouts,
+                    forced_kills=runner.forced_kills,
                 )
             if probe.log_save_error is not None:
                 raise OSError(
@@ -918,6 +1022,7 @@ class Campaign:
                     for key, value in asdict(self.options).items()
                     if key
                     not in {
+                        "after_abnormal_exit",
                         "baseline_timeout",
                         "checkpoint",
                         "checkpoint_reset_on_mismatch",
@@ -969,6 +1074,7 @@ class Campaign:
                         report.graceful_timeouts += runner.graceful_timeouts
                         report.forced_kills += runner.forced_kills
                         report.forkserver_runs = runner.forkserver_runs
+                        report.hook_warnings = tuple(runner.hook_warnings)
                         return report
                 self._dispatch(
                     mutants,
@@ -995,6 +1101,7 @@ class Campaign:
             report.graceful_timeouts += runner.graceful_timeouts
             report.forced_kills += runner.forced_kills
             report.forkserver_runs = runner.forkserver_runs
+            report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
             return report
 
     def _dispatch(
@@ -1183,7 +1290,11 @@ class Campaign:
             elif path.is_file():
                 path.unlink()
         runner = Runner(
-            older, timeout, self.options.test_args, kill_grace=self.options.kill_grace
+            older,
+            timeout,
+            self.options.test_args,
+            kill_grace=self.options.kill_grace,
+            after_abnormal_exit=self.options.after_abnormal_exit,
         )
         try:
             baseline = runner.execute()
@@ -1256,6 +1367,7 @@ class Campaign:
         finally:
             report.graceful_timeouts += runner.graceful_timeouts
             report.forced_kills += runner.forced_kills
+            report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
 
     def _evaluate(
         self,
@@ -1421,13 +1533,27 @@ class Campaign:
             evidence = "source-replay" if storage == "physical" else "replayed"
             if status == "error":
                 detail = error_reason(trial, expected_baseline, run)
-            elif status in INCOMPLETE:
-                detail = trial.detail
-            elif status == "killed" and self.options.only_ids and trial.first_failure:
-                nodeid = trial.first_failure.get("nodeid") or ""
+            elif status == "unstable":
+                failure_info = trial.first_activated_failure or trial.first_failure
+                nodeid = (
+                    failure_info.get("nodeid", "")
+                    if isinstance(failure_info, dict)
+                    else ""
+                )
                 if nodeid and not obs_test:
                     obs_test = nodeid
-                msg = (trial.first_failure.get("message") or "").strip()
+                prefix = f"unexpected failure in {nodeid}" if nodeid else "unexpected test failure on observation-equivalent edit"
+                detail = f"{prefix}: {trial.detail}" if trial.detail else prefix
+            elif status in INCOMPLETE:
+                detail = trial.detail
+            elif status == "killed" and self.options.only_ids and (
+                trial.first_activated_failure or trial.first_failure
+            ):
+                failure_info = trial.first_activated_failure or trial.first_failure
+                nodeid = failure_info.get("nodeid") or ""
+                if nodeid and not obs_test:
+                    obs_test = nodeid
+                msg = (failure_info.get("message") or "").strip()
                 last_line = msg.splitlines()[-1].strip() if msg else ""
                 detail = f"killed by {nodeid}: {last_line}" if nodeid and last_line else (
                     f"killed by {nodeid}" if nodeid else last_line

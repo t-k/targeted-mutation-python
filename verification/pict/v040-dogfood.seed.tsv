@@ -1,0 +1,11 @@
+TrialOutcome	AbnormalHook	BaselineState	LogExtra	Format
+passed	none	pass	none	json
+passed	none	pass	none	jsonl
+timeout_graceful	cli_ok	pass	none	json
+timeout_forced	toml_list_ok	pass	none	json
+signal_crash	hook_fail	pass	none	text
+passed	cli_ok	timeout_mid_test	none	json
+passed	none	timeout_mid_test	none	text
+passed	none	timeout_no_progress	none	json
+killed	none	pass	key_only	json
+passed	none	pass	key_and_value	text

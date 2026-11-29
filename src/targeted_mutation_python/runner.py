@@ -18,6 +18,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
+from time import time as wall_time
 
 from .checkpoint import VOLATILE_ENV
 from .discovery import load_source
@@ -83,6 +84,8 @@ class Trial:
     extra_observations: dict[str, object] = field(default_factory=dict)
     chain_hits: dict[str, tuple[int, bool]] = field(default_factory=dict)
     kill_grace_expired: bool = False
+    baseline_progress: dict | None = None
+    first_activated_failure: dict | None = None
 
     @property
     def signature(self):
@@ -146,6 +149,52 @@ def _remap_test_args(
     return remapped
 
 
+def summarize_signature_diff(trial: Trial, baseline: Trial, limit: int = 3) -> str:
+    """Return a concise description of the first differences between trial and baseline."""
+    if trial.collected != baseline.collected:
+        base_set = set(baseline.collected)
+        trial_set = set(trial.collected)
+        added = [n for n in trial.collected if n not in base_set]
+        removed = [n for n in baseline.collected if n not in trial_set]
+        parts = []
+        if added:
+            parts.append(f"added {', '.join(added[:limit])}")
+        if removed:
+            parts.append(f"missing {', '.join(removed[:limit])}")
+        if not parts:
+            parts.append(
+                f"order changed ({len(trial.collected)} vs {len(baseline.collected)} tests)"
+            )
+        return "; ".join(parts)
+    if trial.started != baseline.started:
+        for idx, (exp, got) in enumerate(zip(baseline.started, trial.started, strict=False)):
+            if exp != got:
+                return f"execution order diverged at #{idx + 1}: expected {exp}, got {got}"
+        return f"started {len(trial.started)} tests vs baseline {len(baseline.started)}"
+    if trial.outcomes != baseline.outcomes:
+        base_map = {(n, p): o for n, p, o in baseline.outcomes}
+        trial_map = {(n, p): o for n, p, o in trial.outcomes}
+        diffs = []
+        seen = set()
+        for key in [*base_map, *trial_map]:
+            if key in seen:
+                continue
+            seen.add(key)
+            b_out = base_map.get(key)
+            t_out = trial_map.get(key)
+            if b_out != t_out:
+                node, phase = key
+                b_str = b_out or "missing"
+                t_str = t_out or "missing"
+                label = node if phase == "call" else f"{node} ({phase})"
+                diffs.append(f"{label}: {b_str} -> {t_str}")
+                if len(diffs) >= limit:
+                    break
+        if diffs:
+            return "; ".join(diffs)
+    return ""
+
+
 def warm_matches(cold: Trial, warm: Trial) -> bool:
     return (
         warm.passed
@@ -157,6 +206,122 @@ def warm_matches(cold: Trial, warm: Trial) -> bool:
         and not cold.startup_hooks
         and not warm.startup_hooks
     )
+
+
+def warm_mismatch_reason(cold: Trial, warm: Trial) -> str:
+    reasons = []
+    if not warm.passed:
+        if warm.first_failure and warm.first_failure.get("nodeid"):
+            reasons.append(f"warm run failed in {warm.first_failure['nodeid']}")
+        else:
+            reasons.append(f"warm run did not pass (code {warm.code})")
+    elif cold.signature != warm.signature:
+        diff = summarize_signature_diff(warm, cold)
+        reasons.append(
+            f"test outcomes differed ({diff})" if diff else "test outcomes differed"
+        )
+    if cold.observation_digest != warm.observation_digest:
+        reasons.append("observation digest differed")
+    if cold.spawned != warm.spawned:
+        reasons.append("subprocess spawn detection differed")
+    if cold.bypassed != warm.bypassed:
+        reasons.append("import-hook bypass detection differed")
+    if cold.pytest_origin != warm.pytest_origin:
+        reasons.append("pytest module origin differed")
+    if cold.startup_hooks or warm.startup_hooks:
+        reasons.append("custom Python startup hooks detected")
+    if not reasons:
+        return "warm baseline did not match the fresh baseline"
+    return f"warm baseline did not match the fresh baseline ({'; '.join(reasons)})"
+
+
+def _parse_baseline_progress(
+    progress_path: Path, now_wall: float, timeout_wall: float | None = None
+) -> dict | None:
+    if not progress_path.exists():
+        return None
+    try:
+        raw_lines = progress_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    collected: int | None = None
+    completed = 0
+    running_node: str | None = None
+    running_wall: float | None = None
+    file_durations: dict[str, float] = {}
+    file_counts: dict[str, int] = {}
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        event = entry.get("e")
+        if event == "collected" and isinstance(entry.get("n"), int):
+            collected = entry["n"]
+        elif event == "start" and isinstance(entry.get("nodeid"), str):
+            wall = entry.get("wall")
+            start_wall = float(wall) if isinstance(wall, (int, float)) else None
+            if (
+                timeout_wall is not None
+                and start_wall is not None
+                and start_wall >= timeout_wall
+            ):
+                # Test started during kill-grace after timeout was triggered.
+                break
+            running_node = entry["nodeid"]
+            running_wall = start_wall
+        elif event == "end" and isinstance(entry.get("nodeid"), str):
+            end_wall = entry.get("wall")
+            if (
+                timeout_wall is not None
+                and isinstance(end_wall, (int, float))
+                and float(end_wall) >= timeout_wall
+            ):
+                # Test unwound after the timeout signal was sent; keep it as timed_out_test.
+                break
+            nodeid = entry["nodeid"]
+            dur = entry.get("d")
+            duration = max(0.0, float(dur)) if isinstance(dur, (int, float)) else 0.0
+            completed += 1
+            file_key = nodeid.split("::", 1)[0]
+            file_durations[file_key] = file_durations.get(file_key, 0.0) + duration
+            file_counts[file_key] = file_counts.get(file_key, 0) + 1
+            if running_node == nodeid:
+                running_node = None
+                running_wall = None
+    if collected is None and completed == 0 and running_node is None:
+        return None
+    running = None
+    if running_node is not None:
+        ref_wall = timeout_wall if timeout_wall is not None else now_wall
+        elapsed = (
+            max(0.0, ref_wall - running_wall) if running_wall is not None else 0.0
+        )
+        running = {
+            "nodeid": running_node,
+            "elapsed_seconds": round(elapsed, 3),
+        }
+    file_timings = sorted(
+        [
+            {
+                "file": fname,
+                "tests": file_counts[fname],
+                "duration_seconds": round(dur, 3),
+            }
+            for fname, dur in file_durations.items()
+        ],
+        key=lambda item: (-item["duration_seconds"], item["file"]),
+    )
+    return {
+        "collected": collected,
+        "completed": completed,
+        "running": running,
+        "file_timings": file_timings,
+    }
 
 
 def signal_group(pid: int, sig: signal.Signals) -> None:
@@ -436,19 +601,105 @@ class Runner:
         timeout: float,
         args: tuple[str, ...],
         kill_grace: float = 2.0,
+        after_abnormal_exit: str | tuple[str, ...] | None = None,
+        abnormal_exit_hook_timeout: float = 60.0,
     ):
         self.workspace = workspace
         self.timeout = timeout
         self.args = args
         self.kill_grace = kill_grace
+        self.after_abnormal_exit = after_abnormal_exit
+        self.abnormal_exit_hook_timeout = abnormal_exit_hook_timeout
         self.running = set()
         self.lock = threading.Lock()
+        self._hook_lock = threading.Lock()
+        self._thread_local = threading.local()
         self.cancelled = False
         self.forkservers = None
         self.active_forkservers = set()
         self.forkserver_runs = 0
         self.graceful_timeouts = 0
         self.forced_kills = 0
+        self.abnormal_exit_hooks_run = 0
+        self.abnormal_exit_hooks_failed = 0
+        self.hook_warnings: list[str] = []
+
+    def _record_hook_warning(self, message: str) -> None:
+        with self.lock:
+            self.abnormal_exit_hooks_failed += 1
+            if len(self.hook_warnings) < 5:
+                self.hook_warnings.append(message)
+
+    def _run_abnormal_exit_hook(self, reason: str, status: int | None) -> None:
+        if not self.after_abnormal_exit or self.cancelled:
+            return
+        argv = (
+            ["/bin/sh", "-c", self.after_abnormal_exit]
+            if isinstance(self.after_abnormal_exit, str)
+            else list(self.after_abnormal_exit)
+        )
+        env = dict(os.environ)
+        env["TMT_ABNORMAL_EXIT_REASON"] = reason
+        env["TMT_ABNORMAL_EXIT_STATUS"] = "" if status is None else str(status)
+        with self._hook_lock:
+            proc = None
+            hook_timed_out = False
+            try:
+                with tempfile.TemporaryFile(mode="w+b") as out_file:
+                    try:
+                        with self.lock:
+                            if self.cancelled:
+                                return
+                            self.abnormal_exit_hooks_run += 1
+                            proc = subprocess.Popen(
+                                argv,
+                                cwd=self.workspace.root,
+                                env=env,
+                                stdin=subprocess.DEVNULL,
+                                stdout=out_file,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                            self.running.add(proc.pid)
+                        if hasattr(os, "waitid"):
+                            if not _wait_exited_nowait(
+                                proc.pid, self.abnormal_exit_hook_timeout
+                            ):
+                                hook_timed_out = True
+                        else:
+                            try:
+                                wait_for_exit(proc, self.abnormal_exit_hook_timeout)
+                            except subprocess.TimeoutExpired:
+                                hook_timed_out = True
+                    finally:
+                        if proc is not None:
+                            with self.lock:
+                                self.running.discard(proc.pid)
+                            # Signal process group while parent PID is still owned (before reaping).
+                            if proc.returncode is None:
+                                signal_group(proc.pid, signal.SIGKILL)
+                                proc.wait()
+                    if hook_timed_out:
+                        if not self.cancelled:
+                            self._record_hook_warning(
+                                f"after_abnormal_exit hook timed out after {self.abnormal_exit_hook_timeout:g}s"
+                            )
+                        return
+                    if proc.returncode != 0 and not self.cancelled:
+                        out_file.seek(0, os.SEEK_END)
+                        size = out_file.tell()
+                        out_file.seek(max(0, size - 4096))
+                        tail_raw = out_file.read(4096)
+                        excerpt = tail_raw.decode(errors="replace").strip().splitlines()
+                        tail = f": {excerpt[-1][:200]}" if excerpt else ""
+                        self._record_hook_warning(
+                            f"after_abnormal_exit hook exited with code {proc.returncode}{tail}"
+                        )
+            except (OSError, ValueError) as error:
+                if not self.cancelled:
+                    self._record_hook_warning(
+                        f"after_abnormal_exit hook could not start: {error}"
+                    )
 
     def _record_timeout(self, grace_expired: bool) -> None:
         with self.lock:
@@ -494,7 +745,7 @@ class Runner:
             return (
                 warm.detail
                 if warm.code is None
-                else "warm baseline did not match the fresh baseline"
+                else warm_mismatch_reason(baseline, warm)
             )
         return None
 
@@ -562,6 +813,7 @@ class Runner:
                 if hasattr(os, "waitid"):
                     if not _wait_exited_nowait(process.pid, self.timeout):
                         timed_out = True
+                        self._thread_local.timeout_wall = wall_time()
                         if self.kill_grace > 0:
                             signal_group(process.pid, signal.SIGTERM)
                             if not _wait_exited_nowait(process.pid, self.kill_grace):
@@ -575,6 +827,7 @@ class Runner:
                         wait_for_exit(process, self.timeout)
                     except subprocess.TimeoutExpired:
                         timed_out = True
+                        self._thread_local.timeout_wall = wall_time()
                         if self.kill_grace > 0:
                             signal_group(process.pid, signal.SIGTERM)
                             try:
@@ -629,6 +882,7 @@ class Runner:
         save_log: Path | None = None,
         extra_observations=None,
         trace_subprocesses: bool = False,
+        track_progress: bool = False,
     ):
         forked = (
             self.forkservers is not None
@@ -659,6 +913,9 @@ class Runner:
                 request = sandbox / "request.json"
                 response = sandbox / "response.json"
                 log = sandbox / "pytest.log"
+                progress_path = (
+                    sandbox / "baseline_progress.jsonl" if track_progress else None
+                )
                 data = (
                     {
                         name: getattr(edit, name)
@@ -724,9 +981,14 @@ class Runner:
                             "subproc_hits": str(subproc_hits_path)
                             if subproc_hits_path
                             else None,
+                            "progress_path": str(progress_path)
+                            if progress_path
+                            else None,
                         }
                     )
                 )
+                self._thread_local.timeout_wall = None
+                trial_start_wall = wall_time()
                 if forked:
                     status, timed_out = self._run_forked(
                         sandbox,
@@ -750,15 +1012,32 @@ class Runner:
                         log_save_error = str(error)
                 detail, log_truncated = _read_log_excerpt(log)
                 if timed_out:
+                    now = wall_time()
+                    recorded = getattr(self._thread_local, "timeout_wall", None)
+                    timeout_wall = (
+                        recorded
+                        if recorded is not None
+                        else min(now, trial_start_wall + self.timeout)
+                    )
+                    baseline_progress = (
+                        _parse_baseline_progress(
+                            progress_path, now, timeout_wall=timeout_wall
+                        )
+                        if progress_path is not None
+                        else None
+                    )
+                    self._run_abnormal_exit_hook("timeout", status)
                     return Trial(
                         detail=detail or "pytest timed out",
                         timed_out=True,
                         log_truncated=log_truncated,
                         log_saved=log_saved,
                         log_save_error=log_save_error,
+                        baseline_progress=baseline_progress,
                     )
                 if status or not response.exists():
                     if status is not None and status < 0:
+                        hook_reason = "signal"
                         try:
                             sig_name = signal.Signals(-status).name
                         except ValueError:
@@ -768,7 +1047,9 @@ class Runner:
                             f"{sig_detail}\n{detail}" if detail else sig_detail
                         )
                     else:
+                        hook_reason = "exit" if status else "missing-response"
                         merged_detail = detail or f"worker exited with status {status}"
+                    self._run_abnormal_exit_hook(hook_reason, status)
                     return Trial(
                         detail=merged_detail,
                         log_truncated=log_truncated,
@@ -868,6 +1149,7 @@ class Runner:
                     log_save_error,
                     extra_obs,
                     chain_hits,
+                    first_activated_failure=result.get("first_activated_failure"),
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             return Trial(detail=str(error), transport_error=forked)

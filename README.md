@@ -261,7 +261,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | --- | --- | --- |
 | `--mutators <PROFILE>` | `targeted` | Select `targeted`, `conventional`, `full`, or `source-only` |
 | `--full` / `--source-only` / `--conventional` | — | Shorthand flags for `--mutators` (mutually exclusive) |
-| `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; validated against known rules at startup; also accepts `string-literal:messages` to skip `str`/`bytes` literals inside `raise`, `assert` messages, `warnings.warn`, and logger calls) |
+| `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; validated against known rules at startup; also accepts `string-literal:messages` to skip `str`/`bytes` literals inside `raise`, `assert` messages, `warnings.warn`, logger messages, and `extra={...}` structured log keys) |
 | `--id <ID>` | — | Evaluate only the specified mutation ID(s) (repeatable; useful for re-checking a single finding from JSON output) |
 | `--list` | `false` | List static mutation candidates without running pytest (observation-synthesized thresholds/margins require a live run) |
 | `--fail-on-empty` | `false` | Exit with code `1` when no sites, candidates, or reached mutations are evaluated (recommended for strict CI gates) |
@@ -273,8 +273,9 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--test <SELECTOR>` | — | Pytest file path or node ID passed to baseline and mutation trials (repeatable; additional raw pytest flags follow `--`, while witness verification runs its own synthetic test file) |
 | `-j, --jobs <N>` | `1` | Concurrent mutation trial workers |
 | `--timeout <SECONDS>` | adaptive (`max(5s, 5s + 5×baseline)`) | Timeout per pytest mutation trial execution |
-| `--baseline-timeout <SECONDS>` | `--timeout` if set, else `300` | Timeout for the ordinary and instrumented pytest baseline runs |
-| `--kill-grace <SECONDS>` | `2.0` | Seconds to wait after `SIGTERM` before sending `SIGKILL` on timeout (`0` sends `SIGKILL` immediately). When timeouts occur, JSON `counts` reports `graceful_timeouts` vs `forced_kills` so you can tune `--kill-grace` (note: Python tests using external containers or fixtures only run cleanup during the grace window if they handle `SIGTERM`) |
+| `--baseline-timeout <SECONDS>` | `--timeout` if set, else `300` | Timeout for the ordinary and instrumented pytest baseline runs (on timeout, reports the currently running test and slowest completed test files in stderr and JSON/JSONL) |
+| `--kill-grace <SECONDS>` | `2.0` | Seconds to wait after `SIGTERM` before sending `SIGKILL` on timeout (`0` sends `SIGKILL` immediately). JSON/JSONL `counts` always reports `graceful_timeouts` and `forced_kills` (including `0`) so you can distinguish zero timeouts from older builds and tune `--kill-grace` (note: Python tests using external containers or fixtures only run cleanup during the grace window if they handle `SIGTERM`) |
+| `--after-abnormal-exit <COMMAND>` | — | Shell command (or string / string-list under `[tool.tmt].after_abnormal_exit`) run serially in `--root` after any timed-out or crashed trial (useful for reaping leaked testcontainers); skipped on `SIGINT`/`SIGTERM` cancellation and ignored by `--checkpoint` identity |
 | `--runner <spawn\|forkserver>` | `spawn` | Trial process backend (`forkserver` is experimental and supported on Linux only) |
 | `--deterministic` | `false` | Enable observation-based replay pruning for equivalent comparisons and in-memory import overlays |
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |

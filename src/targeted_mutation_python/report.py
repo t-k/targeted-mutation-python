@@ -66,13 +66,12 @@ def counts(report):
         "avoided": report.avoided,
         "audit_runs": report.audit_runs,
         "resumed": report.resumed,
+        "graceful_timeouts": report.graceful_timeouts,
+        "forced_kills": report.forced_kills,
     }
 
     if report.forkserver_runs:
         result["forkserver_runs"] = report.forkserver_runs
-    if report.graceful_timeouts or report.forced_kills:
-        result["graceful_timeouts"] = report.graceful_timeouts
-        result["forced_kills"] = report.forced_kills
     if report.suppressed_killed:
         result["suppressed_killed"] = report.suppressed_killed
     return result

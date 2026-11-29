@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import threading
+import time
 import types
 import weakref
 from pathlib import Path
@@ -1618,6 +1619,8 @@ def main():
     request = json.loads(request_path.read_text())
     subproc_hits_raw = request.get("subproc_hits")
     subproc_hits_path = Path(subproc_hits_raw) if subproc_hits_raw else None
+    progress_raw = request.get("progress_path")
+    progress_path = Path(progress_raw) if progress_raw else None
     if subproc_hits_path is not None:
         startup_hooks = False
     root = Path.cwd()
@@ -1740,6 +1743,19 @@ def main():
                 elif scope is None:
                     taps.activated_globally = True
 
+    progress_handle = (
+        progress_path.open("a", encoding="utf-8") if progress_path is not None else None
+    )
+
+    def _emit_progress_event(payload):
+        if progress_handle is None:
+            return
+        try:
+            progress_handle.write(json.dumps(payload) + "\n")
+            progress_handle.flush()
+        except OSError:
+            pass
+
     class Plugin:
         def __init__(self):
             self.collected = ()
@@ -1748,26 +1764,31 @@ def main():
             self.failure_after_activation = False
             self.tracing_lost = False
             self.first_failure = None
+            self.first_activated_failure = None
 
-        def _record_failure(self, report, default_when):
-            if not getattr(report, "failed", False) or self.first_failure is not None:
-                return
+        def _make_failure(self, report, default_when):
             longrepr = getattr(report, "longreprtext", "") or str(
                 getattr(report, "longrepr", "") or ""
             )
             limit = 4000
-            self.first_failure = {
+            return {
                 "nodeid": getattr(report, "nodeid", "") or "",
                 "when": getattr(report, "when", default_when) or default_when,
                 "message": longrepr[:limit],
                 "truncated": len(longrepr) > limit,
             }
 
+        def _record_failure(self, report, default_when):
+            if not getattr(report, "failed", False) or self.first_failure is not None:
+                return
+            self.first_failure = self._make_failure(report, default_when)
+
         def pytest_collectreport(self, report):
             self._record_failure(report, "collect")
 
         def pytest_collection_finish(self, session):
             self.collected = [item.nodeid for item in session.items]
+            _emit_progress_event({"e": "collected", "n": len(self.collected)})
 
         @pytest.hookimpl(wrapper=True)
         def pytest_fixture_setup(self, fixturedef, request):
@@ -1805,9 +1826,26 @@ def main():
             taps.current_test = item.nodeid
             if subproc_hits_path is not None:
                 os.environ["TMT_SUBPROC_TEST"] = item.nodeid
+            start_mono = time.monotonic() if progress_handle is not None else 0.0
+            if progress_handle is not None:
+                _emit_progress_event(
+                    {"e": "start", "nodeid": item.nodeid, "wall": time.time()}
+                )
+            completed_normally = False
             try:
-                return (yield)
+                result = yield
+                completed_normally = True
+                return result
             finally:
+                if progress_handle is not None and completed_normally:
+                    _emit_progress_event(
+                        {
+                            "e": "end",
+                            "nodeid": item.nodeid,
+                            "d": max(0.0, time.monotonic() - start_mono),
+                            "wall": time.time(),
+                        }
+                    )
                 if subproc_hits_path is not None:
                     os.environ.pop("TMT_SUBPROC_TEST", None)
                 taps.current_test = None
@@ -1844,12 +1882,19 @@ def main():
                 _ingest_subproc_hits()
                 if taps.is_activated_for(report.nodeid):
                     self.failure_after_activation = True
+                    if self.first_activated_failure is None:
+                        self.first_activated_failure = self._make_failure(report, "call")
 
     plugin = Plugin()
     coverage = {}
     try:
         status = pytest.main(["-q", *request["args"]], plugins=[plugin])
     finally:
+        if progress_handle is not None:
+            try:
+                progress_handle.close()
+            except OSError:
+                pass
         _ingest_subproc_hits()
         if monitor_cleanup is not None:
             monitor_cleanup()
@@ -1879,6 +1924,7 @@ def main():
         "active": taps.active,
         "failure_after_activation": plugin.failure_after_activation,
         "first_failure": plugin.first_failure,
+        "first_activated_failure": plugin.first_activated_failure,
         "outside": sorted(set(outside)),
         "observations": taps.output(),
         "extra_observations": taps.output_extra(),

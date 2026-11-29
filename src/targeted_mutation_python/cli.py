@@ -31,7 +31,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.3.0"
+        return "0.4.0"
 
 
 def analysis_parser():
@@ -114,6 +114,12 @@ def analysis_parser():
         default=2.0,
         metavar="SECONDS",
         help="seconds to wait after SIGTERM before SIGKILL on timeout (default: 2.0)",
+    )
+    parser.add_argument(
+        "--after-abnormal-exit",
+        default=None,
+        metavar="COMMAND",
+        help="shell command to run after a timed-out or crashed trial (e.g. to reap containers)",
     )
     parser.add_argument(
         "--deterministic",
@@ -288,6 +294,24 @@ def apply_project_config(
         if type(val) not in (int, float):
             raise ValueError("[tool.tmt].kill_grace must be a number")
         options.kill_grace = float(val)
+    if "after_abnormal_exit" in config and not cli_has("--after-abnormal-exit"):
+        val = config["after_abnormal_exit"]
+        if isinstance(val, str):
+            if not val.strip() or "\x00" in val:
+                raise ValueError(
+                    "[tool.tmt].after_abnormal_exit must be a non-empty string without NUL bytes"
+                )
+            options.after_abnormal_exit = val
+        elif (
+            isinstance(val, list)
+            and val
+            and all(isinstance(item, str) and item.strip() and "\x00" not in item for item in val)
+        ):
+            options.after_abnormal_exit = tuple(val)
+        else:
+            raise ValueError(
+                "[tool.tmt].after_abnormal_exit must be a non-empty string or list of non-empty strings without NUL bytes"
+            )
     if "runner" in config and not cli_has("--runner"):
         val = config["runner"]
         if val not in {"spawn", "forkserver"}:
@@ -329,6 +353,7 @@ def apply_project_config(
             "timeout",
             "baseline_timeout",
             "kill_grace",
+            "after_abnormal_exit",
             "runner",
             "format",
             "baseline",
@@ -483,6 +508,10 @@ def run_analyze(arguments):
         or options.kill_grace > 86_400
     ):
         parser.error("--kill-grace must be between 0 and 86400 seconds")
+    if isinstance(options.after_abnormal_exit, str) and (
+        not options.after_abnormal_exit.strip() or "\x00" in options.after_abnormal_exit
+    ):
+        parser.error("--after-abnormal-exit must be non-empty and contain no NUL bytes")
     if options.undo_changes and not options.since:
         parser.error("--undo-changes requires --since")
     if options.replace_baseline and not options.write_baseline:
@@ -563,6 +592,7 @@ def run_analyze(arguments):
             timeout=options.timeout,
             baseline_timeout=options.baseline_timeout,
             kill_grace=options.kill_grace,
+            after_abnormal_exit=options.after_abnormal_exit,
             deterministic=options.deterministic,
             verify_survivors=options.verify_survivors,
             audit=options.audit,
@@ -661,6 +691,12 @@ def run_analyze(arguments):
             f"within --kill-grace {options.kill_grace:g}s and were terminated with SIGKILL",
             file=sys.stderr,
         )
+    if report.hook_warnings and not options.quiet:
+        for warning in report.hook_warnings:
+            print(
+                f"targeted-mutation-python: warning: {clean(warning)}",
+                file=sys.stderr,
+            )
     if report.interrupted:
         evaluated_count = sum(1 for r in report.results if r.status != "not-evaluated")
         resume_hint = (

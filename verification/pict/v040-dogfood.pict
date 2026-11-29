@@ -1,0 +1,8 @@
+TrialOutcome: passed, killed, timeout_graceful, timeout_forced, signal_crash
+AbnormalHook: none, cli_ok, toml_list_ok, hook_fail
+BaselineState: pass, timeout_mid_test, timeout_no_progress
+LogExtra: none, key_only, key_and_value
+Format: text, json, jsonl
+
+IF [BaselineState] IN {"timeout_mid_test", "timeout_no_progress"} THEN [TrialOutcome] = "passed" AND [LogExtra] = "none";
+IF [TrialOutcome] IN {"passed", "killed"} AND [BaselineState] = "pass" THEN [AbnormalHook] <> "hook_fail";

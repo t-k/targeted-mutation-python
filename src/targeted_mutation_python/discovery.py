@@ -450,6 +450,14 @@ def _is_log_receiver(node: ast.AST, log_aliases: frozenset[str]) -> bool:
     return False
 
 
+def _is_log_call(node: ast.Call, log_aliases: frozenset[str]) -> bool:
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in LOG_METHODS
+        and _is_log_receiver(node.func.value, log_aliases)
+    )
+
+
 def _message_arg_spec(
     node: ast.Call,
     parent: ast.AST | None,
@@ -478,7 +486,7 @@ def _message_arg_spec(
             and node.func.value.id in warning_aliases
         ):
             return 0, frozenset({"message"})
-        if attr in LOG_METHODS and _is_log_receiver(node.func.value, log_aliases):
+        if _is_log_call(node, log_aliases):
             if attr == "log":
                 return 1, frozenset({"msg"})
             return 0, frozenset({"msg"})
@@ -954,6 +962,7 @@ def discover(source: Source, profile: str) -> list[Site]:
         parent: ast.AST | None = None,
         bool_context: bool = False,
         message_context: bool = False,
+        dict_key_message: bool = False,
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
@@ -1151,8 +1160,23 @@ def discover(source: Source, profile: str) -> list[Site]:
                                 )
                         continue
                     if name == "keywords" and isinstance(value, list):
+                        is_log = _is_log_call(node, log_aliases)
                         for child in value:
                             if isinstance(child, ast.keyword):
+                                if (
+                                    is_log
+                                    and child.arg == "extra"
+                                    and isinstance(child.value, ast.Dict)
+                                ):
+                                    visit(
+                                        child.value,
+                                        scope,
+                                        child,
+                                        child_bool,
+                                        False,
+                                        dict_key_message=True,
+                                    )
+                                    continue
                                 visit(
                                     child,
                                     scope,
@@ -1170,6 +1194,27 @@ def discover(source: Source, profile: str) -> list[Site]:
                     child_msg = True
                 else:
                     child_msg = False
+            elif isinstance(node, ast.Dict) and dict_key_message:
+                if name == "keys" and isinstance(value, list):
+                    for child in value:
+                        if isinstance(child, ast.AST):
+                            visit(child, scope, node, False, True)
+                    continue
+                if name == "values" and isinstance(value, list):
+                    for key_node, val_node in zip(node.keys, value, strict=True):
+                        if isinstance(val_node, ast.AST):
+                            visit(
+                                val_node,
+                                scope,
+                                node,
+                                False,
+                                False,
+                                dict_key_message=(
+                                    key_node is None and isinstance(val_node, ast.Dict)
+                                ),
+                            )
+                    continue
+                child_msg = False
             elif isinstance(node, ast.Attribute) and name == "value":
                 child_msg = message_context and node.attr == "format"
             elif isinstance(node, ast.keyword) and name == "value":
