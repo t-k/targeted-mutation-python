@@ -104,8 +104,10 @@ def test_after_abnormal_exit_runs_on_timeout_and_crash_not_normal(tmp_path, caps
             "analyze",
             "--root",
             str(tmp_path),
+            "--baseline-timeout",
+            "30",
             "--timeout",
-            "0.2",
+            "0.8",
             "--kill-grace",
             "0",
             "--after-abnormal-exit",
@@ -211,7 +213,7 @@ def test_baseline_timeout_reports_running_test_and_file_timings(tmp_path, capsys
             "def test_fast():\n"
             "    assert f(5)\n"
             "def test_hang():\n"
-            "    time.sleep(5)\n"
+            "    time.sleep(10)\n"
             "    assert f(5)\n"
         ),
     )
@@ -221,7 +223,7 @@ def test_baseline_timeout_reports_running_test_and_file_timings(tmp_path, capsys
             "--root",
             str(tmp_path),
             "--baseline-timeout",
-            "0.8",
+            "1.5",
             "--kill-grace",
             "0",
             "--format",
@@ -418,7 +420,7 @@ def test_baseline_timeout_propagates_hook_warnings_and_counts(tmp_path, capsys):
             "from app import f\n"
             "def test_sigterm_unwind():\n"
             "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
-            "    time.sleep(5)\n"
+            "    time.sleep(10)\n"
             "    assert f(5)\n"
         ),
     )
@@ -428,7 +430,7 @@ def test_baseline_timeout_propagates_hook_warnings_and_counts(tmp_path, capsys):
             "--root",
             str(tmp_path),
             "--baseline-timeout",
-            "0.4",
+            "1.2",
             "--kill-grace",
             "2.0",
             "--after-abnormal-exit",
