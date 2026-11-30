@@ -156,7 +156,7 @@ Each result carries an `evidence` tag (`[...]` in text):
 | **`1`** | Invalid CLI arguments, missing/broken `--baseline` or mismatched `--checkpoint`, or failing/inconsistent pytest baseline |
 | **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap (`input-gap`, `assertion-gap`, `source-survivor`, `untested-change`, `weakened-test`) |
 | **`3`** | Incomplete run (`incomplete > 0`); `--write-baseline` does not overwrite the baseline file |
-| **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped; completed verdicts plus remaining `not-evaluated` entries are written with `"incomplete": true` and `"interrupted": true` in JSON/JSONL, and `--write-baseline` is skipped) |
+| **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped; completed verdicts plus remaining `not-evaluated` entries are written with `"incomplete": true` and `"interrupted": true` in JSON/JSONL, and `--write-baseline` is skipped). Note: when running under a version-manager shim or wrapper (`pyenv`, `asdf`, `mise`, `uv run`, `poetry run`) with `timeout -s TERM`, the wrapper may exit before the underlying Python process finishes flushing partial output—invoke the virtualenv binary directly (e.g. `.venv/bin/tmtpy` or `.venv/bin/python -m targeted_mutation_python`) when callers inspect `--output` immediately on exit |
 
 Every JSON report (`--format json`) and JSONL `summary` row (`--format jsonl`) satisfies two exact accounting identities:
 - `counts.mutants_run == counts.killed + counts.survived`
@@ -257,7 +257,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 | `--no-weakened-tests` | `false` | Skip replaying current gaps against test files restored from `--since` |
 | `--exclude <GLOB>` | — | Exclude matching repository-relative source paths from discovery (repeatable) |
 | `--copy-exclude <GLOB>` | — | Exclude matching files or directories when snapshotting the project workspace (repeatable) |
-| `--copy-include <GLOB>` | — | Override automatic Cargo `target/` snapshot exclusion for matching repository-relative paths or globs (repeatable; does not override `--copy-exclude` or default omits) |
+| `--copy-include <GLOB>` | — | Override automatic Cargo `target/` and `.hypothesis` snapshot exclusions for matching repository-relative paths or globs (repeatable; does not override `--copy-exclude` or other default omits) |
 
 #### Profiles & Filtering
 
@@ -308,7 +308,7 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 
 ### Project configuration (`pyproject.toml`)
 
-You can store default `analyze` options under `[tool.tmt]` in `<root>/pyproject.toml` (loaded automatically unless `--no-config` is passed; explicit CLI flags always override). Runner-specific overrides can be placed under `[tool.tmt.spawn]` or `[tool.tmt.forkserver]`, keeping shared settings such as `exclude` and `copy_exclude` in `[tool.tmt]`. When `[tool.tmt].runner = "forkserver"` is read on a non-Linux host without an explicit `--runner forkserver` CLI flag, `tmtpy` warns and falls back to `spawn` (applying `[tool.tmt.spawn]` if present):
+You can store default `analyze` options under `[tool.tmt]` in `<root>/pyproject.toml` (loaded automatically unless `--no-config` is passed; explicit CLI flags always override, and passing `--` on the CLI overrides `pytest_args`). Runner-specific overrides can be placed under `[tool.tmt.spawn]` or `[tool.tmt.forkserver]`, keeping shared settings such as `exclude`, `copy_exclude`, and `pytest_args` in `[tool.tmt]`. When `[tool.tmt].runner = "forkserver"` is read on a non-Linux host without an explicit `--runner forkserver` CLI flag, `tmtpy` warns and falls back to `spawn` (applying `[tool.tmt.spawn]` if present):
 
 ```toml
 [tool.tmt]
@@ -316,6 +316,7 @@ paths = ["src"]
 deterministic = true
 format = "text"
 exclude_rule = ["return-value"]
+pytest_args = ["-o", "addopts="] # e.g. ["--hypothesis-seed=0"] when using Hypothesis
 
 [tool.tmt.spawn]
 jobs = 2
@@ -346,7 +347,7 @@ flowchart LR
 2. **In-frame operand observation.** Standalone comparisons stay in their original Python stack frame so operand evaluation order, short-circuiting, and `sys._getframe` callers remain intact. Constant-RHS scalar comparisons use a single callback (`constant_rhs`); dynamic comparisons pair frame-keyed `left` and `right` callbacks. Only exact `int` (excluding `bool`), finite `float`, and bounded `str`/`bytes` (`<= 4096` units) are summarized; custom types, subclasses, mixed scalar types, `NaN`, `±inf`, or interrupted evaluations mark the site `unknown` and disable proof-based pruning.
 3. **Interval & 3-bit mask algebra.** Observed `int` differences (`left - right`) directly yield the closed interval of equivalent thresholds or variable-RHS margins in a constant number of arithmetic operations regardless of interval width, supporting arbitrary-precision Python integers. Unshifted operator replacements are decided by a 3-bit `(less, equal, greater)` mask proven equivalent to pairwise evaluation in [Observation.lean](verification/lean/Observation.lean).
 4. **Causally gated `killed` verdicts.** Physical source replays track bytecode instruction offsets (`f_trace_opcodes`) for expressions and line events for diff reverts; import overlays wrap replaced expressions with an activation tap. A failing trial is classified as `killed` only if pytest exited with test failures, execution followed the baseline prefix, and a test failed after activating the mutated site—preventing broken imports or unrelated flaky tests from masquerading as killed mutants.
-5. **Isolated snapshots & process-group cleanup.** The snapshot excludes `.git`, `.venv`, caches, `dist`/`build`, `node_modules`, and external symlinks (rewriting internal absolute symlinks into snapshot-relative links). Per-trial copies try native `copyfile(3)` (`COPYFILE_CLONE`) on macOS and `cp -a --reflink=auto` on Linux before falling back to `cp` / `shutil.copytree`, and workers run in dedicated sessions (`start_new_session=True`) waited via `kqueue`/`pidfd` (with `subprocess.wait` fallback) and cleaned up with `SIGKILL` to the process group.
+5. **Isolated snapshots & process-group cleanup.** The snapshot excludes `.git`, `.venv`, caches (`.pytest_cache`, `.hypothesis`—pass `--copy-include .hypothesis` to include a saved Hypothesis example database, `.ruff_cache`, `.mypy_cache`), `dist`/`build`, `node_modules`, and external symlinks (rewriting internal absolute symlinks into snapshot-relative links). Per-trial copies try native `copyfile(3)` (`COPYFILE_CLONE`) on macOS and `cp -a --reflink=auto` on Linux before falling back to `cp` / `shutil.copytree`, and workers run in dedicated sessions (`start_new_session=True`) waited via `kqueue`/`pidfd` (with `subprocess.wait` fallback) and cleaned up with `SIGKILL` to the process group.
 6. **Guarded Linux forkserver (`--runner forkserver`).** On Linux, an opt-in broker preloads `pytest` once per worker lane and forks isolated trial processes while keeping fresh subprocesses for baselines and `--audit`. During startup and warm-baseline validation, custom startup hooks (`sitecustomize`, `usercustomize`, or executable `.pth` imports other than standard setuptools `distutils-precedence.pth`), module shadowing, or baseline mismatches fall back to `spawn` with a diagnostic on `stderr`; broker failures after dispatching a trial surface as incomplete evidence rather than risking duplicate execution (see [docs/design/forkserver.md](docs/design/forkserver.md)).
 
 ### Assumptions & known limits

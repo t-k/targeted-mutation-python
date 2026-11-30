@@ -296,10 +296,12 @@ def _detect_volatile_test_names(added: list[str], missing: list[str]) -> dict | 
         kind for kind, _, _ in _VOLATILE_NAME_PATTERNS if kind in changed_kinds
     ]
     kinds_text = ", ".join(ordered_kinds)
+    example_prefix, example_template = sorted(matched_keys)[0]
+    example_nodeid = f"{example_prefix}[{example_template}]"
     return {
         "hint": (
             f"test node IDs appear to contain run-specific values ({kinds_text}); "
-            "use stable pytest parametrize IDs (e.g. ids=...)"
+            f"use stable pytest parametrize IDs (e.g. ids=... for {example_nodeid})"
         ),
         "volatile_kinds": ordered_kinds,
         "volatile_matches": len(matched_keys),
@@ -1343,32 +1345,39 @@ class Runner:
                         self._run_failed_trial_hook("timeout", status)
                     if self.cancelled:
                         return Trial(detail="interrupted", cancelled=True)
-                    timeout_detail = detail or "pytest timed out"
-                    if route in {"physical", "overlay"} and baseline_progress is not None:
+                    timeout_detail = detail or f"pytest timed out after {self.timeout:g}s"
+                    if route in {"physical", "overlay"}:
                         parts = []
-                        running = baseline_progress.get("running")
+                        running = (
+                            baseline_progress.get("running")
+                            if baseline_progress is not None
+                            else None
+                        )
                         if running is not None:
                             parts.append(
-                                f"timed out during {running['nodeid']} "
+                                f"trial timed out after {self.timeout:g}s "
+                                f"during {running['nodeid']} "
                                 f"(>{running['elapsed_seconds']:.1f}s)"
                             )
-                        completed = baseline_progress.get("completed", 0)
-                        collected = baseline_progress.get("collected")
-                        if collected is not None:
-                            parts.append(
-                                f"completed {completed}/{collected} tests before timeout"
-                            )
-                        elif completed:
-                            parts.append(
-                                f"completed {completed} tests before timeout"
-                            )
-                        if parts:
-                            summary_prefix = "; ".join(parts)
-                            timeout_detail = (
-                                f"{summary_prefix}\n{detail}"
-                                if detail
-                                else summary_prefix
-                            )
+                        else:
+                            parts.append(f"trial timed out after {self.timeout:g}s")
+                        if baseline_progress is not None:
+                            completed = baseline_progress.get("completed", 0)
+                            collected = baseline_progress.get("collected")
+                            if collected is not None:
+                                parts.append(
+                                    f"completed {completed}/{collected} tests before timeout"
+                                )
+                            elif completed:
+                                parts.append(
+                                    f"completed {completed} tests before timeout"
+                                )
+                        summary_prefix = "; ".join(parts)
+                        timeout_detail = (
+                            f"{summary_prefix}\n{detail}"
+                            if detail
+                            else summary_prefix
+                        )
                     return Trial(
                         detail=timeout_detail,
                         timed_out=True,

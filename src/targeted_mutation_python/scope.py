@@ -21,6 +21,7 @@ OMIT = frozenset(
         ".worktrees",
         "__pycache__",
         ".pytest_cache",
+        ".hypothesis",
         ".ruff_cache",
         ".mypy_cache",
         "node_modules",

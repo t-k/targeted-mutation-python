@@ -31,7 +31,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.5.1"
+        return "0.5.2"
 
 
 def analysis_parser():
@@ -212,6 +212,7 @@ def analysis_parser():
         action="store_true",
         help="ignore [tool.tmt] configuration in pyproject.toml",
     )
+    parser.set_defaults(pytest_args=[])
     return parser
 
 
@@ -265,7 +266,11 @@ def _parse_hook_command(section_name: str, key: str, value: object) -> str | tup
 
 
 def apply_project_config(
-    options: argparse.Namespace, config: dict, cli_args: list[str]
+    options: argparse.Namespace,
+    config: dict,
+    cli_args: list[str],
+    *,
+    cli_pytest_args_supplied: bool = False,
 ) -> None:
     def cli_has(*flags: str) -> bool:
         return _cli_has_flag(cli_args, *flags)
@@ -331,6 +336,8 @@ def apply_project_config(
             ]
         if "paths" in table and not cli_paths_supplied:
             options.paths = expect_str_list("paths", table["paths"])
+        if "pytest_args" in table and not cli_pytest_args_supplied:
+            options.pytest_args = expect_str_list("pytest_args", table["pytest_args"])
         if "mutators" in table and not cli_has(
             "--mutators", "--full", "--source-only", "--conventional"
         ):
@@ -402,6 +409,7 @@ def apply_project_config(
             | set(list_map)
             | {
                 "paths",
+                "pytest_args",
                 "mutators",
                 "jobs",
                 "timeout",
@@ -629,17 +637,24 @@ def load_killed_ids(paths: list[Path]) -> frozenset[str]:
 def run_analyze(arguments):
     parser = analysis_parser()
     pytest_args = []
+    cli_pytest_args_supplied = False
     if "--" in arguments:
         split = arguments.index("--")
         pytest_args = arguments[split + 1 :]
         arguments = arguments[:split]
+        cli_pytest_args_supplied = True
     options = parser.parse_intermixed_args(arguments)
     if not options.root.is_dir():
         parser.error("--root must be a directory")
     if not options.no_config:
         config = load_project_config(options.root.resolve())
         if config:
-            apply_project_config(options, config, arguments)
+            apply_project_config(
+                options,
+                config,
+                arguments,
+                cli_pytest_args_supplied=cli_pytest_args_supplied,
+            )
     if options.runner == "forkserver" and not forkserver_supported():
         parser.error("--runner forkserver is supported on Linux only")
     if options.jobs < 1 or (
@@ -733,7 +748,10 @@ def run_analyze(arguments):
             "report, baseline, baseline-log, skip-killed-from and checkpoint paths must be distinct"
         )
     root = options.root.resolve()
-    test_args = (*options.test, *pytest_args)
+    effective_pytest_args = (
+        pytest_args if cli_pytest_args_supplied else options.pytest_args
+    )
+    test_args = (*options.test, *effective_pytest_args)
     previous = {}
     try:
         if not options.list:

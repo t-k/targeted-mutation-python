@@ -62,9 +62,9 @@ class Workspace:
         self.include_patterns = tuple(include_patterns)
         self.auto_excluded: list[str] = []
 
-    def _matches_include_directly(self, rel: str) -> bool:
+    def _matches_include_directly(self, rel: str, patterns: tuple[str, ...] | None = None) -> bool:
         rel_parts = rel.split("/")
-        for pattern in self.include_patterns:
+        for pattern in self.include_patterns if patterns is None else patterns:
             normalized = pattern.strip("/")
             if not normalized:
                 continue
@@ -77,8 +77,8 @@ class Workspace:
                 return True
         return False
 
-    def _could_match_include_descendant(self, rel: str) -> bool:
-        for pattern in self.include_patterns:
+    def _could_match_include_descendant(self, rel: str, patterns: tuple[str, ...] | None = None) -> bool:
+        for pattern in self.include_patterns if patterns is None else patterns:
             normalized = pattern.strip("/")
             if not normalized:
                 continue
@@ -90,10 +90,36 @@ class Workspace:
                 start = slash + 1
         return False
 
+    def _effective_include_patterns(self) -> tuple[str, ...]:
+        if not self.include_patterns:
+            return ()
+        patterns = list(self.include_patterns)
+        seen = set(patterns)
+        root_resolved = self.root.resolve()
+        for raw in self.include_patterns:
+            normalized = raw.strip("/")
+            if not normalized or any(ch in normalized for ch in "*?["):
+                continue
+            candidate = self.root / normalized
+            if not candidate.is_symlink():
+                continue
+            try:
+                target = candidate.resolve(strict=False)
+                if not target.is_relative_to(root_resolved):
+                    continue
+                target_rel = target.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
+            if target_rel and target_rel != "." and target_rel not in seen:
+                seen.add(target_rel)
+                patterns.append(target_rel)
+        return tuple(patterns)
+
     def prepare(self) -> None:
         prefix = Path(sys.prefix).resolve()
         self.auto_excluded = []
-        partial_cargo_roots: set[str] = set()
+        partial_include_roots: set[str] = set()
+        effective_includes = self._effective_include_patterns()
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             parent = Path(directory)
@@ -103,9 +129,9 @@ class Workspace:
                 if parent == self.root
                 else parent.relative_to(self.root).as_posix()
             )
-            in_partial_cargo = bool(parent_rel) and any(
+            in_partial_include = bool(parent_rel) and any(
                 parent_rel == root or parent_rel.startswith(root + "/")
-                for root in partial_cargo_roots
+                for root in partial_include_roots
             )
             for name in names:
                 child = parent / name
@@ -121,29 +147,40 @@ class Workspace:
                     ignored.add(name)
                     continue
                 rel = child.relative_to(self.root).as_posix()
+                if any(
+                    fnmatch.fnmatchcase(rel, pattern) for pattern in self.patterns
+                ):
+                    ignored.add(name)
+                    continue
+                if name == ".hypothesis":
+                    if self._matches_include_directly(rel, effective_includes):
+                        continue
+                    if self._could_match_include_descendant(rel, effective_includes):
+                        partial_include_roots.add(rel)
+                        continue
+                    ignored.add(name)
+                    continue
                 if (
                     name in OMIT
                     or rel == ".claude/worktrees"
                     or name.endswith((".pyc", ".pyo"))
-                    or any(
-                        fnmatch.fnmatchcase(rel, pattern) for pattern in self.patterns
-                    )
                 ):
                     ignored.add(name)
                     continue
-                if in_partial_cargo:
+                if in_partial_include:
                     is_dir = child.is_dir() and not child.is_symlink()
-                    if self._matches_include_directly(rel) or (
-                        is_dir and self._could_match_include_descendant(rel)
+                    if self._matches_include_directly(rel, effective_includes) or (
+                        is_dir
+                        and self._could_match_include_descendant(rel, effective_includes)
                     ):
                         continue
                     ignored.add(name)
                     continue
                 if is_cargo_target_dir(parent, name):
-                    if self._matches_include_directly(rel):
+                    if self._matches_include_directly(rel, effective_includes):
                         continue
-                    if self._could_match_include_descendant(rel):
-                        partial_cargo_roots.add(rel)
+                    if self._could_match_include_descendant(rel, effective_includes):
+                        partial_include_roots.add(rel)
                         continue
                     self.auto_excluded.append(rel)
                     ignored.add(name)

@@ -1,0 +1,9 @@
+Feature: pytest_args, hypothesis_omit, trial_timeout_detail, volatile_hint_example
+ConfigSource: none, base_table, runner_table, cli_override, cli_empty_override
+TimeoutProgress: none, running_and_completed, completed_only
+VolatileCount: none, single, multiple
+
+IF [Feature] = "pytest_args" THEN [TimeoutProgress] = "none" AND [VolatileCount] = "none";
+IF [Feature] = "hypothesis_omit" THEN [ConfigSource] = "none" AND [TimeoutProgress] = "none" AND [VolatileCount] = "none";
+IF [Feature] = "trial_timeout_detail" THEN [ConfigSource] = "none" AND [VolatileCount] = "none";
+IF [Feature] = "volatile_hint_example" THEN [ConfigSource] = "none" AND [TimeoutProgress] = "none" AND [VolatileCount] <> "none";
