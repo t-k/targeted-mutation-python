@@ -801,12 +801,12 @@ def run_analyze(arguments):
             print(f"targeted-mutation-python: {line}", file=sys.stderr)
         if options.format == "json":
             _render_and_write_protected(
-                lambda: json.dumps(error.to_dict(), indent=2), options.output
+                lambda err=error: json.dumps(err.to_dict(), indent=2), options.output
             )
         elif options.format == "jsonl":
             _render_and_write_protected(
-                lambda: json.dumps(
-                    {"schema": 1, "type": "error", **error.to_dict()["error"]}
+                lambda err=error: json.dumps(
+                    {"schema": 1, "type": "error", **err.to_dict()["error"]}
                 ),
                 options.output,
             )
