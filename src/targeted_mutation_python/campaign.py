@@ -229,6 +229,12 @@ class BaselineError(RuntimeError):
                 diff_out["differences"] = [
                     dict(item) for item in self.signature_diff["differences"]
                 ]
+            if "hint" in self.signature_diff:
+                diff_out["hint"] = self.signature_diff["hint"]
+            if "volatile_kinds" in self.signature_diff:
+                diff_out["volatile_kinds"] = list(self.signature_diff["volatile_kinds"])
+            if "volatile_matches" in self.signature_diff:
+                diff_out["volatile_matches"] = self.signature_diff["volatile_matches"]
             error["signature_diff"] = diff_out
         if self.baseline_progress is not None:
             bp = self.baseline_progress
@@ -272,6 +278,8 @@ class BaselineError(RuntimeError):
         lines = [header]
         if self.signature_diff is not None:
             lines.append(f"test difference: {clean(self.signature_diff['summary'])}")
+            if self.signature_diff.get("hint"):
+                lines.append(f"hint: {clean(self.signature_diff['hint'])}")
         if self.elapsed_seconds is not None:
             timeout_part = (
                 f", timeout {self.timeout_seconds:g}s"
@@ -492,12 +500,15 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
     elif trial.code not in (0, 1):
         reason = f"pytest exited with code {trial.code}"
     elif trial.collected != baseline.collected:
-        diff = summarize_signature_diff(trial, baseline)
+        sig_diff = describe_signature_diff(trial, baseline, limit=3)
+        diff = sig_diff["summary"] if sig_diff is not None else ""
         reason = (
             f"pytest collected test inventory differed from baseline ({diff})"
             if diff
             else "pytest collected test inventory differed from baseline"
         )
+        if sig_diff is not None and sig_diff.get("hint"):
+            reason = f"{reason}; {sig_diff['hint']}"
     elif trial.code == 0 and trial.signature != baseline.signature:
         diff = summarize_signature_diff(trial, baseline)
         reason = (
@@ -820,194 +831,190 @@ class Campaign:
         )
 
     def run(self) -> Report:
-        with (
-            tempfile.TemporaryDirectory(prefix="tmt-python-") as directory,
-            ExitStack() as resources,
-        ):
-            workspace = Workspace(
-                self.root,
-                Path(directory),
-                self.options.output_files,
-                self.options.copy_exclude,
-                self.options.copy_include,
-            )
-            workspace.prepare()
-            previous = self._previous(include_tests=self.options.check_weakened)
-            tests_changed = self.options.check_weakened and any(
-                test_file(name) for name in previous
-            )
-            changed_sites = self._sites(workspace.seed)
-            changed_site_ids = {site.id for site in changed_sites}
-            if tests_changed and self.options.since:
-                all_sites = self._sites(workspace.seed, include_unchanged=True)
-                sites = all_sites
-            else:
-                sites = changed_sites
-            unchanged_site_ids = {
-                site.id for site in sites if site.id not in changed_site_ids
-            }
-            report = Report(
-                sites=len(changed_sites) if changed_sites else len(sites),
-                auto_excluded=tuple(workspace.auto_excluded),
-            )
-            if not sites and not self.options.undo_changes:
-                report.empty_reason = (
-                    "no source files matched the selected scope"
-                    if not self.selection.paths
-                    else "no mutation sites in the selected scope"
+        report = Report()
+        runner: Runner | None = None
+        mutants: list[Edit] | None = None
+        try:
+            with (
+                tempfile.TemporaryDirectory(prefix="tmt-python-") as directory,
+                ExitStack() as resources,
+            ):
+                workspace = Workspace(
+                    self.root,
+                    Path(directory),
+                    self.options.output_files,
+                    self.options.copy_exclude,
+                    self.options.copy_include,
                 )
-                return report
-            observe = {}
-            extra_observe = {}
-            for site in sites:
-                node = site.node
-                loc = [
-                    node.lineno,
-                    node.col_offset,
-                    node.end_lineno,
-                    node.end_col_offset,
-                ]
-                if site.probe:
-                    observe.setdefault(site.source.path, []).append((loc, site.id))
-                if not self.options.deterministic:
-                    continue
-                if site.pure_condition:
-                    extra_observe.setdefault(site.source.path, []).append(
-                        {
-                            "kind": "condition",
-                            "loc": loc,
-                            "site": f"{site.id}:cond",
-                        }
+                workspace.prepare()
+                previous = self._previous(include_tests=self.options.check_weakened)
+                tests_changed = self.options.check_weakened and any(
+                    test_file(name) for name in previous
+                )
+                changed_sites = self._sites(workspace.seed)
+                changed_site_ids = {site.id for site in changed_sites}
+                if tests_changed and self.options.since:
+                    all_sites = self._sites(workspace.seed, include_unchanged=True)
+                    sites = all_sites
+                else:
+                    sites = changed_sites
+                unchanged_site_ids = {
+                    site.id for site in sites if site.id not in changed_site_ids
+                }
+                report = Report(
+                    sites=len(changed_sites) if changed_sites else len(sites),
+                    auto_excluded=tuple(workspace.auto_excluded),
+                )
+                if not sites and not self.options.undo_changes:
+                    report.empty_reason = (
+                        "no source files matched the selected scope"
+                        if not self.selection.paths
+                        else "no mutation sites in the selected scope"
                     )
-                if site.bool_probe:
-                    extra_observe.setdefault(site.source.path, []).append(
-                        {
-                            "kind": "boolop",
-                            "loc": loc,
-                            "site": f"{site.id}:bool",
-                            "arity": len(node.values),
-                            "is_and": isinstance(node.op, ast.And),
-                            "pure_terms": [
-                                is_pure_condition_ast(v) for v in node.values
-                            ],
-                        }
-                    )
-                if site.chain_probe:
-                    extra_observe.setdefault(site.source.path, []).append(
-                        {
-                            "kind": "chain",
-                            "loc": loc,
-                            "site": site.id,
-                            "ops": len(node.ops),
-                            "op_names": [COMPARE[type(o)] for o in node.ops],
-                        }
-                    )
-                if site.compare_arith_ctx is not None:
-                    arith_kind, _parent_id, cmp_op, is_left, cmp_node = (
-                        site.compare_arith_ctx
-                    )
-                    cmp_loc = [
-                        cmp_node.lineno,
-                        cmp_node.col_offset,
-                        cmp_node.end_lineno,
-                        cmp_node.end_col_offset,
+                    return report
+                observe = {}
+                extra_observe = {}
+                for site in sites:
+                    node = site.node
+                    loc = [
+                        node.lineno,
+                        node.col_offset,
+                        node.end_lineno,
+                        node.end_col_offset,
                     ]
-                    if arith_kind == "binop":
-                        alt_ops = [op.__name__ for op in BINARY.get(type(node.op), ())]
-                    elif isinstance(node.op, ast.Invert):
-                        alt_ops = ["Identity"]
-                    elif isinstance(node.op, ast.UAdd):
-                        alt_ops = ["USub"]
-                    else:
-                        alt_ops = ["UAdd"]
-                    if alt_ops:
+                    if site.probe:
+                        observe.setdefault(site.source.path, []).append((loc, site.id))
+                    if not self.options.deterministic:
+                        continue
+                    if site.pure_condition:
                         extra_observe.setdefault(site.source.path, []).append(
                             {
-                                "kind": "arith",
+                                "kind": "condition",
                                 "loc": loc,
-                                "compare_loc": cmp_loc,
-                                "site": f"{site.id}:arith",
-                                "arith_kind": arith_kind,
-                                "op": type(node.op).__name__,
-                                "alt_ops": alt_ops,
-                                "cmp_op": cmp_op,
-                                "is_left": is_left,
+                                "site": f"{site.id}:cond",
                             }
                         )
-            initial_timeout = (
-                self.options.baseline_timeout
-                if self.options.baseline_timeout is not None
-                else (300.0 if self.options.timeout is None else self.options.timeout)
-            )
-            runner = Runner(
-                workspace,
-                initial_timeout,
-                self.options.test_args,
-                kill_grace=self.options.kill_grace,
-                after_abnormal_exit=self.options.after_abnormal_exit,
-                after_failed_trial=self.options.after_failed_trial,
-            )
-            resources.callback(runner.close)
-            started = monotonic()
-            target_paths = sorted({site.source.path for site in sites})
-            try:
+                    if site.bool_probe:
+                        extra_observe.setdefault(site.source.path, []).append(
+                            {
+                                "kind": "boolop",
+                                "loc": loc,
+                                "site": f"{site.id}:bool",
+                                "arity": len(node.values),
+                                "is_and": isinstance(node.op, ast.And),
+                                "pure_terms": [
+                                    is_pure_condition_ast(v) for v in node.values
+                                ],
+                            }
+                        )
+                    if site.chain_probe:
+                        extra_observe.setdefault(site.source.path, []).append(
+                            {
+                                "kind": "chain",
+                                "loc": loc,
+                                "site": site.id,
+                                "ops": len(node.ops),
+                                "op_names": [COMPARE[type(o)] for o in node.ops],
+                            }
+                        )
+                    if site.compare_arith_ctx is not None:
+                        arith_kind, _parent_id, cmp_op, is_left, cmp_node = (
+                            site.compare_arith_ctx
+                        )
+                        cmp_loc = [
+                            cmp_node.lineno,
+                            cmp_node.col_offset,
+                            cmp_node.end_lineno,
+                            cmp_node.end_col_offset,
+                        ]
+                        if arith_kind == "binop":
+                            alt_ops = [op.__name__ for op in BINARY.get(type(node.op), ())]
+                        elif isinstance(node.op, ast.Invert):
+                            alt_ops = ["Identity"]
+                        elif isinstance(node.op, ast.UAdd):
+                            alt_ops = ["USub"]
+                        else:
+                            alt_ops = ["UAdd"]
+                        if alt_ops:
+                            extra_observe.setdefault(site.source.path, []).append(
+                                {
+                                    "kind": "arith",
+                                    "loc": loc,
+                                    "compare_loc": cmp_loc,
+                                    "site": f"{site.id}:arith",
+                                    "arith_kind": arith_kind,
+                                    "op": type(node.op).__name__,
+                                    "alt_ops": alt_ops,
+                                    "cmp_op": cmp_op,
+                                    "is_left": is_left,
+                                }
+                            )
+                initial_timeout = (
+                    self.options.baseline_timeout
+                    if self.options.baseline_timeout is not None
+                    else (300.0 if self.options.timeout is None else self.options.timeout)
+                )
+                runner = Runner(
+                    workspace,
+                    initial_timeout,
+                    self.options.test_args,
+                    kill_grace=self.options.kill_grace,
+                    after_abnormal_exit=self.options.after_abnormal_exit,
+                    after_failed_trial=self.options.after_failed_trial,
+                )
+                resources.callback(runner.close)
+                started = monotonic()
+                target_paths = sorted({site.source.path for site in sites})
                 baseline = runner.execute(
                     coverage_paths=target_paths,
                     save_log=self.options.baseline_log,
                     track_progress=True,
                 )
-            except KeyboardInterrupt:
-                runner.cancel()
-                report.interrupted = True
-                report.graceful_timeouts += runner.graceful_timeouts
-                report.forced_kills += runner.forced_kills
-                report.hook_warnings = tuple(runner.hook_warnings)
-                return report
-            baseline_elapsed = monotonic() - started
-            if not baseline.passed:
-                if baseline.timed_out:
-                    summary = (
-                        f"ordinary pytest baseline timed out after {initial_timeout:g}s "
-                        "(increase with --baseline-timeout)"
+                baseline_elapsed = monotonic() - started
+                if not baseline.passed:
+                    if baseline.timed_out:
+                        summary = (
+                            f"ordinary pytest baseline timed out after {initial_timeout:g}s "
+                            "(increase with --baseline-timeout)"
+                        )
+                    elif (
+                        baseline.code == 0
+                        and baseline.collected
+                        and baseline.called_count == 0
+                        and baseline.skipped_count > 0
+                    ):
+                        summary = (
+                            f"ordinary pytest baseline had 0 runnable tests "
+                            f"({baseline.skipped_count} skipped)"
+                        )
+                    else:
+                        summary = "ordinary pytest baseline did not pass"
+                    raise BaselineError(
+                        "ordinary",
+                        summary,
+                        baseline,
+                        self.options.baseline_log,
+                        report.auto_excluded,
+                        hook_warnings=tuple(runner.hook_warnings),
+                        graceful_timeouts=runner.graceful_timeouts,
+                        forced_kills=runner.forced_kills,
+                        elapsed_seconds=baseline_elapsed,
+                        timeout_seconds=initial_timeout,
                     )
-                elif (
-                    baseline.code == 0
-                    and baseline.collected
-                    and baseline.called_count == 0
-                    and baseline.skipped_count > 0
-                ):
-                    summary = (
-                        f"ordinary pytest baseline had 0 runnable tests "
-                        f"({baseline.skipped_count} skipped)"
+                if baseline.log_save_error is not None:
+                    raise OSError(
+                        f"could not write baseline log {self.options.baseline_log}: "
+                        f"{baseline.log_save_error}"
                     )
-                else:
-                    summary = "ordinary pytest baseline did not pass"
-                raise BaselineError(
-                    "ordinary",
-                    summary,
-                    baseline,
-                    self.options.baseline_log,
-                    report.auto_excluded,
-                    hook_warnings=tuple(runner.hook_warnings),
-                    graceful_timeouts=runner.graceful_timeouts,
-                    forced_kills=runner.forced_kills,
-                    elapsed_seconds=baseline_elapsed,
-                    timeout_seconds=initial_timeout,
+                report.tests = len(baseline.collected)
+                trial_timeout = (
+                    max(5.0, 5.0 + 5.0 * baseline_elapsed)
+                    if self.options.timeout is None
+                    else self.options.timeout
                 )
-            if baseline.log_save_error is not None:
-                raise OSError(
-                    f"could not write baseline log {self.options.baseline_log}: "
-                    f"{baseline.log_save_error}"
-                )
-            trial_timeout = (
-                max(5.0, 5.0 + 5.0 * baseline_elapsed)
-                if self.options.timeout is None
-                else self.options.timeout
-            )
-            probe_timeout = initial_timeout
-            runner.timeout = probe_timeout
-            probe_started = monotonic()
-            try:
+                probe_timeout = initial_timeout
+                runner.timeout = probe_timeout
+                probe_started = monotonic()
                 probe = (
                     runner.execute(
                         observations=observe,
@@ -1018,189 +1025,180 @@ class Campaign:
                     if (observe or extra_observe)
                     else baseline
                 )
-            except KeyboardInterrupt:
-                runner.cancel()
-                report.interrupted = True
-                report.tests = len(baseline.collected)
-                report.graceful_timeouts += runner.graceful_timeouts
-                report.forced_kills += runner.forced_kills
-                report.hook_warnings = tuple(runner.hook_warnings)
-                return report
-            probe_elapsed = monotonic() - probe_started
-            runner.timeout = trial_timeout
-            if not probe.passed or probe.signature != baseline.signature:
-                sig_diff = (
-                    describe_signature_diff(probe, baseline)
-                    if not probe.timed_out and probe.signature != baseline.signature
-                    else None
-                )
-                if probe.timed_out:
-                    summary = (
-                        f"instrumented pytest baseline timed out after {probe_timeout:g}s "
-                        "(increase with --baseline-timeout)"
+                probe_elapsed = monotonic() - probe_started
+                runner.timeout = trial_timeout
+                if not probe.passed or probe.signature != baseline.signature:
+                    sig_diff = (
+                        describe_signature_diff(probe, baseline)
+                        if not probe.timed_out and probe.signature != baseline.signature
+                        else None
                     )
-                elif sig_diff is not None:
-                    summary = (
-                        f"instrumented pytest baseline differed ({sig_diff['summary']})"
+                    if probe.timed_out:
+                        summary = (
+                            f"instrumented pytest baseline timed out after {probe_timeout:g}s "
+                            "(increase with --baseline-timeout)"
+                        )
+                    elif sig_diff is not None:
+                        summary = (
+                            f"instrumented pytest baseline differed ({sig_diff['summary']})"
+                        )
+                    else:
+                        summary = "instrumented pytest baseline did not pass"
+                    raise BaselineError(
+                        "instrumented",
+                        summary,
+                        probe,
+                        self.options.baseline_log,
+                        report.auto_excluded,
+                        hook_warnings=tuple(runner.hook_warnings),
+                        graceful_timeouts=runner.graceful_timeouts,
+                        forced_kills=runner.forced_kills,
+                        signature_diff=sig_diff,
+                        elapsed_seconds=probe_elapsed,
+                        timeout_seconds=probe_timeout,
+                        ordinary_elapsed_seconds=baseline_elapsed,
                     )
-                else:
-                    summary = "instrumented pytest baseline did not pass"
-                raise BaselineError(
-                    "instrumented",
-                    summary,
-                    probe,
-                    self.options.baseline_log,
-                    report.auto_excluded,
-                    hook_warnings=tuple(runner.hook_warnings),
-                    graceful_timeouts=runner.graceful_timeouts,
-                    forced_kills=runner.forced_kills,
-                    signature_diff=sig_diff,
-                    elapsed_seconds=probe_elapsed,
-                    timeout_seconds=probe_timeout,
-                    ordinary_elapsed_seconds=baseline_elapsed,
-                )
-            if probe.log_save_error is not None:
-                raise OSError(
-                    f"could not write baseline log {self.options.baseline_log}: "
-                    f"{probe.log_save_error}"
-                )
-            baseline = replace(
-                baseline,
-                spawned=baseline.spawned or probe.spawned,
-                spawned_globally=baseline.spawned_globally or probe.spawned_globally,
-                spawned_tests=tuple(
-                    sorted(set(baseline.spawned_tests) | set(probe.spawned_tests))
-                ),
-                bypassed=baseline.bypassed or probe.bypassed,
-            )
-            if self.options.deterministic and (baseline.spawned or baseline.bypassed):
-                reasons = []
-                if baseline.spawned:
-                    reasons.append("subprocess spawned during baseline")
-                if baseline.bypassed:
-                    reasons.append("observed file executed outside import hook")
-                report.pruning_warning = "; ".join(reasons)
-            report.tests = len(baseline.collected)
-            all_edits = self._unfiltered_edits(
-                sites, probe.observations, workspace.seed, previous
-            )
-            report.ignore_warnings = self._ignore_warnings(
-                workspace.seed, sites, all_edits
-            )
-            mutants, skipped_killed = self._edits_with_skipped(
-                sites, probe.observations, workspace.seed, previous, all_edits=all_edits
-            )
-            report.skipped_killed = skipped_killed
-            if not mutants:
-                if skipped_killed:
-                    report.empty_reason = (
-                        f"all {skipped_killed} mutation candidate(s) were already killed "
-                        "in --skip-killed-from"
+                if probe.log_save_error is not None:
+                    raise OSError(
+                        f"could not write baseline log {self.options.baseline_log}: "
+                        f"{probe.log_save_error}"
                     )
-                elif self.options.only_ids:
-                    report.empty_reason = "no mutation candidates matched --id"
-                else:
-                    report.empty_reason = "no mutation candidates matched after filtering"
-                return report
-            unchanged_edit_ids = {
-                edit.id
-                for edit in mutants
-                if edit.rule != "git-revert"
-                and not self.selection.includes(edit.path, edit.line, edit.end_line)
-            }
-            if unchanged_site_ids:
-                unchanged_edit_ids |= {
-                    edit.id for edit in mutants if edit.site_id in unchanged_site_ids
-                }
-            checkpoint_path = self.options.checkpoint
-            if checkpoint_path:
-                configuration = {
-                    key: value
-                    for key, value in asdict(self.options).items()
-                    if key
-                    not in {
-                        "after_abnormal_exit",
-                        "baseline_timeout",
-                        "checkpoint",
-                        "checkpoint_reset_on_mismatch",
-                        "jobs",
-                        "kill_grace",
-                        "only_ids",
-                        "output_files",
-                        "quiet",
-                        "baseline_log",
-                        "skip_killed_ids",
-                    }
-                }
-                configuration["baseline"] = (
-                    baseline.signature,
-                    baseline.spawned,
-                    baseline.bypassed,
+                baseline = replace(
+                    baseline,
+                    spawned=baseline.spawned or probe.spawned,
+                    spawned_globally=baseline.spawned_globally or probe.spawned_globally,
+                    spawned_tests=tuple(
+                        sorted(set(baseline.spawned_tests) | set(probe.spawned_tests))
+                    ),
+                    bypassed=baseline.bypassed or probe.bypassed,
                 )
-                configuration["observations"] = probe.observation_digest
-                journal = Checkpoint(
-                    checkpoint_path,
-                    identity(workspace.seed, configuration, mutants),
-                    reset_on_mismatch=self.options.checkpoint_reset_on_mismatch,
+                if self.options.deterministic and (baseline.spawned or baseline.bypassed):
+                    reasons = []
+                    if baseline.spawned:
+                        reasons.append("subprocess spawned during baseline")
+                    if baseline.bypassed:
+                        reasons.append("observed file executed outside import hook")
+                    report.pruning_warning = "; ".join(reasons)
+                all_edits = self._unfiltered_edits(
+                    sites, probe.observations, workspace.seed, previous
                 )
-            else:
-                journal = nullcontext()
-            with journal as checkpoint:
-                if checkpoint and checkpoint.reset:
-                    report.checkpoint_reset = True
-                if self.options.runner == "forkserver" and any(
-                    not checkpoint or edit.id not in checkpoint.records
+                report.ignore_warnings = self._ignore_warnings(
+                    workspace.seed, sites, all_edits
+                )
+                mutants, skipped_killed = self._edits_with_skipped(
+                    sites, probe.observations, workspace.seed, previous, all_edits=all_edits
+                )
+                report.skipped_killed = skipped_killed
+                if not mutants:
+                    if skipped_killed:
+                        report.empty_reason = (
+                            f"all {skipped_killed} mutation candidate(s) were already killed "
+                            "in --skip-killed-from"
+                        )
+                    elif self.options.only_ids:
+                        report.empty_reason = "no mutation candidates matched --id"
+                    else:
+                        report.empty_reason = "no mutation candidates matched after filtering"
+                    return report
+                unchanged_edit_ids = {
+                    edit.id
                     for edit in mutants
-                ):
-                    try:
+                    if edit.rule != "git-revert"
+                    and not self.selection.includes(edit.path, edit.line, edit.end_line)
+                }
+                if unchanged_site_ids:
+                    unchanged_edit_ids |= {
+                        edit.id for edit in mutants if edit.site_id in unchanged_site_ids
+                    }
+                checkpoint_path = self.options.checkpoint
+                if checkpoint_path:
+                    configuration = {
+                        key: value
+                        for key, value in asdict(self.options).items()
+                        if key
+                        not in {
+                            "after_abnormal_exit",
+                            "baseline_timeout",
+                            "checkpoint",
+                            "checkpoint_reset_on_mismatch",
+                            "jobs",
+                            "kill_grace",
+                            "only_ids",
+                            "output_files",
+                            "quiet",
+                            "baseline_log",
+                            "skip_killed_ids",
+                        }
+                    }
+                    configuration["baseline"] = (
+                        baseline.signature,
+                        baseline.spawned,
+                        baseline.bypassed,
+                    )
+                    configuration["observations"] = probe.observation_digest
+                    journal = Checkpoint(
+                        checkpoint_path,
+                        identity(workspace.seed, configuration, mutants),
+                        reset_on_mismatch=self.options.checkpoint_reset_on_mismatch,
+                    )
+                else:
+                    journal = nullcontext()
+                with journal as checkpoint:
+                    if checkpoint and checkpoint.reset:
+                        report.checkpoint_reset = True
+                    if self.options.runner == "forkserver" and any(
+                        not checkpoint or edit.id not in checkpoint.records
+                        for edit in mutants
+                    ):
                         report.forkserver_warning = runner.enable_forkserver(
                             probe, observe, extra_observe
                         )
-                    except KeyboardInterrupt:
-                        runner.cancel()
-                        report.interrupted = True
-                        report.results = [
-                            Result(
-                                edit,
-                                "not-evaluated",
-                                "interrupted",
-                                detail="interrupted before evaluation",
-                                suppression=edit.ignore,
-                            )
-                            for edit in mutants
-                        ]
-                        report.graceful_timeouts += runner.graceful_timeouts
-                        report.forced_kills += runner.forced_kills
-                        report.forkserver_runs = runner.forkserver_runs
-                        report.hook_warnings = tuple(runner.hook_warnings)
-                        return report
-                self._dispatch(
-                    mutants,
-                    probe.observations,
-                    runner,
-                    baseline,
-                    report,
-                    checkpoint,
-                    probe.extra_observations,
-                    probe.chain_hits,
-                )
-            if tests_changed and not report.interrupted:
-                self._weakened(
-                    report,
-                    workspace,
-                    previous,
-                    unchanged_edit_ids,
-                    has_source_changes=bool(changed_sites),
-                    timeout=runner.timeout,
-                )
-            report.suppressed_killed = sum(
-                1 for r in report.results if r.status == "killed" and r.edit.ignore
-            )
-            report.graceful_timeouts += runner.graceful_timeouts
-            report.forced_kills += runner.forced_kills
-            report.forkserver_runs = runner.forkserver_runs
-            report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
+                    self._dispatch(
+                        mutants,
+                        probe.observations,
+                        runner,
+                        baseline,
+                        report,
+                        checkpoint,
+                        probe.extra_observations,
+                        probe.chain_hits,
+                    )
+                if tests_changed and not report.interrupted:
+                    self._weakened(
+                        report,
+                        workspace,
+                        previous,
+                        unchanged_edit_ids,
+                        has_source_changes=bool(changed_sites),
+                        timeout=runner.timeout,
+                    )
+                return report
+        except KeyboardInterrupt:
+            if runner is not None:
+                runner.cancel()
+            report.interrupted = True
+            if mutants and not report.results:
+                report.results = [
+                    Result(
+                        edit,
+                        "not-evaluated",
+                        "interrupted",
+                        detail="interrupted before evaluation",
+                        suppression=edit.ignore,
+                    )
+                    for edit in mutants
+                ]
             return report
+        finally:
+            if report.results:
+                report.suppressed_killed = sum(
+                    1 for r in report.results if r.status == "killed" and r.edit.ignore
+                )
+            if runner is not None:
+                report.graceful_timeouts += runner.graceful_timeouts
+                report.forced_kills += runner.forced_kills
+                report.forkserver_runs = runner.forkserver_runs
+                report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
 
     def _dispatch(
         self,
@@ -1310,12 +1308,19 @@ class Campaign:
             runner.cancel()
             pool.shutdown(wait=True, cancel_futures=True)
             pool_closed = True
+            interrupted_in_flight = {}
             for future, idx in jobs.items():
                 if idx in completed or not future.done() or future.cancelled():
                     continue
                 if future.exception() is not None:
                     continue
                 outcome, probe_runs, source_runs, pruned, audited = future.result()
+                if outcome.status == "not-evaluated":
+                    report.probe_replays += probe_runs
+                    report.source_runs += source_runs
+                    report.audit_runs += audited
+                    interrupted_in_flight[idx] = outcome
+                    continue
                 _record_outcome(
                     idx, outcome, probe_runs, source_runs, pruned, audited
                 )
@@ -1323,6 +1328,8 @@ class Campaign:
             report.results = [
                 completed[i]
                 if i in completed
+                else interrupted_in_flight[i]
+                if i in interrupted_in_flight
                 else Result(
                     mutants[i],
                     "not-evaluated",
@@ -1478,6 +1485,20 @@ class Campaign:
         extra_observations: dict[str, object] | None = None,
         chain_hits: dict[str, tuple[int, bool]] | None = None,
     ):
+        if getattr(runner, "cancelled", False):
+            return (
+                Result(
+                    edit,
+                    "not-evaluated",
+                    "interrupted",
+                    detail="interrupted before evaluation",
+                    suppression=edit.ignore,
+                ),
+                0,
+                0,
+                False,
+                False,
+            )
         hook_error = getattr(runner, "failed_trial_hook_error", None)
         if hook_error is not None:
             return (
@@ -1594,6 +1615,20 @@ class Campaign:
             if storage == "physical" and self.options.trace_subprocesses:
                 exec_kwargs["trace_subprocesses"] = True
             trial = runner.execute(storage, **exec_kwargs)
+            if getattr(trial, "cancelled", False):
+                return (
+                    Result(
+                        edit,
+                        "not-evaluated",
+                        "interrupted",
+                        detail="interrupted during evaluation",
+                        suppression=edit.ignore,
+                    ),
+                    probe_runs,
+                    source_runs,
+                    False,
+                    False,
+                )
             probe_runs += storage == "overlay"
             source_runs += storage == "physical"
             if (
@@ -1611,6 +1646,20 @@ class Campaign:
                 if self.options.trace_subprocesses:
                     exec_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **exec_kwargs)
+                if getattr(trial, "cancelled", False):
+                    return (
+                        Result(
+                            edit,
+                            "not-evaluated",
+                            "interrupted",
+                            detail="interrupted during evaluation",
+                            suppression=edit.ignore,
+                        ),
+                        probe_runs,
+                        source_runs,
+                        False,
+                        False,
+                    )
                 source_runs += 1
             if trial.spawned or trial.bypassed:
                 observation = "unknown"
@@ -1627,6 +1676,20 @@ class Campaign:
                 if storage == "physical" and self.options.trace_subprocesses:
                     full_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **full_kwargs)
+                if getattr(trial, "cancelled", False):
+                    return (
+                        Result(
+                            edit,
+                            "not-evaluated",
+                            "interrupted",
+                            detail="interrupted during evaluation",
+                            suppression=edit.ignore,
+                        ),
+                        probe_runs,
+                        source_runs,
+                        False,
+                        False,
+                    )
                 probe_runs += storage == "overlay"
                 source_runs += storage == "physical"
                 expected_baseline = baseline
@@ -1691,6 +1754,20 @@ class Campaign:
             if self.options.trace_subprocesses:
                 audit_kwargs["trace_subprocesses"] = True
             physical = runner.execute("physical", **audit_kwargs)
+            if getattr(physical, "cancelled", False):
+                return (
+                    Result(
+                        edit,
+                        "not-evaluated",
+                        "interrupted",
+                        detail="interrupted during evaluation",
+                        suppression=edit.ignore,
+                    ),
+                    probe_runs,
+                    source_runs,
+                    False,
+                    False,
+                )
             if status == "unreached":
                 if trial_status(physical, baseline) != "passed" or physical.active:
                     status = "audit-disagreement"
@@ -1721,6 +1798,20 @@ class Campaign:
             error_witness = None
             for candidate in witness_candidates[:4]:
                 checked = verify(runner, outcome, candidate)
+                if checked["status"] == "cancelled":
+                    return (
+                        Result(
+                            edit,
+                            "not-evaluated",
+                            "interrupted",
+                            detail="interrupted during evaluation",
+                            suppression=edit.ignore,
+                        ),
+                        probe_runs,
+                        source_runs,
+                        False,
+                        False,
+                    )
                 if checked["status"] == "verified":
                     verified_witness = checked
                     break
@@ -1753,6 +1844,20 @@ class Campaign:
             )
             for nodeid in candidate_nodes:
                 in_place = synthesize_in_test_assertion(runner, outcome, nodeid)
+                if getattr(runner, "cancelled", False):
+                    return (
+                        Result(
+                            edit,
+                            "not-evaluated",
+                            "interrupted",
+                            detail="interrupted during evaluation",
+                            suppression=edit.ignore,
+                        ),
+                        probe_runs,
+                        source_runs,
+                        False,
+                        False,
+                    )
                 if in_place is not None:
                     witness = in_place
                     break

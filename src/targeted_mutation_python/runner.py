@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -86,6 +87,7 @@ class Trial:
     kill_grace_expired: bool = False
     baseline_progress: dict | None = None
     first_activated_failure: dict | None = None
+    cancelled: bool = False
 
     @property
     def signature(self):
@@ -149,6 +151,161 @@ def _remap_test_args(
     return remapped
 
 
+_VOLATILE_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "UUID",
+        re.compile(
+            r"(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])"
+        ),
+        "<uuid>",
+    ),
+    (
+        "timestamp",
+        re.compile(
+            r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+        ),
+        "<timestamp>",
+    ),
+    (
+        "memory address",
+        re.compile(r"\b0x[0-9a-fA-F]{6,}\b"),
+        "<addr>",
+    ),
+    (
+        "hex token",
+        re.compile(
+            r"(?<![0-9a-zA-Z])(?:(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{8,}|[0-9a-fA-F]{16,})(?![0-9a-zA-Z])"
+        ),
+        "<hex>",
+    ),
+    (
+        "numeric ID",
+        re.compile(r"(?<![0-9a-zA-Z])\d{6,}(?![0-9a-zA-Z])"),
+        "<num>",
+    ),
+)
+
+
+def _split_parametrize_id(nodeid: str) -> tuple[str, str] | None:
+    """Split a pytest parametrized node ID into (prefix, param_body), or None."""
+    if not nodeid.endswith("]"):
+        return None
+    first_sep = nodeid.find("::")
+    if first_sep == -1:
+        return None
+    bracket_idx = nodeid.find("[", first_sep + 2)
+    if bracket_idx == -1:
+        return None
+    return nodeid[:bracket_idx], nodeid[bracket_idx + 1 : -1]
+
+
+def _tokenize_volatile_param(
+    param_body: str,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Replace volatile-looking spans in a parametrize ID body with indexed placeholders.
+
+    Returns (template, ((kind, raw_value), ...)) so callers can compare templates
+    and report only the kinds whose raw values actually changed between runs.
+    """
+    matches: list[tuple[int, int, str, str, str]] = []
+    for kind, pattern, placeholder in _VOLATILE_NAME_PATTERNS:
+        for match in pattern.finditer(param_body):
+            start, end = match.span()
+            if any(start < prev_end and end > prev_start for prev_start, prev_end, *_ in matches):
+                continue
+            matches.append((start, end, kind, placeholder, match.group(0)))
+    if not matches:
+        return param_body, ()
+    matches.sort(key=lambda item: item[0])
+    out_parts: list[str] = []
+    tokens: list[tuple[str, str]] = []
+    cursor = 0
+    for start, end, kind, placeholder, raw in matches:
+        out_parts.append(param_body[cursor:start])
+        out_parts.append(placeholder)
+        tokens.append((kind, raw))
+        cursor = end
+    out_parts.append(param_body[cursor:])
+    return "".join(out_parts), tuple(tokens)
+
+
+def _detect_volatile_test_names(added: list[str], missing: list[str]) -> dict | None:
+    if not added or not missing:
+        return None
+    added_by_key: dict[tuple[str, str], list[tuple[tuple[str, str], ...]]] = {}
+    for name in added:
+        parts = _split_parametrize_id(name)
+        if parts is None:
+            continue
+        prefix, param_body = parts
+        template, tokens = _tokenize_volatile_param(param_body)
+        if tokens:
+            added_by_key.setdefault((prefix, template), []).append(tokens)
+    if not added_by_key:
+        return None
+    matched_keys: set[tuple[str, str]] = set()
+    changed_kinds: set[str] = set()
+    missing_by_key: dict[tuple[str, str], list[tuple[tuple[str, str], ...]]] = {}
+    for name in missing:
+        parts = _split_parametrize_id(name)
+        if parts is None:
+            continue
+        prefix, param_body = parts
+        template, missing_tokens = _tokenize_volatile_param(param_body)
+        key = (prefix, template)
+        if missing_tokens and key in added_by_key:
+            missing_by_key.setdefault(key, []).append(missing_tokens)
+    for key, missing_token_lists in missing_by_key.items():
+        remaining_added = list(added_by_key[key])
+        for missing_tokens in missing_token_lists:
+            candidates: list[tuple[int, int, list[str]]] = []
+            for idx, added_tokens in enumerate(remaining_added):
+                if len(added_tokens) != len(missing_tokens):
+                    continue
+                diffs = [
+                    kind
+                    for (kind, m_val), (_, a_val) in zip(
+                        missing_tokens, added_tokens, strict=True
+                    )
+                    if m_val != a_val
+                ]
+                if diffs:
+                    candidates.append((len(diffs), idx, diffs))
+            if not candidates:
+                continue
+            min_dist = min(dist for dist, _, _ in candidates)
+            best = [(idx, diffs) for dist, idx, diffs in candidates if dist == min_dist]
+            if len(best) == 1:
+                chosen_idx, chosen_diffs = best[0]
+                remaining_added.pop(chosen_idx)
+                matched_keys.add(key)
+                changed_kinds.update(chosen_diffs)
+            else:
+                # Multiple equally close candidates: only report kinds guaranteed to differ
+                # across all closest pairings, or fall back to the first pairing if disjoint.
+                common_diffs = set(best[0][1])
+                for _, diffs in best[1:]:
+                    common_diffs &= set(diffs)
+                chosen_idx, chosen_diffs = best[0]
+                remaining_added.pop(chosen_idx)
+                matched_keys.add(key)
+                changed_kinds.update(common_diffs or chosen_diffs)
+    if not matched_keys:
+        return None
+    ordered_kinds = [
+        kind for kind, _, _ in _VOLATILE_NAME_PATTERNS if kind in changed_kinds
+    ]
+    kinds_text = ", ".join(ordered_kinds)
+    return {
+        "hint": (
+            f"test node IDs appear to contain run-specific values ({kinds_text}); "
+            "use stable pytest parametrize IDs (e.g. ids=...)"
+        ),
+        "volatile_kinds": ordered_kinds,
+        "volatile_matches": len(matched_keys),
+    }
+
+
 def describe_signature_diff(
     trial: Trial, baseline: Trial, limit: int = 5
 ) -> dict | None:
@@ -203,7 +360,7 @@ def describe_signature_diff(
                 "baseline_count": len(baseline.collected),
                 "summary": summary,
             }
-        return {
+        result: dict[str, object] = {
             "kind": "collected",
             "added": added[:limit],
             "added_total": len(added),
@@ -211,6 +368,10 @@ def describe_signature_diff(
             "missing_total": len(removed),
             "summary": "; ".join(parts),
         }
+        volatile = _detect_volatile_test_names(added, removed)
+        if volatile is not None:
+            result.update(volatile)
+        return result
     if trial.started != baseline.started:
         for idx, (exp, got) in enumerate(zip(baseline.started, trial.started, strict=False)):
             if exp != got:
@@ -917,7 +1078,8 @@ class Runner:
                         grace_expired = self.kill_grace <= 0 or status == -int(
                             signal.SIGKILL
                         )
-                        self._record_timeout(grace_expired)
+                        if not self.cancelled:
+                            self._record_timeout(grace_expired)
                         return status, True
                 finally:
                     with self.lock:
@@ -1001,7 +1163,7 @@ class Runner:
                     signal_group(process.pid, signal.SIGKILL)
                     if process.returncode is None:
                         process.wait()
-        if timed_out:
+        if timed_out and not self.cancelled:
             self._record_timeout(kill_grace_expired)
         return process.returncode, timed_out
 
@@ -1160,6 +1322,8 @@ class Runner:
                         log_save_error = str(error)
                 detail, log_truncated = _read_log_excerpt(log)
                 if timed_out:
+                    if self.cancelled:
+                        return Trial(detail="interrupted", cancelled=True)
                     now = wall_time()
                     recorded = getattr(self._thread_local, "timeout_wall", None)
                     timeout_wall = (
@@ -1177,6 +1341,8 @@ class Runner:
                     self._run_abnormal_exit_hook("timeout", status)
                     if route in {"physical", "overlay"}:
                         self._run_failed_trial_hook("timeout", status)
+                    if self.cancelled:
+                        return Trial(detail="interrupted", cancelled=True)
                     timeout_detail = detail or "pytest timed out"
                     if route in {"physical", "overlay"} and baseline_progress is not None:
                         parts = []
@@ -1212,6 +1378,8 @@ class Runner:
                         baseline_progress=baseline_progress,
                     )
                 if status or not response.exists():
+                    if self.cancelled:
+                        return Trial(detail="interrupted", cancelled=True)
                     if status is not None and status < 0:
                         hook_reason = "signal"
                         try:
@@ -1228,6 +1396,8 @@ class Runner:
                     self._run_abnormal_exit_hook(hook_reason, status)
                     if route in {"physical", "overlay"}:
                         self._run_failed_trial_hook(hook_reason, status)
+                    if self.cancelled:
+                        return Trial(detail="interrupted", cancelled=True)
                     return Trial(
                         detail=merged_detail,
                         log_truncated=log_truncated,
@@ -1237,6 +1407,8 @@ class Runner:
                 result = json.loads(response.read_text())
                 if route in {"physical", "overlay"} and result.get("code") not in (0, None):
                     self._run_failed_trial_hook("failed", result.get("code"))
+                    if self.cancelled:
+                        return Trial(detail="interrupted", cancelled=True)
                 if result["outside"]:
                     return Trial(
                         detail=f"project modules imported outside the snapshot: {result['outside']}",
@@ -1332,4 +1504,6 @@ class Runner:
                     first_activated_failure=result.get("first_activated_failure"),
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
+            if self.cancelled:
+                return Trial(detail="interrupted", cancelled=True)
             return Trial(detail=str(error), transport_error=forked)

@@ -1,0 +1,8 @@
+Feature	Phase	VolatileKind	OutputMode	Checkpoint
+sigterm_interrupt	dispatch_mid	none	stdout_json	on
+sigterm_interrupt	baseline	none	stdout_json	off
+sigterm_interrupt	setup	none	stdout_jsonl	off
+volatile_names	baseline_mismatch	uuid	stdout_json	off
+volatile_names	baseline_mismatch	mem_addr	text	off
+volatile_names	baseline_mismatch	fixed_diff	stdout_json	off
+volatile_names	trial_mismatch	hex_token	file_json	off

@@ -20,7 +20,7 @@ from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from .campaign import GAPS, BaselineError, Campaign, Options
+from .campaign import GAPS, BaselineError, Campaign, Options, Report
 from .discovery import KNOWN_RULE_FILTERS
 from .forkserver import supported as forkserver_supported
 from .report import clean, render
@@ -31,7 +31,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.5.0"
+        return "0.5.1"
 
 
 def analysis_parser():
@@ -734,80 +734,82 @@ def run_analyze(arguments):
         )
     root = options.root.resolve()
     test_args = (*options.test, *pytest_args)
-    if not options.list:
-        validate_test_selectors(root, tuple(options.test))
-    selection = select(
-        root, options.paths, options.lines, options.since, tuple(options.exclude)
-    )
-    previous = load_baseline(options.baseline) if options.baseline else {}
-    skip_killed_ids = (
-        load_killed_ids(options.skip_killed_from)
-        if options.skip_killed_from
-        else frozenset()
-    )
-    def _emit_progress(done, total, killed, gaps, incomplete):
-        print(
-            f"targeted-mutation-python: {done}/{total} evaluated "
-            f"({killed} killed, {gaps} gaps, {incomplete} incomplete)",
-            file=sys.stderr,
-            flush=True,
+    previous = {}
+    try:
+        if not options.list:
+            validate_test_selectors(root, tuple(options.test))
+        selection = select(
+            root, options.paths, options.lines, options.since, tuple(options.exclude)
+        )
+        previous = load_baseline(options.baseline) if options.baseline else {}
+        skip_killed_ids = (
+            load_killed_ids(options.skip_killed_from)
+            if options.skip_killed_from
+            else frozenset()
         )
 
-    campaign = Campaign(
-        root,
-        selection,
-        Options(
-            profile=options.mutators,
-            jobs=options.jobs,
-            timeout=options.timeout,
-            baseline_timeout=options.baseline_timeout,
-            kill_grace=options.kill_grace,
-            after_abnormal_exit=options.after_abnormal_exit,
-            after_failed_trial=options.after_failed_trial,
-            deterministic=options.deterministic,
-            verify_survivors=options.verify_survivors,
-            audit=options.audit,
-            test_args=test_args,
-            shard=(index, count),
-            excluded_rules=tuple(options.exclude_rule),
-            only_ids=tuple(options.only_ids),
-            skip_killed_ids=skip_killed_ids,
-            checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
-            checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
-            output_files=paths,
-            copy_exclude=tuple(options.copy_exclude),
-            copy_include=tuple(options.copy_include),
-            baseline_log=(
-                options.baseline_log.resolve() if options.baseline_log else None
+        def _emit_progress(done, total, killed, gaps, incomplete):
+            print(
+                f"targeted-mutation-python: {done}/{total} evaluated "
+                f"({killed} killed, {gaps} gaps, {incomplete} incomplete)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        campaign = Campaign(
+            root,
+            selection,
+            Options(
+                profile=options.mutators,
+                jobs=options.jobs,
+                timeout=options.timeout,
+                baseline_timeout=options.baseline_timeout,
+                kill_grace=options.kill_grace,
+                after_abnormal_exit=options.after_abnormal_exit,
+                after_failed_trial=options.after_failed_trial,
+                deterministic=options.deterministic,
+                verify_survivors=options.verify_survivors,
+                audit=options.audit,
+                test_args=test_args,
+                shard=(index, count),
+                excluded_rules=tuple(options.exclude_rule),
+                only_ids=tuple(options.only_ids),
+                skip_killed_ids=skip_killed_ids,
+                checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
+                checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
+                output_files=paths,
+                copy_exclude=tuple(options.copy_exclude),
+                copy_include=tuple(options.copy_include),
+                baseline_log=(
+                    options.baseline_log.resolve() if options.baseline_log else None
+                ),
+                since=options.since,
+                undo_changes=options.undo_changes,
+                check_weakened=not options.no_weakened_tests,
+                verify_witnesses=options.verify_witnesses,
+                trace_subprocesses=options.trace_subprocesses,
+                runner=options.runner,
+                quiet=options.quiet,
             ),
-            since=options.since,
-            undo_changes=options.undo_changes,
-            check_weakened=not options.no_weakened_tests,
-            verify_witnesses=options.verify_witnesses,
-            trace_subprocesses=options.trace_subprocesses,
-            runner=options.runner,
-            quiet=options.quiet,
-        ),
-        progress=_emit_progress,
-    )
-    try:
+            progress=_emit_progress,
+        )
         report = campaign.list() if options.list else campaign.run()
+    except KeyboardInterrupt:
+        report = Report(interrupted=True)
     except BaselineError as error:
         for line in error.format_lines():
             print(f"targeted-mutation-python: {line}", file=sys.stderr)
         if options.format == "json":
-            content = json.dumps(error.to_dict(), indent=2)
-            if options.output:
-                atomic_text(options.output, content + "\n")
-            else:
-                print(content)
+            _render_and_write_protected(
+                lambda: json.dumps(error.to_dict(), indent=2), options.output
+            )
         elif options.format == "jsonl":
-            payload = {"schema": 1, "type": "error", **error.to_dict()["error"]}
-            content = json.dumps(payload)
-            if options.output:
-                atomic_text(options.output, content + "\n")
-            else:
-                print(content)
+            _render_and_write_protected(
+                lambda: json.dumps(
+                    {"schema": 1, "type": "error", **error.to_dict()["error"]}
+                ),
+                options.output,
+            )
         return 1
     if report.auto_excluded and not options.quiet:
         skipped = ", ".join(clean(path) for path in report.auto_excluded)
@@ -986,21 +988,46 @@ def run_analyze(arguments):
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_handle, fcntl.LOCK_UN)
-    content = render(
-        report,
-        options.format,
-        root,
-        options.show_unreached,
-        show_selected=bool(options.only_ids),
+    _render_and_write_protected(
+        lambda: render(
+            report,
+            options.format,
+            root,
+            options.show_unreached,
+            show_selected=bool(options.only_ids),
+        ),
+        options.output,
     )
-    if options.output:
-        atomic_text(options.output, content + "\n")
-    else:
-        print(content)
     return report.exit_code
 
 
+def _render_and_write_protected(render_fn, output: Path | None) -> None:
+    """Render, write, and flush report output while shielding from SIGTERM."""
+    previous_sigterm = None
+    in_main_thread = (
+        __import__("threading").current_thread()
+        is __import__("threading").main_thread()
+    )
+    try:
+        if in_main_thread:
+            previous_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        content = render_fn()
+        if output:
+            atomic_text(output, content + "\n")
+        else:
+            print(content, flush=True)
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def _write_report_protected(content: str, output: Path | None) -> None:
+    """Write and flush report output while shielding from duplicate SIGTERM."""
+    _render_and_write_protected(lambda: content, output)
+
+
 def _terminate(_signal, _frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 

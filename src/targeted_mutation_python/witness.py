@@ -216,6 +216,12 @@ def verify(runner, result, witness):
     extra = (name, text)
     arguments = (name, "-o", "addopts=", "--tb=short")
     original = runner.execute(extra_file=extra, args=arguments)
+    if getattr(original, "cancelled", False):
+        return {
+            **witness,
+            "status": "cancelled",
+            "detail": "interrupted during witness verification",
+        }
     if original.timed_out or original.code not in (0, 1):
         return {
             **witness,
@@ -235,6 +241,12 @@ def verify(runner, result, witness):
     mutant = runner.execute(
         "physical", edit=result.edit, extra_file=extra, args=arguments
     )
+    if getattr(mutant, "cancelled", False):
+        return {
+            **witness,
+            "status": "cancelled",
+            "detail": "interrupted during witness verification",
+        }
     if mutant.timed_out or mutant.code not in (0, 1):
         return {
             **witness,

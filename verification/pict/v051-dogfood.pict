@@ -1,0 +1,8 @@
+Feature: sigterm_interrupt, volatile_names
+Phase: setup, baseline, dispatch_mid, baseline_mismatch, trial_mismatch
+VolatileKind: none, uuid, mem_addr, hex_token, timestamp, numeric_id, fixed_diff
+OutputMode: stdout_json, stdout_jsonl, file_json, text
+Checkpoint: off, on
+
+IF [Feature] = "sigterm_interrupt" THEN [Phase] IN {"setup", "baseline", "dispatch_mid"} AND [VolatileKind] = "none";
+IF [Feature] = "volatile_names" THEN [Phase] IN {"baseline_mismatch", "trial_mismatch"} AND [VolatileKind] <> "none" AND [Checkpoint] = "off";
