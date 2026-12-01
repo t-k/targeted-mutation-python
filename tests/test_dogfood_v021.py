@@ -598,8 +598,10 @@ def test_codex_review_regressions(tmp_path):
         encoding="utf-8",
     )
     res_sc = run_cli(sc_root, "--lines", "src/quote.py:3", "--trace-subprocesses", "--format", "json")
-    # Short-circuited comparison never executed -> must not be classified as source-survivor or unreached
-    assert res_sc.returncode == 3, res_sc.stdout + res_sc.stderr
+    # Short-circuited comparison never executed in the traced child -> accurately classified as unreached (never source-survivor)
+    assert res_sc.returncode == 0, res_sc.stdout + res_sc.stderr
+    sc_results = json.loads(res_sc.stdout)["results"]
+    assert sc_results and all(r["status"] == "unreached" for r in sc_results)
 
     # 3. Partial test selection (-- -k ...) preserves unreached findings in baseline and passes -- --capture fd
     b_dir = tmp_path / "partial_test"

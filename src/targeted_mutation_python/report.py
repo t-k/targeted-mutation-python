@@ -78,6 +78,14 @@ def counts(report):
 
     if likely_equivalent:
         result["likely_equivalent"] = likely_equivalent
+    timed_out = statuses["timeout"]
+    if timed_out:
+        result["timed_out"] = timed_out
+    killed_by_timeout = sum(
+        1 for r in report.results if r.status == "killed" and r.evidence == "timeout"
+    )
+    if killed_by_timeout:
+        result["killed_by_timeout"] = killed_by_timeout
     if report.forkserver_runs:
         result["forkserver_runs"] = report.forkserver_runs
     if report.suppressed_killed:
@@ -327,6 +335,10 @@ def _render_markdown(
     )
     if summary.get("likely_equivalent"):
         lines.append(f"| Likely equivalent | {summary['likely_equivalent']} |")
+    if summary.get("killed_by_timeout"):
+        lines.append(f"| Killed (by timeout) | {summary['killed_by_timeout']} |")
+    if summary.get("timed_out"):
+        lines.append(f"| Timed out | {summary['timed_out']} |")
     if summary.get("resumed"):
         lines.append(f"| Resumed (checkpoint) | {summary['resumed']} |")
     if summary.get("skipped_killed"):
@@ -706,15 +718,25 @@ def render(
     if report.empty_reason:
         lines.append(f"skipped: {clean(report.empty_reason)}")
     summary = counts(report)
+    killed_text = (
+        f"{summary['killed']} killed ({summary['killed_by_timeout']} by timeout)"
+        if summary.get("killed_by_timeout")
+        else f"{summary['killed']} killed"
+    )
     survived_text = (
         f"{summary['survived']} survived ({summary['likely_equivalent']} likely-equivalent)"
         if summary.get("likely_equivalent")
         else f"{summary['survived']} survived"
     )
+    incomplete_text = (
+        f"{summary['incomplete']} incomplete ({summary['timed_out']} timeout)"
+        if summary.get("timed_out")
+        else f"{summary['incomplete']} incomplete"
+    )
     summary_line = (
-        f"{report.sites} sites, {report.tests} tests, {summary['killed']} killed, "
+        f"{report.sites} sites, {report.tests} tests, {killed_text}, "
         f"{survived_text}, {report.avoided} replays avoided, "
-        f"{summary['incomplete']} incomplete"
+        f"{incomplete_text}"
     )
     if summary.get("resumed"):
         summary_line += f", {summary['resumed']} resumed from checkpoint"

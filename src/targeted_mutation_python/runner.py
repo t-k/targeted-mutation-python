@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -71,6 +72,7 @@ class Trial:
     spawned: bool = False
     spawned_globally: bool = False
     spawned_tests: tuple[str, ...] = ()
+    all_subprocesses_traced: bool = False
     bypassed: bool = False
     coverage: dict = field(default_factory=dict)
     activation_known: bool = True
@@ -498,8 +500,20 @@ def warm_mismatch_reason(cold: Trial, warm: Trial) -> str:
     return f"warm baseline did not match the fresh baseline ({'; '.join(reasons)})"
 
 
+def _is_finite_number(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _parse_baseline_progress(
-    progress_path: Path, now_wall: float, timeout_wall: float | None = None
+    progress_path: Path,
+    now_wall: float,
+    timeout_wall: float | None = None,
+    timeout_mono: float | None = None,
 ) -> dict | None:
     if not progress_path.exists():
         return None
@@ -509,6 +523,8 @@ def _parse_baseline_progress(
         return None
     collected: int | None = None
     completed = 0
+    activated = False
+    progress_stopped = False
     running_node: str | None = None
     running_wall: float | None = None
     file_durations: dict[str, float] = {}
@@ -523,29 +539,39 @@ def _parse_baseline_progress(
         if not isinstance(entry, dict):
             continue
         event = entry.get("e")
-        if event == "collected" and isinstance(entry.get("n"), int):
+        if event == "activated":
+            act_mono = entry.get("mono")
+            if _is_finite_number(act_mono) and (
+                timeout_mono is None or float(act_mono) < timeout_mono
+            ):
+                activated = True
+        elif progress_stopped:
+            continue
+        elif event == "collected" and isinstance(entry.get("n"), int):
             collected = entry["n"]
         elif event == "start" and isinstance(entry.get("nodeid"), str):
             wall = entry.get("wall")
-            start_wall = float(wall) if isinstance(wall, (int, float)) else None
+            start_wall = float(wall) if _is_finite_number(wall) else None
             if (
                 timeout_wall is not None
                 and start_wall is not None
                 and start_wall >= timeout_wall
             ):
                 # Test started during kill-grace after timeout was triggered.
-                break
+                progress_stopped = True
+                continue
             running_node = entry["nodeid"]
             running_wall = start_wall
         elif event == "end" and isinstance(entry.get("nodeid"), str):
             end_wall = entry.get("wall")
             if (
                 timeout_wall is not None
-                and isinstance(end_wall, (int, float))
+                and _is_finite_number(end_wall)
                 and float(end_wall) >= timeout_wall
             ):
                 # Test unwound after the timeout signal was sent; keep it as timed_out_test.
-                break
+                progress_stopped = True
+                continue
             nodeid = entry["nodeid"]
             dur = entry.get("d")
             duration = max(0.0, float(dur)) if isinstance(dur, (int, float)) else 0.0
@@ -556,7 +582,7 @@ def _parse_baseline_progress(
             if running_node == nodeid:
                 running_node = None
                 running_wall = None
-    if collected is None and completed == 0 and running_node is None:
+    if collected is None and completed == 0 and running_node is None and not activated:
         return None
     running = None
     if running_node is not None:
@@ -582,9 +608,39 @@ def _parse_baseline_progress(
     return {
         "collected": collected,
         "completed": completed,
+        "activated": activated,
         "running": running,
         "file_timings": file_timings,
     }
+
+
+def _subproc_hits_activated(
+    subproc_hits_path: Path | None, timeout_mono: float | None = None
+) -> bool:
+    if subproc_hits_path is None or not subproc_hits_path.exists():
+        return False
+    try:
+        raw_lines = subproc_hits_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("event") != "hit":
+            continue
+        mono = entry.get("mono")
+        if not _is_finite_number(mono):
+            continue
+        if timeout_mono is not None and float(mono) >= timeout_mono:
+            continue
+        return True
+    return False
 
 
 def signal_group(pid: int, sig: signal.Signals) -> None:
@@ -707,11 +763,13 @@ def _read_log_excerpt(log: Path, limit: int = 6000) -> tuple[str, bool]:
 
 
 SUBPROCESS_SITECUSTOMIZE = """\
+import atexit
 import dis
 import importlib.util
 import json
 import os
 import sys
+import time
 
 _tmt_dir = os.path.dirname(os.path.abspath(__file__))
 _tmt_target = os.environ.get("TMT_SUBPROC_TARGET", "")
@@ -723,6 +781,234 @@ _tmt_span = tuple(json.loads(_tmt_span_raw)) if _tmt_span_raw else None
 _tmt_spawn_test = os.environ.get("TMT_SUBPROC_TEST", "") or None
 _tmt_spawn_scope_raw = os.environ.get("TMT_SUBPROC_SCOPE", "")
 _tmt_spawn_scope = json.loads(_tmt_spawn_scope_raw) if _tmt_spawn_scope_raw else None
+_tmt_added_only = os.environ.get("TMT_SUBPROC_ADDED_ONLY") == "1"
+_tmt_monotonic = time.monotonic
+_tmt_monotonic_ns = time.monotonic_ns
+
+if _tmt_target and _tmt_hits and _tmt_start > 0 and os.environ.get("TMT_IN_WORKER") != "1":
+    _tmt_done = False
+    _tmt_cache = {}
+    _tmt_pos_unknown = False
+    _tmt_tracer_tampered = False
+    _tmt_audit_armed = False
+    _tmt_init_t = _tmt_monotonic_ns()
+    _tmt_pid = os.getpid()
+    _tmt_ppid = os.getppid()
+
+    def _tmt_matches(filename):
+        if not filename or filename.startswith("<"):
+            return False
+        if filename == _tmt_target:
+            return True
+        try:
+            return os.path.realpath(os.path.abspath(filename)) == _tmt_target
+        except OSError:
+            return False
+
+    def _tmt_offsets(code):
+        global _tmt_pos_unknown
+        if code not in _tmt_cache:
+            first, last = _tmt_span[:2], _tmt_span[2:]
+            matched = set()
+            saw_target_line = False
+            saw_missing_col = False
+            for ins in dis.get_instructions(code):
+                if ins.opname in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}:
+                    continue
+                pos = ins.positions
+                if pos is None or pos.lineno is None:
+                    continue
+                if first[0] <= pos.lineno <= last[0]:
+                    saw_target_line = True
+                    if (
+                        pos.col_offset is None
+                        or pos.end_lineno is None
+                        or pos.end_col_offset is None
+                    ):
+                        saw_missing_col = True
+                        continue
+                    if (
+                        first <= (pos.lineno, pos.col_offset)
+                        and (pos.end_lineno, pos.end_col_offset) <= last
+                    ):
+                        matched.add(ins.offset)
+            has_nested_code = any(
+                isinstance(c, type(code)) and c.co_firstlineno <= last[0]
+                for c in code.co_consts
+            )
+            if saw_missing_col or (saw_target_line and not matched and not has_nested_code):
+                _tmt_pos_unknown = True
+            _tmt_cache[code] = matched
+        return _tmt_cache[code]
+
+    def _tmt_write_event(payload):
+        try:
+            with open(_tmt_hits, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload) + "\\n")
+                fh.flush()
+        except OSError:
+            pass
+
+    def _tmt_record():
+        global _tmt_done
+        if _tmt_done:
+            return
+        _tmt_done = True
+        _tmt_write_event(
+            {
+                "event": "hit",
+                "test": _tmt_spawn_test,
+                "scope": _tmt_spawn_scope,
+                "mono": _tmt_monotonic(),
+            }
+        )
+
+    _tmt_child_spawned = False
+
+    def _tmt_child_audit(event, _args):
+        global _tmt_child_spawned, _tmt_tracer_tampered
+        if _tmt_audit_armed and event == "sys.settrace":
+            _tmt_tracer_tampered = True
+        if not _tmt_child_spawned and event in {
+            "subprocess.Popen",
+            "os.fork",
+            "os.forkpty",
+            "os.posix_spawn",
+            "os.system",
+            "os.exec",
+        }:
+            _tmt_child_spawned = True
+            _tmt_write_event({"event": "child_spawn", "pid": _tmt_pid})
+
+    sys.addaudithook(_tmt_child_audit)
+
+    _tmt_mon = getattr(sys, "monitoring", None)
+    _tmt_installed = False
+    _tmt_mode = None
+    _tmt_slot = None
+    _tmt_ev = None
+    _tmt_trace_fn = None
+    _tmt_on_start_cb = None
+    _tmt_inner_cb = None
+    _tmt_inner_ev = None
+    if _tmt_mon is not None:
+        _tmt_slot = next((s for s in (4, 3, 2, 1, 0) if _tmt_mon.get_tool(s) is None), None)
+        if _tmt_slot is not None:
+            _tmt_ev = _tmt_mon.events
+            _tmt_mon.use_tool_id(_tmt_slot, "targeted-mutation-python-subproc")
+
+            def _tmt_on_start(code, _offset):
+                if not _tmt_matches(code.co_filename):
+                    return _tmt_mon.DISABLE
+                if _tmt_added_only:
+                    _tmt_record()
+                    return _tmt_mon.DISABLE
+                if _tmt_span is not None:
+                    if not _tmt_offsets(code):
+                        return _tmt_mon.DISABLE
+                    _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.INSTRUCTION)
+                    return _tmt_mon.DISABLE
+                _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.LINE)
+                return _tmt_mon.DISABLE
+
+            def _tmt_on_instruction(code, offset):
+                if offset in _tmt_cache.get(code, ()):
+                    _tmt_record()
+
+            def _tmt_on_line(_code, lineno):
+                if _tmt_start <= lineno <= _tmt_end:
+                    _tmt_record()
+
+            _tmt_mon.register_callback(_tmt_slot, _tmt_ev.PY_START, _tmt_on_start)
+            _tmt_on_start_cb = _tmt_on_start
+            if not _tmt_added_only:
+                if _tmt_span is not None:
+                    _tmt_inner_ev = _tmt_ev.INSTRUCTION
+                    _tmt_inner_cb = _tmt_on_instruction
+                    _tmt_mon.register_callback(_tmt_slot, _tmt_inner_ev, _tmt_inner_cb)
+                else:
+                    _tmt_inner_ev = _tmt_ev.LINE
+                    _tmt_inner_cb = _tmt_on_line
+                    _tmt_mon.register_callback(_tmt_slot, _tmt_inner_ev, _tmt_inner_cb)
+            _tmt_mon.set_events(_tmt_slot, _tmt_ev.PY_START)
+            _tmt_installed = True
+            _tmt_mode = "monitoring"
+
+    if not _tmt_installed:
+        def _tmt_trace(frame, event, _arg):
+            if event == "call":
+                if not _tmt_matches(frame.f_code.co_filename):
+                    return None
+                if _tmt_added_only:
+                    _tmt_record()
+                    return None
+                if _tmt_span is not None:
+                    if not _tmt_offsets(frame.f_code):
+                        return None
+                    frame.f_trace_lines = False
+                    frame.f_trace_opcodes = True
+                return _tmt_trace
+            if _tmt_span is None and event == "line" and _tmt_start <= frame.f_lineno <= _tmt_end:
+                _tmt_record()
+            elif _tmt_span is not None and event == "opcode" and frame.f_lasti in _tmt_cache.get(frame.f_code, ()):
+                _tmt_record()
+            return _tmt_trace
+
+        import threading
+
+        threading.settrace(_tmt_trace)
+        sys.settrace(_tmt_trace)
+        _tmt_installed = True
+        _tmt_mode = "settrace"
+        _tmt_trace_fn = _tmt_trace
+        _tmt_audit_armed = True
+
+    _tmt_write_event(
+        {
+            "event": "init" if _tmt_installed else "init_failed",
+            "pid": _tmt_pid,
+            "ppid": _tmt_ppid,
+            "t": _tmt_init_t,
+        }
+    )
+
+    if _tmt_installed:
+        def _tmt_on_exit():
+            if _tmt_pos_unknown or _tmt_child_spawned or _tmt_tracer_tampered:
+                return
+            if _tmt_mode == "monitoring":
+                if (
+                    _tmt_mon.get_tool(_tmt_slot) != "targeted-mutation-python-subproc"
+                    or not (_tmt_mon.get_events(_tmt_slot) & _tmt_ev.PY_START)
+                ):
+                    return
+                prev_start = _tmt_mon.register_callback(_tmt_slot, _tmt_ev.PY_START, None)
+                if prev_start is not _tmt_on_start_cb:
+                    return
+                if _tmt_inner_ev is not None:
+                    prev_inner = _tmt_mon.register_callback(_tmt_slot, _tmt_inner_ev, None)
+                    if prev_inner is not _tmt_inner_cb:
+                        return
+            elif _tmt_mode == "settrace":
+                import threading
+
+                if sys.gettrace() is not _tmt_trace_fn:
+                    return
+                get_thread_trace = getattr(threading, "gettrace", None)
+                if get_thread_trace is not None and get_thread_trace() is not _tmt_trace_fn:
+                    return
+            else:
+                return
+            _tmt_write_event(
+                {
+                    "event": "exit_ok",
+                    "pid": _tmt_pid,
+                    "ppid": _tmt_ppid,
+                    "t": _tmt_init_t,
+                }
+            )
+
+        atexit.register(_tmt_on_exit)
 
 def _tmt_chain_sitecustomize():
     found = None
@@ -743,106 +1029,6 @@ def _tmt_chain_sitecustomize():
         sys.modules.pop("sitecustomize", None)
 
 _tmt_chain_sitecustomize()
-
-if _tmt_target and _tmt_hits and _tmt_start > 0 and os.environ.get("TMT_IN_WORKER") != "1":
-    _tmt_done = False
-    _tmt_cache = {}
-
-    def _tmt_matches(filename):
-        if not filename or filename.startswith("<"):
-            return False
-        if filename == _tmt_target:
-            return True
-        try:
-            return os.path.realpath(os.path.abspath(filename)) == _tmt_target
-        except OSError:
-            return False
-
-    def _tmt_offsets(code):
-        if code not in _tmt_cache:
-            first, last = _tmt_span[:2], _tmt_span[2:]
-            matched = {
-                ins.offset
-                for ins in dis.get_instructions(code)
-                if ins.opname not in {"RESUME", "RETURN_GENERATOR", "COPY_FREE_VARS"}
-                and ins.positions.lineno is not None
-                and ins.positions.col_offset is not None
-                and first <= (ins.positions.lineno, ins.positions.col_offset)
-                and (ins.positions.end_lineno, ins.positions.end_col_offset) <= last
-            }
-            _tmt_cache[code] = matched
-        return _tmt_cache[code]
-
-    def _tmt_record():
-        global _tmt_done
-        if _tmt_done:
-            return
-        _tmt_done = True
-        try:
-            with open(_tmt_hits, "a", encoding="utf-8") as fh:
-                fh.write(
-                    json.dumps({"test": _tmt_spawn_test, "scope": _tmt_spawn_scope}) + "\\n"
-                )
-                fh.flush()
-        except OSError:
-            pass
-
-    _tmt_mon = getattr(sys, "monitoring", None)
-    _tmt_installed = False
-    if _tmt_mon is not None:
-        _tmt_slot = next((s for s in (4, 3, 2, 1, 0) if _tmt_mon.get_tool(s) is None), None)
-        if _tmt_slot is not None:
-            _tmt_ev = _tmt_mon.events
-            _tmt_mon.use_tool_id(_tmt_slot, "targeted-mutation-python-subproc")
-
-            def _tmt_on_start(code, _offset):
-                if not _tmt_matches(code.co_filename):
-                    return _tmt_mon.DISABLE
-                if _tmt_span is not None:
-                    if not _tmt_offsets(code):
-                        return _tmt_mon.DISABLE
-                    _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.INSTRUCTION)
-                    return _tmt_mon.DISABLE
-                _tmt_mon.set_local_events(_tmt_slot, code, _tmt_ev.LINE)
-                return _tmt_mon.DISABLE
-
-            def _tmt_on_instruction(code, offset):
-                if offset in _tmt_cache.get(code, ()):
-                    _tmt_record()
-
-            def _tmt_on_line(_code, lineno):
-                if _tmt_start <= lineno <= _tmt_end:
-                    _tmt_record()
-
-            _tmt_mon.register_callback(_tmt_slot, _tmt_ev.PY_START, _tmt_on_start)
-            if _tmt_span is not None:
-                _tmt_mon.register_callback(_tmt_slot, _tmt_ev.INSTRUCTION, _tmt_on_instruction)
-            else:
-                _tmt_mon.register_callback(_tmt_slot, _tmt_ev.LINE, _tmt_on_line)
-            _tmt_mon.set_events(_tmt_slot, _tmt_ev.PY_START)
-            _tmt_installed = True
-
-    if not _tmt_installed:
-        def _tmt_trace(frame, event, _arg):
-            if event == "call":
-                if not _tmt_matches(frame.f_code.co_filename):
-                    return None
-                if _tmt_span is not None:
-                    if not _tmt_offsets(frame.f_code):
-                        return None
-                    frame.f_trace_lines = False
-                    frame.f_trace_opcodes = True
-                return _tmt_trace
-            if _tmt_span is None and event == "line" and _tmt_start <= frame.f_lineno <= _tmt_end:
-                _tmt_record()
-            elif _tmt_span is not None and event == "opcode" and frame.f_lasti in _tmt_cache.get(frame.f_code, ()):
-                _tmt_record()
-            return _tmt_trace
-
-        import threading
-
-        threading.settrace(_tmt_trace)
-        sys.settrace(_tmt_trace)
 """
 
 
@@ -1075,6 +1261,7 @@ class Runner:
                         return server.wait(self.timeout), False
                     except TimeoutError:
                         self._thread_local.timeout_wall = wall_time()
+                        self._thread_local.timeout_mono = monotonic()
                         server.timeout()
                         status = server.wait(self.kill_grace + 2.0)
                         grace_expired = self.kill_grace <= 0 or status == -int(
@@ -1123,6 +1310,7 @@ class Runner:
                     if not _wait_exited_nowait(process.pid, self.timeout):
                         timed_out = True
                         self._thread_local.timeout_wall = wall_time()
+                        self._thread_local.timeout_mono = monotonic()
                         if self.kill_grace > 0:
                             signal_group(process.pid, signal.SIGTERM)
                             if not _wait_exited_nowait(process.pid, self.kill_grace):
@@ -1137,6 +1325,7 @@ class Runner:
                     except subprocess.TimeoutExpired:
                         timed_out = True
                         self._thread_local.timeout_wall = wall_time()
+                        self._thread_local.timeout_mono = monotonic()
                         if self.kill_grace > 0:
                             signal_group(process.pid, signal.SIGTERM)
                             try:
@@ -1278,6 +1467,7 @@ class Runner:
                         "TMT_SUBPROC_START": str(edit.line),
                         "TMT_SUBPROC_END": str(edit.end_line),
                         "TMT_SUBPROC_SPAN": span_json,
+                        "TMT_SUBPROC_ADDED_ONLY": "1" if edit.added_only else "",
                         "TMT_SUBPROC_HITS": str(subproc_hits_path),
                     }
                 request.write_text(
@@ -1300,7 +1490,9 @@ class Runner:
                     )
                 )
                 self._thread_local.timeout_wall = None
+                self._thread_local.timeout_mono = None
                 trial_start_wall = wall_time()
+                trial_start_mono = monotonic()
                 if forked:
                     status, timed_out = self._run_forked(
                         sandbox,
@@ -1327,15 +1519,25 @@ class Runner:
                     if self.cancelled:
                         return Trial(detail="interrupted", cancelled=True)
                     now = wall_time()
+                    now_mono = monotonic()
                     recorded = getattr(self._thread_local, "timeout_wall", None)
+                    recorded_mono = getattr(self._thread_local, "timeout_mono", None)
                     timeout_wall = (
                         recorded
                         if recorded is not None
                         else min(now, trial_start_wall + self.timeout)
                     )
+                    timeout_mono = (
+                        recorded_mono
+                        if recorded_mono is not None
+                        else min(now_mono, trial_start_mono + self.timeout)
+                    )
                     baseline_progress = (
                         _parse_baseline_progress(
-                            progress_path, now, timeout_wall=timeout_wall
+                            progress_path,
+                            now,
+                            timeout_wall=timeout_wall,
+                            timeout_mono=timeout_mono,
                         )
                         if progress_path is not None
                         else None
@@ -1378,7 +1580,13 @@ class Runner:
                             if detail
                             else summary_prefix
                         )
+                    activated_before_timeout = bool(
+                        baseline_progress and baseline_progress.get("activated")
+                    ) or _subproc_hits_activated(
+                        subproc_hits_path, timeout_mono=timeout_mono
+                    )
                     return Trial(
+                        active=activated_before_timeout,
                         detail=timeout_detail,
                         timed_out=True,
                         log_truncated=log_truncated,
@@ -1497,6 +1705,7 @@ class Runner:
                     result["spawned"],
                     result.get("spawned_globally", False),
                     tuple(result.get("spawned_tests", ())),
+                    bool(result.get("all_subprocesses_traced", False)),
                     result["bypassed"],
                     result.get("coverage", {}),
                     result["activation_known"],

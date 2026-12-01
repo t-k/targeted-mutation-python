@@ -61,6 +61,7 @@ class Taps:
         self.arith_pending = {}
         self.arith_pending_by_site = {}
         self.active = False
+        self.on_activate = None
         self.instrumented_codes = weakref.WeakValueDictionary()
         self.activated_tests = set()
         self.activated_scopes = set()
@@ -406,7 +407,10 @@ class Taps:
         return value
 
     def hit(self):
+        notify = None
         with self.lock:
+            if not self.active:
+                notify = self.on_activate
             self.active = True
             node = self.context.get() or self.current_test
             if self.active_fixture_scope is not None:
@@ -415,6 +419,8 @@ class Taps:
                 self.activated_tests.add((node, self.phase.get()))
             else:
                 self.activated_globally = True
+        if notify is not None:
+            notify()
 
     def is_activated_for(self, nodeid: str) -> bool:
         with self.lock:
@@ -1647,6 +1653,15 @@ def main():
     spawned = False
     spawned_globally = False
     spawned_tests = set()
+    spawn_count = 0
+    all_spawns_direct_python = True
+    traced_child_inits = set()
+    traced_child_exits = set()
+    subproc_child_spawn = False
+    subproc_init_failed = False
+    worker_pid = os.getpid()
+    worker_python = Path(sys.executable).resolve()
+    orig_monotonic = time.monotonic
     bypassed = False
     observed_paths = {
         str((root / name).resolve())
@@ -1655,14 +1670,66 @@ def main():
     if request["route"] == "overlay":
         observed_paths.add(str((root / edit["path"]).resolve()))
 
-    def record_spawn():
-        nonlocal spawned, spawned_globally
+    def _is_direct_traced_python_popen(audit_args) -> bool:
+        if not audit_args or len(audit_args) < 2:
+            return False
+        executable, argv = audit_args[0], audit_args[1]
+        if not isinstance(argv, (list, tuple)) or not argv:
+            return False
+        first = argv[0]
+        if not isinstance(first, str):
+            return False
+        exe_str = executable if isinstance(executable, str) else first
+        try:
+            if os.path.sep in exe_str:
+                resolved_exe = Path(exe_str).resolve()
+            else:
+                found = __import__("shutil").which(exe_str)
+                if not found:
+                    return False
+                resolved_exe = Path(found).resolve()
+        except OSError:
+            return False
+        if resolved_exe != worker_python:
+            return False
+        for token in argv[1:]:
+            if not isinstance(token, str):
+                return False
+            if token in {"-c", "-m", "--"} or not token.startswith("-"):
+                break
+            if token == "-X":
+                continue
+            if not token.startswith("--") and any(ch in token[1:] for ch in "SIE"):
+                return False
+        return True
+
+    def record_spawn(*, direct_python: bool = False):
+        nonlocal spawned, spawned_globally, spawn_count, all_spawns_direct_python
         spawned = True
+        spawn_count += 1
+        if not direct_python:
+            all_spawns_direct_python = False
         node = taps.context.get() or taps.current_test
         if node is None or taps.active_fixture_scope is not None:
             spawned_globally = True
         else:
             spawned_tests.add(node)
+
+    def _from_subprocess_popen() -> bool:
+        try:
+            frame = sys._getframe(2)
+        except ValueError:
+            return False
+        for _ in range(4):
+            if frame is None:
+                return False
+            if (
+                frame.f_code.co_name == "_execute_child"
+                and frame.f_globals.get("__name__") == "subprocess"
+            ):
+                return True
+            frame = frame.f_back
+        return False
 
     def audit(event, args):
         nonlocal bypassed
@@ -1681,15 +1748,17 @@ def main():
                 bypassed = True
         if event == "subprocess.Popen":
             if not _is_benign_non_python_popen(args, root):
-                record_spawn()
+                record_spawn(direct_python=_is_direct_traced_python_popen(args))
+        elif event == "os.posix_spawn":
+            if not _from_subprocess_popen():
+                record_spawn(direct_python=False)
         elif event in {
             "os.fork",
             "os.forkpty",
-            "os.posix_spawn",
             "os.system",
             "os.exec",
         }:
-            record_spawn()
+            record_spawn(direct_python=False)
 
     sys.addaudithook(audit)
 
@@ -1714,6 +1783,7 @@ def main():
         )
 
     def _ingest_subproc_hits():
+        nonlocal subproc_child_spawn, subproc_init_failed
         if subproc_hits_path is None or not subproc_hits_path.exists():
             return
         try:
@@ -1727,6 +1797,31 @@ def main():
                 try:
                     entry = json.loads(line)
                 except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                event = entry.get("event")
+                if event == "init":
+                    pid = entry.get("pid")
+                    ppid = entry.get("ppid")
+                    if ppid == worker_pid and isinstance(pid, int):
+                        traced_child_inits.add((pid, entry.get("t")))
+                    continue
+                if event == "exit_ok":
+                    pid = entry.get("pid")
+                    ppid = entry.get("ppid")
+                    if ppid == worker_pid and isinstance(pid, int):
+                        traced_child_exits.add((pid, entry.get("t")))
+                    continue
+                if event == "init_failed":
+                    subproc_init_failed = True
+                    continue
+                if event == "child_spawn":
+                    subproc_child_spawn = True
+                    continue
+                if event != "hit" and not (
+                    event is None and ("test" in entry or "scope" in entry)
+                ):
                     continue
                 taps.active = True
                 scope = entry.get("scope")
@@ -1746,15 +1841,24 @@ def main():
     progress_handle = (
         progress_path.open("a", encoding="utf-8") if progress_path is not None else None
     )
+    progress_lock = threading.Lock()
 
     def _emit_progress_event(payload):
         if progress_handle is None:
             return
-        try:
-            progress_handle.write(json.dumps(payload) + "\n")
-            progress_handle.flush()
-        except OSError:
-            pass
+        with progress_lock:
+            if progress_handle.closed:
+                return
+            try:
+                progress_handle.write(json.dumps(payload) + "\n")
+                progress_handle.flush()
+            except OSError:
+                pass
+
+    if progress_handle is not None:
+        taps.on_activate = lambda: _emit_progress_event(
+            {"e": "activated", "mono": orig_monotonic()}
+        )
 
     class Plugin:
         def __init__(self):
@@ -1891,10 +1995,11 @@ def main():
         status = pytest.main(["-q", *request["args"]], plugins=[plugin])
     finally:
         if progress_handle is not None:
-            try:
-                progress_handle.close()
-            except OSError:
-                pass
+            with progress_lock:
+                try:
+                    progress_handle.close()
+                except OSError:
+                    pass
         _ingest_subproc_hits()
         if monitor_cleanup is not None:
             monitor_cleanup()
@@ -1934,6 +2039,15 @@ def main():
         "spawned": spawned,
         "spawned_globally": spawned_globally,
         "spawned_tests": sorted(spawned_tests),
+        "all_subprocesses_traced": (
+            subproc_hits_path is not None
+            and spawn_count > 0
+            and all_spawns_direct_python
+            and len(traced_child_inits) == spawn_count
+            and traced_child_exits == traced_child_inits
+            and not subproc_child_spawn
+            and not subproc_init_failed
+        ),
         "bypassed": bypassed,
         "coverage": coverage,
         "activation_known": (

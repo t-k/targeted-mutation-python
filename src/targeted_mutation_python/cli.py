@@ -39,7 +39,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.7.0"
+        return "0.8.0"
 
 
 class _TmtArgumentParser(argparse.ArgumentParser):
@@ -244,6 +244,11 @@ def analysis_parser():
         help="inject a temporary sitecustomize hook to observe mutation activation inside Python subprocesses",
     )
     parser.add_argument(
+        "--timeout-as-killed",
+        action="store_true",
+        help="treat trials that time out after activating the mutation as killed instead of incomplete",
+    )
+    parser.add_argument(
         "--id",
         dest="only_ids",
         action="append",
@@ -367,6 +372,7 @@ def apply_project_config(
             ),
             "fail_on_empty": ("fail_on_empty", ("--fail-on-empty",)),
             "trace_subprocesses": ("trace_subprocesses", ("--trace-subprocesses",)),
+            "timeout_as_killed": ("timeout_as_killed", ("--timeout-as-killed",)),
             "ignore_likely_equivalent": (
                 "ignore_likely_equivalent",
                 ("--ignore-likely-equivalent",),
@@ -883,6 +889,7 @@ def run_analyze(arguments):
                 check_weakened=not options.no_weakened_tests,
                 verify_witnesses=options.verify_witnesses,
                 trace_subprocesses=options.trace_subprocesses,
+                timeout_as_killed=options.timeout_as_killed,
                 runner=options.runner,
                 quiet=options.quiet,
             ),

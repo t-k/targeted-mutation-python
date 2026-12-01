@@ -93,6 +93,7 @@ class Options:
     check_weakened: bool = True
     verify_witnesses: bool = False
     trace_subprocesses: bool = False
+    timeout_as_killed: bool = False
     runner: str = "spawn"
     quiet: bool = False
 
@@ -514,7 +515,27 @@ def _subset_baseline(baseline: Trial, selected: tuple[str, ...]) -> Trial:
     )
 
 
-def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
+def _covered_in_baseline(edit: Edit | None, baseline: Trial) -> bool | None:
+    if edit is None or not baseline.coverage:
+        return None
+    mod_lines = set(baseline.coverage.get("module_lines", {}).get(edit.path, ()))
+    if any(lineno in mod_lines for lineno in range(edit.line, edit.end_line + 1)):
+        return True
+    file_lines = baseline.coverage.get("lines", {}).get(edit.path, {})
+    return any(
+        bool(file_lines.get(str(lineno)))
+        for lineno in range(edit.line, edit.end_line + 1)
+    )
+
+
+def error_reason(
+    trial: Trial,
+    baseline: Trial,
+    run: str,
+    *,
+    edit: Edit | None = None,
+    trace_subprocesses: bool = False,
+) -> str:
     if trial.transport_error:
         reason = "trial worker transport failed"
     elif trial.code not in (0, 1):
@@ -544,11 +565,27 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
         )
         where = f" in {failing}" if failing else ""
         if baseline.spawned or trial.spawned:
-            reason = (
-                f"pytest failed{where} without activating the mutation in the main process "
-                "(execution inside spawned subprocesses is not observed; "
-                "pass --trace-subprocesses to track Python subprocesses)"
-            )
+            if not trace_subprocesses:
+                reason = (
+                    f"pytest failed{where} without activating the mutation in the failing test "
+                    "in the main process (execution inside spawned subprocesses is not observed; "
+                    "pass --trace-subprocesses to track Python subprocesses)"
+                )
+            elif not trial.activation_known:
+                reason = (
+                    f"pytest failed{where} without verified activation in the failing test "
+                    "(tracer lost or bytecode position unavailable)"
+                )
+            elif trial.spawned and not trial.all_subprocesses_traced:
+                reason = (
+                    f"pytest failed{where} without activating the mutation in the failing test "
+                    "in the main process or traced Python subprocesses (an untraced subprocess was spawned)"
+                )
+            else:
+                reason = (
+                    f"pytest failed{where} without activating the mutation in the failing test "
+                    "(all Python subprocesses were traced)"
+                )
         else:
             reason = (
                 f"pytest failed{where} without activating the mutation in the failing test"
@@ -562,8 +599,28 @@ def error_reason(trial: Trial, baseline: Trial, run: str) -> str:
                 mismatch = f" at #{idx + 1}: expected {exp}, got {got}"
                 break
         reason = f"pytest test execution order differed from baseline{mismatch}"
+    elif not trial.active and not trial.activation_known and (
+        not (baseline.spawned or trial.spawned)
+        or (trace_subprocesses and (not trial.spawned or trial.all_subprocesses_traced))
+    ):
+        reason = "mutation activation could not be verified (tracer lost or bytecode position unavailable)"
     elif not trial.active and (baseline.spawned or trial.spawned):
-        reason = "mutation was not activated in the main process (subprocess was spawned)"
+        if trace_subprocesses:
+            reason = (
+                "mutation was not activated in the main process or any traced Python "
+                "subprocess (an untraced subprocess was spawned)"
+            )
+        elif _covered_in_baseline(edit, baseline) is False:
+            reason = (
+                "mutation was not reached in the main process "
+                "(0 main-process baseline hits, but a subprocess was spawned; "
+                "pass --trace-subprocesses to track Python subprocesses)"
+            )
+        else:
+            reason = (
+                "mutation was not activated in the main process "
+                "(subprocess was spawned; pass --trace-subprocesses to track Python subprocesses)"
+            )
     elif not trial.active and not trial.activation_known:
         reason = "mutation activation could not be verified (tracer lost or bytecode position unavailable)"
     elif not trial.active:
@@ -731,6 +788,7 @@ def load_killed_entries(
     paths: list[Path] | tuple[Path, ...],
     *,
     root: Path | None = None,
+    include_timeout_killed: bool = False,
 ) -> tuple[frozenset[tuple[str | None, str]], tuple[str, ...]]:
     """Return (accepted (path_or_none, id) pairs, advisory warnings)."""
     accepted: set[tuple[str | None, str]] = set()
@@ -792,12 +850,16 @@ def load_killed_entries(
             parsed = None
         if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
             report_items: list[tuple[str, str | None]] = []
+            skipped_timeout_kills = 0
             for item in parsed["results"]:
                 if not isinstance(item, dict):
                     raise ValueError(
                         f"invalid report entry in --skip-killed-from: {path}"
                     )
                 if item.get("status") == "killed":
+                    if item.get("evidence") == "timeout" and not include_timeout_killed:
+                        skipped_timeout_kills += 1
+                        continue
                     fid = item.get("id")
                     if not isinstance(fid, str) or not fid:
                         raise ValueError(
@@ -807,11 +869,17 @@ def load_killed_entries(
                     report_items.append(
                         (fid, rel_path if isinstance(rel_path, str) else None)
                     )
+            if skipped_timeout_kills:
+                warnings.append(
+                    f"ignored {skipped_timeout_kills} timeout-killed entry/entries from {path} "
+                    "(pass --timeout-as-killed to reuse timeout kills)"
+                )
             _accept_report_items(path, report_items, parsed.get("file_digests"))
             continue
         saw_row = False
         jsonl_items: list[tuple[str, str | None]] = []
         jsonl_digests: object = None
+        skipped_jsonl_timeout_kills = 0
         for lineno, line in enumerate(raw.splitlines(), start=1):
             line = line.strip()
             if not line:
@@ -835,6 +903,9 @@ def load_killed_entries(
             if row_type == "summary" and "file_digests" in row:
                 jsonl_digests = row["file_digests"]
             elif row_type == "result" and row.get("status") == "killed":
+                if row.get("evidence") == "timeout" and not include_timeout_killed:
+                    skipped_jsonl_timeout_kills += 1
+                    continue
                 fid = row.get("id")
                 if not isinstance(fid, str) or not fid:
                     raise ValueError(
@@ -846,6 +917,11 @@ def load_killed_entries(
                 )
         if not saw_row:
             raise ValueError(f"invalid report file for --skip-killed-from: {path}")
+        if skipped_jsonl_timeout_kills:
+            warnings.append(
+                f"ignored {skipped_jsonl_timeout_kills} timeout-killed entry/entries from {path} "
+                "(pass --timeout-as-killed to reuse timeout kills)"
+            )
         _accept_report_items(path, jsonl_items, jsonl_digests)
     return frozenset(accepted), tuple(warnings)
 
@@ -935,7 +1011,9 @@ class Campaign:
         warnings: tuple[str, ...] = ()
         if self.options.skip_killed_paths:
             loaded, warnings = load_killed_entries(
-                self.options.skip_killed_paths, root=snapshot_root
+                self.options.skip_killed_paths,
+                root=snapshot_root,
+                include_timeout_killed=self.options.timeout_as_killed,
             )
             entries.update(loaded)
         return frozenset(entries), self.options.skip_killed_ids, warnings
@@ -1060,7 +1138,7 @@ class Campaign:
         empty_reason = None
         if not edits:
             if not self.selection.paths and not self.options.undo_changes:
-                empty_reason = "no source files matched the selected scope"
+                empty_reason = "no Python (.py) source files matched the selected scope"
             elif not sites and not self.options.undo_changes:
                 empty_reason = "no mutation sites in the selected scope"
             elif skipped_killed:
@@ -1134,7 +1212,7 @@ class Campaign:
                 )
                 if not sites and not self.options.undo_changes:
                     report.empty_reason = (
-                        "no source files matched the selected scope"
+                        "no Python (.py) source files matched the selected scope"
                         if not self.selection.paths
                         else "no mutation sites in the selected scope"
                     )
@@ -1916,6 +1994,7 @@ class Campaign:
             and not force_replay
         )
         probe_runs = source_runs = 0
+        storage = None
         if pruned_unreached:
             status, evidence, detail = "unreached", "observed", ""
         elif pruned:
@@ -2038,50 +2117,84 @@ class Campaign:
                     sample = None
                     obs_test = None
                 run = trial_status(trial, expected_baseline)
-            if (
-                run == "passed"
-                and not trial.active
-                and trial.activation_known
-                and not baseline.spawned
-                and not trial.spawned
-            ):
-                status = "unreached"
-            elif run == "failed" and observation == "same":
-                status = "unstable"
-            else:
-                status = classify(route, observation, run, trial.active)
-            evidence = "source-replay" if storage == "physical" else "replayed"
-            if status == "error":
-                detail = error_reason(trial, expected_baseline, run)
-            elif status == "unstable":
-                failure_info = trial.first_activated_failure or trial.first_failure
-                nodeid = (
-                    failure_info.get("nodeid", "")
-                    if isinstance(failure_info, dict)
-                    else ""
-                )
-                if nodeid and not obs_test:
-                    obs_test = nodeid
-                prefix = f"unexpected failure in {nodeid}" if nodeid else "unexpected test failure on observation-equivalent edit"
-                detail = f"{prefix}: {trial.detail}" if trial.detail else prefix
-            elif status in INCOMPLETE:
+            subprocs_clear = (not baseline.spawned and not trial.spawned) or (
+                self.options.trace_subprocesses
+                and storage == "physical"
+                and (not trial.spawned or trial.all_subprocesses_traced)
+            )
+            if run == "timeout" and self.options.timeout_as_killed and trial.active:
+                status = "killed"
+                evidence = "timeout"
                 detail = trial.detail
-            elif status == "killed" and self.options.only_ids and (
-                trial.first_activated_failure or trial.first_failure
-            ):
-                failure_info = trial.first_activated_failure or trial.first_failure
-                nodeid = failure_info.get("nodeid") or ""
-                if nodeid and not obs_test:
-                    obs_test = nodeid
-                msg = (failure_info.get("message") or "").strip()
-                last_line = msg.splitlines()[-1].strip() if msg else ""
-                detail = f"killed by {nodeid}: {last_line}" if nodeid and last_line else (
-                    f"killed by {nodeid}" if nodeid else last_line
-                )
             else:
-                detail = ""
+                if (
+                    run == "passed"
+                    and not trial.active
+                    and trial.activation_known
+                    and subprocs_clear
+                ):
+                    status = "unreached"
+                elif run == "failed" and observation == "same":
+                    status = "unstable"
+                else:
+                    status = classify(route, observation, run, trial.active)
+                evidence = "source-replay" if storage == "physical" else "replayed"
+                if status == "error":
+                    detail = error_reason(
+                        trial,
+                        expected_baseline,
+                        run,
+                        edit=edit,
+                        trace_subprocesses=self.options.trace_subprocesses,
+                    )
+                elif status == "timeout":
+                    if self.options.timeout_as_killed and not trial.active:
+                        note = "mutation was not activated before timeout; not counted as killed"
+                        detail = f"{trial.detail}; {note}" if trial.detail else note
+                    elif not self.options.timeout_as_killed and trial.active:
+                        note = (
+                            "mutation was activated before timeout; "
+                            "pass --timeout-as-killed to count activated timeouts as killed"
+                        )
+                        detail = f"{trial.detail}; {note}" if trial.detail else note
+                    else:
+                        detail = trial.detail
+                elif status == "unstable":
+                    failure_info = trial.first_activated_failure or trial.first_failure
+                    nodeid = (
+                        failure_info.get("nodeid", "")
+                        if isinstance(failure_info, dict)
+                        else ""
+                    )
+                    if nodeid and not obs_test:
+                        obs_test = nodeid
+                    prefix = (
+                        f"unexpected failure in {nodeid}"
+                        if nodeid
+                        else "unexpected test failure on observation-equivalent edit"
+                    )
+                    detail = f"{prefix}: {trial.detail}" if trial.detail else prefix
+                elif status in INCOMPLETE:
+                    detail = trial.detail
+                elif status == "killed" and self.options.only_ids and (
+                    trial.first_activated_failure or trial.first_failure
+                ):
+                    failure_info = trial.first_activated_failure or trial.first_failure
+                    nodeid = failure_info.get("nodeid") or ""
+                    if nodeid and not obs_test:
+                        obs_test = nodeid
+                    msg = (failure_info.get("message") or "").strip()
+                    last_line = msg.splitlines()[-1].strip() if msg else ""
+                    detail = (
+                        f"killed by {nodeid}: {last_line}"
+                        if nodeid and last_line
+                        else (f"killed by {nodeid}" if nodeid else last_line)
+                    )
+                else:
+                    detail = ""
         audited = self.options.audit and (
             storage_needed(pruned, evidence, status)
+            or (evidence == "timeout" and storage == "overlay")
             or (
                 self.options.deterministic
                 and selected is not None
@@ -2110,6 +2223,13 @@ class Campaign:
                 )
             if status == "unreached":
                 if trial_status(physical, baseline) != "passed" or physical.active:
+                    status = "audit-disagreement"
+                    detail = physical.detail or "independent source replay disagreed"
+            elif evidence == "timeout":
+                if not (
+                    (physical.timed_out and physical.active)
+                    or (trial_status(physical, baseline) == "failed" and physical.active)
+                ):
                     status = "audit-disagreement"
                     detail = physical.detail or "independent source replay disagreed"
             else:

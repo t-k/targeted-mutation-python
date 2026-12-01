@@ -298,7 +298,8 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 | `--verify-survivors` | `false` | Replay comparison edits even when `--deterministic` observations predict survival |
 | `--audit` | `false` | Re-run pruned and overlay verdicts against independent physical source edits and report mismatches as `audit-disagreement` |
 | `--verify-witnesses`, `--suggest-assertions` | `false` | Verify synthesized pytest assertions against both the original snapshot and physical source mutants |
-| `--trace-subprocesses` | `false` | Inject a temporary `sitecustomize.py` hook on `PYTHONPATH` during physical replays to observe mutation activation inside Python child subprocesses |
+| `--trace-subprocesses` | `false` | Inject a temporary `sitecustomize.py` hook on `PYTHONPATH` during physical replays to observe mutation activation inside Python child subprocesses (when all spawned direct Python children are traced without untraced grandchildren and none activate the mutation, passing trials classify as `unreached` instead of `error`) |
+| `--timeout-as-killed` | `false` | Treat trials that time out **after** activating the mutation as `killed` (`evidence: "timeout"`, counted in `killed_by_timeout`) instead of `timeout`/`incomplete`; timeouts before mutation activation still report `timeout` (exit `3`) |
 
 #### Output, Baselines, Sharding & Checkpoints
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,6 +139,22 @@ def changed(root: Path, revision: str):
     return result, deletions
 
 
+def _relative_to_root(
+    path: Path, root: Path, raw_entry: str, *, kind: str = "source path"
+) -> str:
+    if path.is_relative_to(root):
+        return path.relative_to(root).as_posix()
+    if path.is_dir():
+        raise ValueError(
+            f"{kind} {raw_entry!r} is outside --root ({root}); did you mean --root {shlex.quote(str(path))}?"
+        )
+    if path.is_file():
+        raise ValueError(
+            f"{kind} {raw_entry!r} is outside --root ({root}); pass --root <project-dir> to analyze another project"
+        )
+    raise ValueError(f"{kind} {raw_entry!r} is outside --root ({root}) and does not exist")
+
+
 def select(
     root: Path,
     entries: list[str],
@@ -156,7 +173,7 @@ def select(
         if not 1 <= first <= last:
             raise ValueError(f"invalid line range: {selector!r}")
         target = (root / name).resolve()
-        rel = target.relative_to(root).as_posix()
+        rel = _relative_to_root(target, root, name, kind="line selector path")
         if not target.is_file():
             raise ValueError(f"no such source file: {name}")
         normalized = (
@@ -179,7 +196,7 @@ def select(
     default = ["src"] if (root / "src").is_dir() else ["."]
     for entry in entries or list(requested) or default:
         path = (root / entry).resolve()
-        path.relative_to(root)
+        _relative_to_root(path, root, entry)
         if path.is_file():
             if path.suffix != ".py":
                 raise ValueError(f"expected a .py file: {entry}")

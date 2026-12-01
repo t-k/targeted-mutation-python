@@ -1,0 +1,7 @@
+Feature: subproc_unreached, timeout_classify, outside_root_path, empty_py_scope
+Mode: default, opt_in, config_or_edge
+Condition: happy, bypass_or_unactivated, error_or_fallback
+
+IF [Feature] = "subproc_unreached" THEN [Mode] IN {"default", "opt_in"};
+IF [Feature] = "outside_root_path" THEN [Mode] IN {"default", "config_or_edge"};
+IF [Feature] = "empty_py_scope" THEN [Mode] = "default" AND [Condition] IN {"happy", "error_or_fallback"};
