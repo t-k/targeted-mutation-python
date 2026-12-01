@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -24,12 +26,14 @@ from .discovery import (
     proposals,
 )
 from .model import (
+    ORDERED,
     ArithCompareObservation,
     BoolOpObservation,
     ConditionObservation,
     Edit,
     Observation,
     Sample,
+    stable_id,
 )
 from .revert import reversions
 from .runner import Runner, Trial, describe_signature_diff, summarize_signature_diff
@@ -75,6 +79,9 @@ class Options:
     excluded_rules: tuple[str, ...] = ()
     only_ids: tuple[str, ...] = ()
     skip_killed_ids: frozenset[str] = frozenset()
+    skip_killed_paths: tuple[Path, ...] = ()
+    sample_prior_killed: int = 0
+    ignore_likely_equivalent: bool = False
     checkpoint: Path | None = None
     checkpoint_reset_on_mismatch: bool = False
     output_files: tuple[Path, ...] = ()
@@ -118,6 +125,7 @@ class Report:
     interrupted: bool = False
     suppressed_killed: int = 0
     skipped_killed: int = 0
+    sampled_prior_killed: int = 0
     ignore_warnings: tuple[str, ...] = ()
     hook_warnings: tuple[str, ...] = ()
     forkserver_warning: str | None = None
@@ -126,6 +134,11 @@ class Report:
     checkpoint_reset: bool = False
     empty_reason: str | None = None
     list_note: str | None = None
+    is_list: bool = False
+    dynamic_edits_possible: bool = False
+    ignore_likely_equivalent: bool = False
+    file_digests: dict[str, str] | None = None
+    prior_warnings: tuple[str, ...] = ()
     exit_code_override: int | None = None
 
     @property
@@ -136,11 +149,17 @@ class Report:
             return 130
         if any(r.status in INCOMPLETE for r in self.results):
             return 3
-        return (
-            2
-            if any(r.status in GAPS and not r.suppression for r in self.results)
-            else 0
-        )
+        for result in self.results:
+            if result.status not in GAPS or result.suppression:
+                continue
+            if (
+                self.ignore_likely_equivalent
+                and result.edit.likely_equivalent is not None
+                and result.status != "weakened-test"
+            ):
+                continue
+            return 2
+        return 0
 
 
 class BaselineError(RuntimeError):
@@ -682,6 +701,155 @@ def _evaluate_observation(
     return "unknown", None, None
 
 
+def sha256_project_file(root: Path, rel_path: str) -> str | None:
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
+        return None
+    resolved_root = root.resolve()
+    try:
+        candidate = (resolved_root / rel_path).resolve()
+    except OSError:
+        return None
+    if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
+        return None
+    try:
+        with candidate.open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def compute_file_digests(root: Path, paths) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for rel_path in sorted(set(paths)):
+        digest = sha256_project_file(root, rel_path)
+        if digest is not None:
+            digests[rel_path] = digest
+    return digests
+
+
+def load_killed_entries(
+    paths: list[Path] | tuple[Path, ...],
+    *,
+    root: Path | None = None,
+) -> tuple[frozenset[tuple[str | None, str]], tuple[str, ...]]:
+    """Return (accepted (path_or_none, id) pairs, advisory warnings)."""
+    accepted: set[tuple[str | None, str]] = set()
+    warnings: list[str] = []
+    digest_cache: dict[str, str | None] = {}
+
+    def _current_digest(rel_path: str) -> str | None:
+        if root is None:
+            return None
+        if rel_path not in digest_cache:
+            digest_cache[rel_path] = sha256_project_file(root, rel_path)
+        return digest_cache[rel_path]
+
+    def _accept_report_items(
+        report_path: Path,
+        items: list[tuple[str, str | None]],
+        prior_digests: object,
+    ) -> None:
+        if not items:
+            return
+        if root is None:
+            for fid, rel_path in items:
+                accepted.add((rel_path, fid))
+            return
+        if not isinstance(prior_digests, dict):
+            warnings.append(
+                f"ignored {len(items)} killed entry/entries from {report_path} "
+                "(missing file_digests; regenerate the prior report to re-enable --skip-killed-from)"
+            )
+            return
+        stale = 0
+        for fid, rel_path in items:
+            if not isinstance(rel_path, str) or not rel_path:
+                stale += 1
+                continue
+            prior_hash = prior_digests.get(rel_path)
+            if not isinstance(prior_hash, str) or not prior_hash:
+                stale += 1
+                continue
+            now_hash = _current_digest(rel_path)
+            if now_hash is not None and now_hash == prior_hash:
+                accepted.add((rel_path, fid))
+            else:
+                stale += 1
+        if stale:
+            warnings.append(
+                f"ignored {stale} stale killed entry/entries from {report_path} "
+                "(source file changed or digest missing)"
+            )
+
+    for path in paths:
+        raw = path.read_text(encoding="utf-8")
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+            report_items: list[tuple[str, str | None]] = []
+            for item in parsed["results"]:
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"invalid report entry in --skip-killed-from: {path}"
+                    )
+                if item.get("status") == "killed":
+                    fid = item.get("id")
+                    if not isinstance(fid, str) or not fid:
+                        raise ValueError(
+                            f"invalid killed ID in --skip-killed-from: {path}"
+                        )
+                    rel_path = item.get("path")
+                    report_items.append(
+                        (fid, rel_path if isinstance(rel_path, str) else None)
+                    )
+            _accept_report_items(path, report_items, parsed.get("file_digests"))
+            continue
+        saw_row = False
+        jsonl_items: list[tuple[str, str | None]] = []
+        jsonl_digests: object = None
+        for lineno, line in enumerate(raw.splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"invalid JSONL report file for --skip-killed-from: {path}:{lineno}"
+                ) from error
+            row_type = row.get("type") if isinstance(row, dict) else None
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row_type, str)
+                or row_type not in {"result", "summary", "error"}
+            ):
+                raise ValueError(
+                    f"invalid JSONL row in --skip-killed-from: {path}:{lineno}"
+                )
+            saw_row = True
+            if row_type == "summary" and "file_digests" in row:
+                jsonl_digests = row["file_digests"]
+            elif row_type == "result" and row.get("status") == "killed":
+                fid = row.get("id")
+                if not isinstance(fid, str) or not fid:
+                    raise ValueError(
+                        f"invalid killed ID in --skip-killed-from: {path}:{lineno}"
+                    )
+                rel_path = row.get("path")
+                jsonl_items.append(
+                    (fid, rel_path if isinstance(rel_path, str) else None)
+                )
+        if not saw_row:
+            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
+        _accept_report_items(path, jsonl_items, jsonl_digests)
+    return frozenset(accepted), tuple(warnings)
+
+
 class Campaign:
     def __init__(
         self, root: Path, selection: Selection, options: Options, progress=None
@@ -758,7 +926,31 @@ class Campaign:
             )
         return tuple(warnings)
 
-    def _edits_with_skipped(self, sites, summaries, root, previous, *, all_edits=None):
+    def _resolve_skip_killed(
+        self, snapshot_root: Path
+    ) -> tuple[frozenset[tuple[str | None, str]], frozenset[str], tuple[str, ...]]:
+        if self.options.audit:
+            return frozenset(), frozenset(), ()
+        entries: set[tuple[str | None, str]] = set()
+        warnings: tuple[str, ...] = ()
+        if self.options.skip_killed_paths:
+            loaded, warnings = load_killed_entries(
+                self.options.skip_killed_paths, root=snapshot_root
+            )
+            entries.update(loaded)
+        return frozenset(entries), self.options.skip_killed_ids, warnings
+
+    def _edits_with_skipped(
+        self,
+        sites,
+        summaries,
+        root,
+        previous,
+        *,
+        all_edits=None,
+        skip_entries: frozenset[tuple[str | None, str]] = frozenset(),
+        skip_ids: frozenset[str] | None = None,
+    ):
         index, count = self.options.shard
         edits = (
             self._unfiltered_edits(sites, summaries, root, previous)
@@ -767,7 +959,12 @@ class Campaign:
         )
         exclude_messages = "string-literal:messages" in self.options.excluded_rules
         only_ids = frozenset(self.options.only_ids)
-        skip_killed = self.options.skip_killed_ids
+        eff_skip_ids = (
+            frozenset()
+            if self.options.audit
+            else (self.options.skip_killed_ids if skip_ids is None else skip_ids)
+        )
+        eff_skip_entries = frozenset() if self.options.audit else skip_entries
         filtered = [
             edit
             for edit in edits
@@ -780,16 +977,54 @@ class Campaign:
             and (not only_ids or edit.id in only_ids)
             and int(edit.id, 16) % count == index
         ]
-        if not skip_killed:
-            return filtered, 0
-        kept = [edit for edit in filtered if edit.id not in skip_killed]
-        return kept, len(filtered) - len(kept)
+        if not eff_skip_ids and not eff_skip_entries:
+            return filtered, 0, frozenset()
+
+        def _is_prior_killed(edit: Edit) -> bool:
+            if edit.id in eff_skip_ids:
+                return True
+            return (edit.path, edit.id) in eff_skip_entries or (
+                None,
+                edit.id,
+            ) in eff_skip_entries
+
+        prior_matches = [edit for edit in filtered if _is_prior_killed(edit)]
+        sampled_ids: frozenset[str] = frozenset()
+        if self.options.sample_prior_killed > 0 and prior_matches:
+            ordered = sorted(
+                prior_matches,
+                key=lambda edit: (stable_id("sample-prior-killed", edit.id), edit.id),
+            )
+            sampled_ids = frozenset(
+                edit.id for edit in ordered[: self.options.sample_prior_killed]
+            )
+        kept = [
+            edit
+            for edit in filtered
+            if not _is_prior_killed(edit) or edit.id in sampled_ids
+        ]
+        return kept, len(prior_matches) - len(sampled_ids), sampled_ids
 
     def _edits(self, sites, summaries, root, previous, *, all_edits=None):
-        kept, _ = self._edits_with_skipped(
+        kept, _, _ = self._edits_with_skipped(
             sites, summaries, root, previous, all_edits=all_edits
         )
         return kept
+
+    def _dynamic_edits_possible(self, sites) -> bool:
+        if self.options.profile == "conventional":
+            return False
+        if (
+            "comparison-threshold" in self.options.excluded_rules
+            and "comparison-margin" in self.options.excluded_rules
+        ):
+            return False
+        return any(
+            site.probe
+            and isinstance(site.node, ast.Compare)
+            and any(COMPARE[type(op)] in ORDERED for op in site.node.ops)
+            for site in sites
+        )
 
     def _previous(self, include_tests):
         if not self.options.since or not (self.options.undo_changes or include_tests):
@@ -798,6 +1033,7 @@ class Campaign:
         return previous_files(self.root, self.options.since, sources, include_tests)
 
     def list(self):
+        skip_entries, skip_ids, prior_warnings = self._resolve_skip_killed(self.root)
         sites = self._sites(self.root)
         previous = self._previous(include_tests=self.options.check_weakened)
         list_note = None
@@ -812,8 +1048,14 @@ class Campaign:
             )
         all_edits = self._unfiltered_edits(sites, {}, self.root, previous)
         ignore_warnings = self._ignore_warnings(self.root, sites, all_edits)
-        edits, skipped_killed = self._edits_with_skipped(
-            sites, {}, self.root, previous, all_edits=all_edits
+        edits, skipped_killed, sampled_ids = self._edits_with_skipped(
+            sites,
+            {},
+            self.root,
+            previous,
+            all_edits=all_edits,
+            skip_entries=skip_entries,
+            skip_ids=skip_ids,
         )
         empty_reason = None
         if not edits:
@@ -837,9 +1079,17 @@ class Campaign:
             ],
             sites=len(sites),
             skipped_killed=skipped_killed,
+            sampled_prior_killed=len(sampled_ids),
             ignore_warnings=ignore_warnings,
             empty_reason=empty_reason,
             list_note=list_note,
+            is_list=True,
+            dynamic_edits_possible=self._dynamic_edits_possible(sites),
+            ignore_likely_equivalent=self.options.ignore_likely_equivalent,
+            file_digests=compute_file_digests(
+                self.root, (edit.path for edit in edits)
+            ),
+            prior_warnings=prior_warnings,
         )
 
     def run(self) -> Report:
@@ -859,6 +1109,9 @@ class Campaign:
                     self.options.copy_include,
                 )
                 workspace.prepare()
+                skip_entries, skip_ids, prior_warnings = self._resolve_skip_killed(
+                    workspace.seed
+                )
                 previous = self._previous(include_tests=self.options.check_weakened)
                 tests_changed = self.options.check_weakened and any(
                     test_file(name) for name in previous
@@ -876,6 +1129,8 @@ class Campaign:
                 report = Report(
                     sites=len(changed_sites) if changed_sites else len(sites),
                     auto_excluded=tuple(workspace.auto_excluded),
+                    ignore_likely_equivalent=self.options.ignore_likely_equivalent,
+                    prior_warnings=prior_warnings,
                 )
                 if not sites and not self.options.undo_changes:
                     report.empty_reason = (
@@ -1097,10 +1352,20 @@ class Campaign:
                 report.ignore_warnings = self._ignore_warnings(
                     workspace.seed, sites, all_edits
                 )
-                mutants, skipped_killed = self._edits_with_skipped(
-                    sites, probe.observations, workspace.seed, previous, all_edits=all_edits
+                mutants, skipped_killed, sampled_prior_ids = self._edits_with_skipped(
+                    sites,
+                    probe.observations,
+                    workspace.seed,
+                    previous,
+                    all_edits=all_edits,
+                    skip_entries=skip_entries,
+                    skip_ids=skip_ids,
                 )
                 report.skipped_killed = skipped_killed
+                report.sampled_prior_killed = len(sampled_prior_ids)
+                report.file_digests = compute_file_digests(
+                    workspace.seed, (edit.path for edit in mutants)
+                )
                 if not mutants:
                     if skipped_killed:
                         report.empty_reason = (
@@ -1133,6 +1398,7 @@ class Campaign:
                             "baseline_timeout",
                             "checkpoint",
                             "checkpoint_reset_on_mismatch",
+                            "ignore_likely_equivalent",
                             "jobs",
                             "kill_grace",
                             "only_ids",
@@ -1140,6 +1406,7 @@ class Campaign:
                             "quiet",
                             "baseline_log",
                             "skip_killed_ids",
+                            "skip_killed_paths",
                         }
                     }
                     configuration["baseline"] = (
@@ -1148,6 +1415,7 @@ class Campaign:
                         baseline.bypassed,
                     )
                     configuration["observations"] = probe.observation_digest
+                    configuration["sampled_prior_ids"] = sorted(sampled_prior_ids)
                     journal = Checkpoint(
                         checkpoint_path,
                         identity(workspace.seed, configuration, mutants),
@@ -1159,7 +1427,9 @@ class Campaign:
                     if checkpoint and checkpoint.reset:
                         report.checkpoint_reset = True
                     if self.options.runner == "forkserver" and any(
-                        not checkpoint or edit.id not in checkpoint.records
+                        not checkpoint
+                        or edit.id not in checkpoint.records
+                        or edit.id in sampled_prior_ids
                         for edit in mutants
                     ):
                         report.forkserver_warning = runner.enable_forkserver(
@@ -1174,6 +1444,7 @@ class Campaign:
                         checkpoint,
                         probe.extra_observations,
                         probe.chain_hits,
+                        bypass_checkpoint_ids=sampled_prior_ids,
                     )
                 if tests_changed and not report.interrupted:
                     self._weakened(
@@ -1222,6 +1493,8 @@ class Campaign:
         checkpoint,
         extra_observations=None,
         chain_hits=None,
+        *,
+        bypass_checkpoint_ids: frozenset[str] = frozenset(),
     ):
         pool = ThreadPoolExecutor(max_workers=self.options.jobs)
         pool_closed = False
@@ -1243,7 +1516,11 @@ class Campaign:
             report.source_runs += source_runs
             report.avoided += pruned and outcome.status == "input-gap"
             report.audit_runs += audited
-            if checkpoint and outcome.status not in INCOMPLETE:
+            if (
+                checkpoint
+                and outcome.status not in INCOMPLETE
+                and outcome.edit.id not in bypass_checkpoint_ids
+            ):
                 checkpoint.store(
                     outcome.edit.id,
                     {
@@ -1259,7 +1536,11 @@ class Campaign:
         try:
             for index, edit in enumerate(mutants):
                 obs = observations.get(edit.site_id)
-                cached = checkpoint.records.get(edit.id) if checkpoint else None
+                cached = (
+                    checkpoint.records.get(edit.id)
+                    if checkpoint and edit.id not in bypass_checkpoint_ids
+                    else None
+                )
                 if cached is not None:
                     if cached.get("status") not in GAPS | {"killed", "unreached"}:
                         raise ValueError(f"invalid checkpoint verdict for {edit.id}")
@@ -1292,6 +1573,7 @@ class Campaign:
                             observations,
                             extra_observations,
                             chain_hits,
+                            force_replay=edit.id in bypass_checkpoint_ids,
                         )
                     ] = index
             total = len(mutants)
@@ -1538,6 +1820,8 @@ class Campaign:
         observations: dict[str, Observation] | None = None,
         extra_observations: dict[str, object] | None = None,
         chain_hits: dict[str, tuple[int, bool]] | None = None,
+        *,
+        force_replay: bool = False,
     ):
         if getattr(runner, "cancelled", False):
             return (
@@ -1622,12 +1906,14 @@ class Campaign:
             (unreached_probe or unreached_by_coverage)
             and self.options.deterministic
             and not self.options.verify_survivors
+            and not force_replay
         )
         pruned = (
             self.options.profile != "conventional"
             and observation == "same"
             and self.options.deterministic
             and not self.options.verify_survivors
+            and not force_replay
         )
         probe_runs = source_runs = 0
         if pruned_unreached:

@@ -170,7 +170,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 - **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
 - **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
 - **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (supporting natural diff aliases such as `arithmetic-operator:-`, `augassign-operator:-=`, `boolean-operator:or`, `unary-operator:+` / `remove-not`, `call-substitution:math.floor` / `floor`, and `comparison-operator:is not None` / `!= None`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (when auto-formatters such as `ruff format` or `black` move trailing comments across wrapped lines, prefer a standalone comment line immediately above the target expression). In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules (with `did you mean` suggestions), unmatched directives (with `available on line N:` candidate selectors), redundant ignores pointing only to excluded rules (`Redundant tmt:ignore[...] already excluded`), and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
-- **Likely-equivalent annotations:** Near-equivalent boundary patterns (such as zero-difference `if a <= b: return 0; return a - b`, zero-clamp `0 if x <= 0 else x`, and `math.floor`/`math.ceil` on non-constant `* 0.5` / `/ 2` expressions) are never silently auto-excluded; instead, surviving gaps carry a `likely_equivalent` note (with counterexample when applicable) and a copy-pasteable `# tmt:ignore[rule@col:form]` hint.
+- **Likely-equivalent annotations:** Near-equivalent boundary patterns (such as zero-difference `if a <= b: return 0; return a - b`, zero-clamp `0 if x <= 0 else x`, and `math.floor`/`math.ceil` on non-constant `* 0.5` / `/ 2` expressions) are never silently auto-excluded; instead, surviving gaps carry a `likely_equivalent` note (with counterexample when applicable), a distinct `likely_equivalent` tally in text/Markdown/JSON summaries, and a copy-pasteable `# tmt:ignore[rule@col:form]` hint. By default they still exit `2`; pass `--ignore-likely-equivalent` to exclude them from the exit-code gate only (never ignores `weakened-test`).
 - **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
 
 ---
@@ -230,8 +230,10 @@ tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
 tmtpy analyze --deterministic --baseline .tmt-baseline.json
 
 # Two-stage unit -> E2E workflow: skip mutations already killed by fast unit tests
+# (Note: skipping unit-killed mutations checks whether at least one layer catches each bug;
+# add --sample-prior-killed N to independently re-verify N unit-killed mutations in E2E)
 tmtpy analyze --test tests/unit --format json --output unit-report.json
-tmtpy analyze --test tests/e2e --skip-killed-from unit-report.json --checkpoint .tmt-e2e.jsonl
+tmtpy analyze --test tests/e2e --skip-killed-from unit-report.json --sample-prior-killed 5 --checkpoint .tmt-e2e.jsonl
 
 # 4-way CI sharding with per-shard crash-recoverable checkpoint journals
 tmtpy analyze --full --shard 0/4 --checkpoint .tmt-shard-0.jsonl --format jsonl
@@ -243,11 +245,13 @@ tmtpy analyze --deterministic --audit
 # Experimental Linux pytest forkserver (preloads pytest in a guarded broker per worker lane)
 tmtpy analyze --deterministic --runner forkserver -j 4
 
-# Markdown summary report and pytest TODO test skeleton generation
+# Markdown summary report (or compact collapsible PR summary) and pytest TODO test skeleton generation
 tmtpy analyze --format markdown --emit-todos tests/test_tmt_todos.py
+tmtpy analyze --markdown-summary
 
-# Inspect a single mutation ID (full ID or unique prefix) from a JSON/JSONL report or piped stdin
+# Inspect a single mutation by full ID, unique prefix, or path:line[:col] from a JSON/JSONL report or piped stdin
 tmtpy explain a1b2c3d4 --from report.json
+tmtpy explain src/shipping.py:2:12 --from report.json
 tmtpy analyze --format json | tmtpy explain a1b2c3d4
 ```
 
@@ -300,13 +304,16 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, `sarif`, or `markdown` |
+| `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, `sarif`, or `markdown` (text and Markdown include the full stable mutation ID for `tmtpy explain`) |
+| `--markdown-summary` | `false` | Render compact PR-friendly Markdown using collapsible `<details>` sections for files and findings (implies `--format markdown`; conflicts with other explicit `--format` values) |
 | `--emit-todos <FILE>` | — | Atomically create a new pytest `@pytest.mark.skip(reason="TODO: ...")` skeleton file for unreported surviving gaps (refuses to overwrite existing files or symlinks; skips creating the file when there are 0 gaps) |
 | `--output <FILE>` | `stdout` | Write the rendered report atomically to `<FILE>` |
 | `--baseline-log <FILE>` | — | Atomically write the full baseline pytest log to `<FILE>` (useful when many tests fail and stderr output is truncated) |
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
 | `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` (accepts both legacy string IDs and structured entries with optional `"reason"`) |
-| `--skip-killed-from <FILE>` | — | Skip mutation IDs already marked `killed` in a prior `--format json` or `--format jsonl` report (repeatable; useful for running slower E2E suites only on mutations that survived or were unreached in unit tests; records `counts.skipped_killed`; when all candidates are skipped, the run exits before opening `--checkpoint`) |
+| `--skip-killed-from <FILE>` | — | Skip mutation IDs already marked `killed` in a prior `--format json` or `--format jsonl` report whose `file_digests` match the current snapshot (repeatable; stale or legacy reports without `file_digests` are safely re-evaluated with a stderr warning; bypassed by `--audit`) |
+| `--sample-prior-killed <N>` | `0` | Deterministically select up to `<N>` mutations skipped by `--skip-killed-from` and force live re-execution (bypassing prior skip, checkpoint reuse, and `--deterministic` pruning) |
+| `--ignore-likely-equivalent` | `false` | Do not fail with exit code `2` solely for gaps annotated as `likely_equivalent` (gate only; findings remain reported and `weakened-test` is never ignored) |
 | `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3`. Preserves existing non-empty baselines when 0 candidates are evaluated and merges out-of-scope entries during partial runs unless `--replace-baseline` is passed |
 | `--replace-baseline` | `false` | Replace the entire `--write-baseline` file instead of preserving out-of-scope entries or guarding empty runs |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |

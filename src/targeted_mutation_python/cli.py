@@ -12,6 +12,7 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 import json
 import math
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -20,7 +21,14 @@ from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from .campaign import GAPS, BaselineError, Campaign, Options, Report
+from .campaign import (
+    GAPS,
+    BaselineError,
+    Campaign,
+    Options,
+    Report,
+    load_killed_entries,
+)
 from .discovery import KNOWN_RULE_FILTERS
 from .forkserver import supported as forkserver_supported
 from .report import clean, render, render_explain, render_todo_tests
@@ -31,7 +39,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.6.0"
+        return "0.7.0"
 
 
 class _TmtArgumentParser(argparse.ArgumentParser):
@@ -177,6 +185,11 @@ def analysis_parser():
         choices=["text", "json", "jsonl", "sarif", "markdown"],
         default="text",
     )
+    parser.add_argument(
+        "--markdown-summary",
+        action="store_true",
+        help="render compact PR-friendly Markdown using collapsible <details> sections",
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--emit-todos",
@@ -199,6 +212,18 @@ def analysis_parser():
         type=Path,
         metavar="FILE",
         help="skip mutation IDs already killed in a prior JSON or JSONL report (repeatable)",
+    )
+    parser.add_argument(
+        "--sample-prior-killed",
+        type=int,
+        default=0,
+        metavar="N",
+        help="deterministically re-run up to N mutations skipped by --skip-killed-from",
+    )
+    parser.add_argument(
+        "--ignore-likely-equivalent",
+        action="store_true",
+        help="do not fail with exit code 2 solely for gaps annotated as likely-equivalent (never ignores weakened-test)",
     )
     parser.add_argument(
         "--write-baseline", type=Path, help="write finding IDs to a versioned JSON file"
@@ -342,6 +367,11 @@ def apply_project_config(
             ),
             "fail_on_empty": ("fail_on_empty", ("--fail-on-empty",)),
             "trace_subprocesses": ("trace_subprocesses", ("--trace-subprocesses",)),
+            "ignore_likely_equivalent": (
+                "ignore_likely_equivalent",
+                ("--ignore-likely-equivalent",),
+            ),
+            "markdown_summary": ("markdown_summary", ("--markdown-summary",)),
         }
         for key, (attr, flags) in bool_map.items():
             if key in table and not cli_has(*flags):
@@ -380,6 +410,13 @@ def apply_project_config(
             if type(val) is not int:
                 raise ValueError(f"{section_name}.jobs must be an integer")
             options.jobs = val
+        if "sample_prior_killed" in table and not cli_has("--sample-prior-killed"):
+            val = table["sample_prior_killed"]
+            if type(val) is not int:
+                raise ValueError(
+                    f"{section_name}.sample_prior_killed must be an integer"
+                )
+            options.sample_prior_killed = val
         if "timeout" in table and not cli_has("--timeout"):
             val = table["timeout"]
             if type(val) not in (int, float):
@@ -448,6 +485,7 @@ def apply_project_config(
                 "after_abnormal_exit",
                 "after_failed_trial",
                 "skip_killed_from",
+                "sample_prior_killed",
                 "format",
                 "baseline",
                 "baseline_log",
@@ -638,62 +676,11 @@ def baseline_ids(path):
     return set(load_baseline(path))
 
 
-def load_killed_ids(paths: list[Path]) -> frozenset[str]:
-    killed: set[str] = set()
-    for path in paths:
-        raw = path.read_text(encoding="utf-8")
-        stripped = raw.strip()
-        if not stripped:
-            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
-            for item in parsed["results"]:
-                if not isinstance(item, dict):
-                    raise ValueError(
-                        f"invalid report entry in --skip-killed-from: {path}"
-                    )
-                if item.get("status") == "killed":
-                    fid = item.get("id")
-                    if not isinstance(fid, str) or not fid:
-                        raise ValueError(
-                            f"invalid killed ID in --skip-killed-from: {path}"
-                        )
-                    killed.add(fid)
-            continue
-        saw_row = False
-        for lineno, line in enumerate(raw.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise ValueError(
-                    f"invalid JSONL report file for --skip-killed-from: {path}:{lineno}"
-                ) from error
-            row_type = row.get("type") if isinstance(row, dict) else None
-            if (
-                not isinstance(row, dict)
-                or not isinstance(row_type, str)
-                or row_type not in {"result", "summary", "error"}
-            ):
-                raise ValueError(
-                    f"invalid JSONL row in --skip-killed-from: {path}:{lineno}"
-                )
-            saw_row = True
-            if row_type == "result" and row.get("status") == "killed":
-                fid = row.get("id")
-                if not isinstance(fid, str) or not fid:
-                    raise ValueError(
-                        f"invalid killed ID in --skip-killed-from: {path}:{lineno}"
-                    )
-                killed.add(fid)
-        if not saw_row:
-            raise ValueError(f"invalid report file for --skip-killed-from: {path}")
-    return frozenset(killed)
+def load_killed_ids(
+    paths: list[Path], *, root: Path | None = None
+) -> frozenset[str]:
+    entries, _ = load_killed_entries(paths, root=root)
+    return frozenset(fid for _, fid in entries)
 
 
 def run_analyze(arguments):
@@ -724,6 +711,15 @@ def run_analyze(arguments):
         and (not math.isfinite(options.timeout) or options.timeout <= 0)
     ):
         parser.error("--jobs and --timeout must be positive")
+    if options.sample_prior_killed < 0:
+        parser.error("--sample-prior-killed must be non-negative")
+    if options.markdown_summary:
+        if _cli_has_flag(arguments, "--format") and options.format != "markdown":
+            parser.error("--markdown-summary can only be used with --format markdown")
+        if options.format == "text":
+            options.format = "markdown"
+        elif options.format != "markdown":
+            parser.error("--markdown-summary can only be used with --format markdown")
     if options.baseline_timeout is not None and (
         not math.isfinite(options.baseline_timeout) or options.baseline_timeout <= 0
     ):
@@ -773,7 +769,11 @@ def run_analyze(arguments):
         if options.write_baseline
         else ()
     )
-    skip_killed_paths = tuple(path.resolve() for path in options.skip_killed_from)
+    skip_killed_paths = (
+        ()
+        if options.audit
+        else tuple(path.resolve() for path in options.skip_killed_from)
+    )
     paths = (
         tuple(
             path.resolve()
@@ -837,10 +837,8 @@ def run_analyze(arguments):
             root, options.paths, options.lines, options.since, tuple(options.exclude)
         )
         previous = load_baseline(options.baseline) if options.baseline else {}
-        skip_killed_ids = (
-            load_killed_ids(options.skip_killed_from)
-            if options.skip_killed_from
-            else frozenset()
+        effective_skip_killed_paths = (
+            () if options.audit else skip_killed_paths
         )
 
         def _emit_progress(done, total, killed, gaps, incomplete):
@@ -869,7 +867,9 @@ def run_analyze(arguments):
                 shard=(index, count),
                 excluded_rules=tuple(options.exclude_rule),
                 only_ids=tuple(options.only_ids),
-                skip_killed_ids=skip_killed_ids,
+                skip_killed_paths=effective_skip_killed_paths,
+                sample_prior_killed=options.sample_prior_killed,
+                ignore_likely_equivalent=options.ignore_likely_equivalent,
                 checkpoint=options.checkpoint.resolve() if options.checkpoint else None,
                 checkpoint_reset_on_mismatch=options.checkpoint_reset_on_mismatch,
                 output_files=paths,
@@ -935,6 +935,12 @@ def run_analyze(arguments):
         )
     if report.ignore_warnings and not options.quiet:
         for warning in report.ignore_warnings:
+            print(
+                f"targeted-mutation-python: warning: {clean(warning)}",
+                file=sys.stderr,
+            )
+    if report.prior_warnings and not options.quiet:
+        for warning in report.prior_warnings:
             print(
                 f"targeted-mutation-python: warning: {clean(warning)}",
                 file=sys.stderr,
@@ -1105,6 +1111,7 @@ def run_analyze(arguments):
             root,
             options.show_unreached,
             show_selected=bool(options.only_ids),
+            markdown_summary=options.markdown_summary,
         ),
         options.output,
     )
@@ -1147,7 +1154,7 @@ def explain_parser():
     )
     parser.add_argument(
         "id",
-        help="mutation ID (full ID or unique prefix) to explain",
+        help="mutation ID (full ID or unique prefix) or location (path:line[:col]) to explain",
     )
     parser.add_argument(
         "--from",
@@ -1202,10 +1209,27 @@ def load_report_results(raw: str, source_label: str) -> list[dict]:
     return entries
 
 
+def _normalize_location_path(value: str) -> str:
+    normalized = value.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _format_explain_candidate(entry: dict) -> str:
+    fid = str(entry.get("id", ""))[:16]
+    rule = str(entry.get("rule", "?"))
+    path = str(entry.get("path", "?"))
+    line = entry.get("line", "?")
+    col = entry.get("column", "?")
+    status = str(entry.get("status", "?"))
+    return f"{fid} ({rule} @ {path}:{line}:{col}, {status})"
+
+
 def resolve_explain_entry(entries: list[dict], query: str) -> dict:
     needle = query.strip()
     if not needle:
-        raise ValueError("mutation ID must be non-empty")
+        raise ValueError("mutation ID or location must be non-empty")
     exact = [entry for entry in entries if entry.get("id") == needle]
     if len(exact) == 1:
         return exact[0]
@@ -1219,12 +1243,40 @@ def resolve_explain_entry(entries: list[dict], query: str) -> dict:
     if len(prefix) == 1:
         return prefix[0]
     if len(prefix) > 1:
-        sample = ", ".join(str(e["id"])[:16] for e in prefix[:5])
+        sample = ", ".join(_format_explain_candidate(e) for e in prefix[:5])
         suffix = f", +{len(prefix) - 5} more" if len(prefix) > 5 else ""
         raise ValueError(
             f"ambiguous mutation ID prefix {needle!r}; matched {len(prefix)} entries ({sample}{suffix})"
         )
-    raise ValueError(f"no mutation matched ID {needle!r}")
+    loc_match = re.fullmatch(r"(.+):(\d+):(\d+)", needle)
+    if loc_match is not None:
+        raw_path, line_str, col_str = loc_match.groups()
+    else:
+        loc_match = re.fullmatch(r"(.+):(\d+)", needle)
+        raw_path, line_str, col_str = (
+            (*loc_match.groups(), None) if loc_match is not None else (None, None, None)
+        )
+    if raw_path is not None and line_str is not None:
+        target_path = _normalize_location_path(raw_path)
+        target_line = int(line_str)
+        target_col = int(col_str) if col_str is not None else None
+        located = [
+            entry
+            for entry in entries
+            if isinstance(entry.get("path"), str)
+            and _normalize_location_path(entry["path"]) == target_path
+            and entry.get("line") == target_line
+            and (target_col is None or entry.get("column") == target_col)
+        ]
+        if len(located) == 1:
+            return located[0]
+        if len(located) > 1:
+            sample = ", ".join(_format_explain_candidate(e) for e in located[:5])
+            suffix = f", +{len(located) - 5} more" if len(located) > 5 else ""
+            raise ValueError(
+                f"ambiguous location {needle!r}; matched {len(located)} entries ({sample}{suffix})"
+            )
+    raise ValueError(f"no mutation matched ID or location {needle!r}")
 
 
 def run_explain(arguments: list[str]) -> int:

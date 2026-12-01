@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
 from collections import Counter
+from pathlib import Path
 from urllib.parse import quote_from_bytes
 
 from .campaign import GAPS, INCOMPLETE
@@ -48,6 +50,10 @@ def counts(report):
     killed = statuses["killed"]
     survivors = [r for r in report.results if r.status in GAPS]
     suppressed = sum(bool(result.suppression) for result in survivors)
+    likely_equivalent = sum(
+        bool(result.edit.likely_equivalent) and not result.suppression
+        for result in survivors
+    )
     result = {
         "sites": report.sites,
         "tests": report.tests,
@@ -70,12 +76,16 @@ def counts(report):
         "forced_kills": report.forced_kills,
     }
 
+    if likely_equivalent:
+        result["likely_equivalent"] = likely_equivalent
     if report.forkserver_runs:
         result["forkserver_runs"] = report.forkserver_runs
     if report.suppressed_killed:
         result["suppressed_killed"] = report.suppressed_killed
     if report.skipped_killed:
         result["skipped_killed"] = report.skipped_killed
+    if report.sampled_prior_killed:
+        result["sampled_prior_killed"] = report.sampled_prior_killed
     return result
 
 
@@ -124,22 +134,67 @@ def record(result):
     return result_json
 
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _sarif_uri(path: str) -> str:
+    if not path or "\x00" in path or "\\" in path or path.startswith("/"):
+        raise ValueError(f"invalid relative SARIF path: {path!r}")
+    if _WIN_DRIVE_RE.match(path):
+        raise ValueError(f"invalid relative SARIF path: {path!r}")
+    segments = path.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise ValueError(f"invalid relative SARIF path: {path!r}")
+    return "/".join(
+        quote_from_bytes(seg.encode("utf-8", errors="surrogateescape"), safe="")
+        for seg in segments
+    )
+
+
+def _file_digests(report, root: Path | None) -> dict[str, str]:
+    precomputed = getattr(report, "file_digests", None)
+    if precomputed is not None:
+        return dict(precomputed)
+    if root is None:
+        return {}
+    resolved_root = Path(root).resolve()
+    digests: dict[str, str] = {}
+    for rel_path in sorted({result.edit.path for result in report.results}):
+        if not rel_path or "\x00" in rel_path or "\\" in rel_path or rel_path.startswith("/"):
+            continue
+        candidate = (resolved_root / rel_path).resolve()
+        if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
+            continue
+        try:
+            with candidate.open("rb") as handle:
+                digests[rel_path] = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError:
+            continue
+    return digests
+
+
 def sarif(report, root):
     rules = {}
     entries = []
     files = {}
+    resolved_root = Path(root).resolve()
     for result in report.results:
         if result.status not in GAPS | INCOMPLETE:
             continue
         if result.suppression and result.status not in INCOMPLETE:
             continue
         edit = result.edit
+        uri = _sarif_uri(edit.path)
         rules.setdefault(edit.rule, {"id": edit.rule, "name": edit.rule})
         if edit.path not in files:
-            try:
-                files[edit.path] = load_source(root / edit.path, root).lines
-            except (OSError, SyntaxError, UnicodeError):
+            candidate = (resolved_root / edit.path).resolve()
+            if not candidate.is_relative_to(resolved_root):
                 files[edit.path] = []
+            else:
+                try:
+                    files[edit.path] = load_source(candidate, resolved_root).lines
+                except (OSError, SyntaxError, UnicodeError):
+                    files[edit.path] = []
         lines = files[edit.path]
 
         def utf16(line, col, lines=lines):
@@ -157,9 +212,7 @@ def sarif(report, root):
         }
         location = {
             "artifactLocation": {
-                "uri": quote_from_bytes(
-                    edit.path.encode("utf-8", errors="surrogateescape"), safe="/"
-                ),
+                "uri": uri,
                 "uriBaseId": "%SRCROOT%",
             },
             "region": region,
@@ -223,7 +276,9 @@ def _md_table_code(value: str) -> str:
     return _md_code(value).replace("|", "\\|")
 
 
-def _render_markdown(report, *, show_unreached=False, show_selected=False) -> str:
+def _render_markdown(
+    report, *, show_unreached=False, show_selected=False, compact=False
+) -> str:
     summary = counts(report)
     lines = ["# Targeted Mutation Report", ""]
     if report.interrupted:
@@ -242,7 +297,17 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
                 "",
             ]
         )
-    is_list = bool(report.results) and all(r.status == "listed" for r in report.results)
+    is_list = bool(getattr(report, "is_list", False)) or (
+        bool(report.results) and all(r.status == "listed" for r in report.results)
+    )
+    if is_list and report.dynamic_edits_possible:
+        lines.extend(
+            [
+                "> [!NOTE]",
+                "> Listed counts reflect static seed edits only; dynamic threshold/margin edits may be added at runtime.",
+                "",
+            ]
+        )
     lines.extend(
         [
             "## Summary",
@@ -260,14 +325,29 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
             f"| Replays avoided | {summary['avoided']} |",
         ]
     )
+    if summary.get("likely_equivalent"):
+        lines.append(f"| Likely equivalent | {summary['likely_equivalent']} |")
+    if summary.get("resumed"):
+        lines.append(f"| Resumed (checkpoint) | {summary['resumed']} |")
     if summary.get("skipped_killed"):
         lines.append(f"| Skipped (prior report) | {summary['skipped_killed']} |")
+    if summary.get("sampled_prior_killed"):
+        lines.append(f"| Sampled (prior killed) | {summary['sampled_prior_killed']} |")
 
     by_path: dict[str, Counter] = {}
     for result in report.results:
         by_path.setdefault(result.edit.path, Counter())[result.status] += 1
     if by_path:
-        lines.extend(["", "## Files", ""])
+        if compact:
+            lines.extend(
+                [
+                    "",
+                    f"<details><summary>Files ({len(by_path)})</summary>",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(["", "## Files", ""])
         if is_list:
             lines.extend(["| File | Listed |", "| --- | ---: |"])
             for path, ctr in by_path.items():
@@ -286,6 +366,8 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
                     f"| {_md_table_code(path)} | {ctr['killed']} | {survived} "
                     f"| {ctr['unreached']} | {incomplete} |"
                 )
+        if compact:
+            lines.extend(["", "</details>"])
 
     unloaded = _unloaded_files(report)
     if unloaded and not is_list:
@@ -312,7 +394,16 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
     ]
     if visible:
         heading = "Listed Mutations" if is_list else "Findings"
-        lines.extend(["", f"## {heading} ({len(visible)})", ""])
+        if compact:
+            lines.extend(
+                [
+                    "",
+                    f"<details><summary>{heading} ({len(visible)})</summary>",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(["", f"## {heading} ({len(visible)})", ""])
         for result in visible:
             edit = result.edit
             label = clean(result.status.upper().replace("-", " "))
@@ -323,7 +414,7 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
             )
             lines.append(
                 f"- **{label}** {_md_code(f'{edit.path}:{edit.line}:{edit.column}')} "
-                f"({_md_code(edit.rule)}, {_md_code(edit.id[:12])})"
+                f"({_md_code(edit.rule)}, {_md_code(edit.id)})"
             )
             lines.append(
                 f"  - {_md_code(edit.expression)} → {_md_code(replacement_text)} [{clean(result.evidence)}]"
@@ -363,6 +454,8 @@ def _render_markdown(report, *, show_unreached=False, show_selected=False) -> st
                 lines.append(f"  - suppress: {_md_code(str(eq['ignore_hint']))}")
             if result.detail:
                 lines.append(f"  - detail: {clean(result.detail)}")
+        if compact:
+            lines.extend(["", "</details>"])
     return "\n".join(lines)
 
 
@@ -489,7 +582,18 @@ def render_todo_tests(report) -> tuple[str, int]:
     return "\n".join(lines), len(gaps)
 
 
-def render(report, format, root, show_unreached=False, show_selected=False):
+def render(
+    report,
+    format,
+    root,
+    show_unreached=False,
+    show_selected=False,
+    *,
+    markdown_summary=False,
+):
+    is_list = bool(getattr(report, "is_list", False)) or (
+        bool(report.results) and all(r.status == "listed" for r in report.results)
+    )
     if format == "json":
         payload = {
             "schema": 1,
@@ -497,6 +601,9 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             "counts": counts(report),
             "results": [record(result) for result in report.results],
         }
+        digests = _file_digests(report, root)
+        if digests:
+            payload["file_digests"] = digests
         if report.interrupted:
             payload["incomplete"] = True
             payload["interrupted"] = True
@@ -504,6 +611,8 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             payload["snapshot_excluded"] = list(report.auto_excluded)
         if report.empty_reason:
             payload["empty_reason"] = report.empty_reason
+        if is_list and report.dynamic_edits_possible:
+            payload["dynamic_edits_possible"] = True
         return json.dumps(payload, indent=2)
     if format == "jsonl":
         lines = [
@@ -516,11 +625,16 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             "exit_code": report.exit_code,
             "counts": counts(report),
         }
+        digests = _file_digests(report, root)
+        if digests:
+            summary_row["file_digests"] = digests
         if report.interrupted:
             summary_row["incomplete"] = True
             summary_row["interrupted"] = True
         if report.empty_reason:
             summary_row["empty_reason"] = report.empty_reason
+        if is_list and report.dynamic_edits_possible:
+            summary_row["dynamic_edits_possible"] = True
         lines.append(summary_row)
         return "\n".join(json.dumps(row) for row in lines)
     if format == "sarif":
@@ -530,6 +644,7 @@ def render(report, format, root, show_unreached=False, show_selected=False):
             report,
             show_unreached=show_unreached,
             show_selected=show_selected,
+            compact=markdown_summary,
         )
     lines = []
     unloaded = _unloaded_files(report) if (not show_unreached and not show_selected) else {}
@@ -554,7 +669,7 @@ def render(report, format, root, show_unreached=False, show_selected=False):
         )
         lines.extend(
             [
-                f"{label} {clean(edit.path)}:{edit.line}:{edit.column}",
+                f"{label} {clean(edit.path)}:{edit.line}:{edit.column} [{clean(edit.id)}]",
                 f"  {clean(edit.expression)} → {replacement_text} [{result.evidence}]",
             ]
         )
@@ -591,12 +706,27 @@ def render(report, format, root, show_unreached=False, show_selected=False):
     if report.empty_reason:
         lines.append(f"skipped: {clean(report.empty_reason)}")
     summary = counts(report)
+    survived_text = (
+        f"{summary['survived']} survived ({summary['likely_equivalent']} likely-equivalent)"
+        if summary.get("likely_equivalent")
+        else f"{summary['survived']} survived"
+    )
     summary_line = (
         f"{report.sites} sites, {report.tests} tests, {summary['killed']} killed, "
-        f"{summary['survived']} survived, {report.avoided} replays avoided, "
+        f"{survived_text}, {report.avoided} replays avoided, "
         f"{summary['incomplete']} incomplete"
     )
+    if summary.get("resumed"):
+        summary_line += f", {summary['resumed']} resumed from checkpoint"
     if summary.get("skipped_killed"):
         summary_line += f", {summary['skipped_killed']} skipped (prior report)"
+    if summary.get("sampled_prior_killed"):
+        summary_line += (
+            f", {summary['sampled_prior_killed']} sampled from prior killed"
+        )
+    if is_list and report.dynamic_edits_possible:
+        summary_line += (
+            " (static seed edits; dynamic threshold/margin edits may be added at runtime)"
+        )
     lines.append(summary_line)
     return "\n".join(lines)

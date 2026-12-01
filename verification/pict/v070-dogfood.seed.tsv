@@ -1,0 +1,16 @@
+Feature	InputShape	Outcome
+sarif_uri	normal	ok
+sarif_uri	edge_stale_or_invalid	error_or_rejected
+explain_loc	normal	ok
+explain_loc	edge_stale_or_invalid	error_or_rejected
+prior_digest	normal	ok
+prior_digest	edge_stale_or_invalid	filtered_or_annotated
+prior_digest	edge_bypass_or_override	filtered_or_annotated
+sample_prior	normal	filtered_or_annotated
+sample_prior	edge_stale_or_invalid	error_or_rejected
+ignore_likely_eq	normal	filtered_or_annotated
+ignore_likely_eq	edge_bypass_or_override	ok
+checkpoint_summary	normal	filtered_or_annotated
+list_shard	normal	filtered_or_annotated
+markdown_summary	normal	ok
+markdown_summary	edge_stale_or_invalid	error_or_rejected

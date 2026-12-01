@@ -1,0 +1,11 @@
+Feature: sarif_uri, explain_loc, prior_digest, sample_prior, ignore_likely_eq, checkpoint_summary, list_shard, markdown_summary
+InputShape: normal, edge_stale_or_invalid, edge_bypass_or_override
+Outcome: ok, filtered_or_annotated, error_or_rejected
+
+IF [Feature] = "sarif_uri" THEN [Outcome] IN {"ok", "error_or_rejected"};
+IF [Feature] = "explain_loc" THEN [Outcome] IN {"ok", "error_or_rejected"};
+IF [Feature] = "prior_digest" THEN [Outcome] IN {"ok", "filtered_or_annotated"};
+IF [Feature] = "ignore_likely_eq" THEN [Outcome] IN {"ok", "filtered_or_annotated"};
+IF [Feature] = "checkpoint_summary" THEN [Outcome] IN {"ok", "filtered_or_annotated"};
+IF [Feature] = "list_shard" THEN [Outcome] IN {"ok", "filtered_or_annotated"};
+IF [Feature] = "markdown_summary" THEN [Outcome] IN {"ok", "error_or_rejected"};
