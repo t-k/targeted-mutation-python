@@ -150,6 +150,21 @@ BINARY = {
     ast.RShift: (ast.LShift,),
     ast.MatMult: (ast.Mult,),
 }
+BINARY_SYMBOLS = {
+    ast.Add: "+",
+    ast.Sub: "-",
+    ast.Mult: "*",
+    ast.Div: "/",
+    ast.FloorDiv: "//",
+    ast.Mod: "%",
+    ast.Pow: "**",
+    ast.BitAnd: "&",
+    ast.BitOr: "|",
+    ast.BitXor: "^",
+    ast.LShift: "<<",
+    ast.RShift: ">>",
+    ast.MatMult: "@",
+}
 SUPPRESSION = re.compile(
     r"^#\s*(?:(tmt:ignore)(?:\[([^\]]*)\])?|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
 )
@@ -271,6 +286,7 @@ class IgnoreRuleSpec:
         *,
         new_op: str | None = None,
         dropped_term: str | None = None,
+        aliases: tuple[str, ...] = (),
     ) -> bool:
         if self.rule != rule:
             return False
@@ -284,10 +300,13 @@ class IgnoreRuleSpec:
                 else replacement
             )
             candidates = {replacement, stripped, replacement.strip()}
-            if new_op:
+            if new_op and rule == "comparison-operator":
                 candidates.add(new_op)
             if dropped_term:
                 candidates.add(dropped_term)
+            for alias in aliases:
+                if alias:
+                    candidates.add(alias)
             if target not in candidates:
                 return False
         return True
@@ -331,6 +350,8 @@ class Site:
     ignore_rules: tuple[tuple[tuple[str, ...] | None, str], ...] = ()
     ignore_directives: tuple[IgnoreDirective, ...] = ()
     message_literal: bool = False
+    boundary_equiv_reason: str | None = None
+    is_math_rounding_call: bool = False
 
     @property
     def expression(self) -> str:
@@ -350,6 +371,7 @@ class Site:
         new_op: str | None = None,
         dropped_term: str | None = None,
         term_lines: tuple[int, int] | None = None,
+        aliases: tuple[str, ...] = (),
     ) -> IgnoreDirective | None:
         if self.ignore_directives:
             for directive in reversed(self.ignore_directives):
@@ -370,6 +392,7 @@ class Site:
                         self.column,
                         new_op=new_op,
                         dropped_term=dropped_term,
+                        aliases=aliases,
                     )
                     for spec in directive.specs
                 ):
@@ -385,6 +408,7 @@ class Site:
         new_op: str | None = None,
         dropped_term: str | None = None,
         term_lines: tuple[int, int] | None = None,
+        aliases: tuple[str, ...] = (),
     ) -> str | None:
         if self.ignore_directives:
             matched = self.match_ignore_directive(
@@ -393,6 +417,7 @@ class Site:
                 new_op=new_op,
                 dropped_term=dropped_term,
                 term_lines=term_lines,
+                aliases=aliases,
             )
             return matched.reason if matched is not None else None
         return self.ignore_for(rule)
@@ -405,6 +430,8 @@ class Site:
         dropped_term: str | None = None,
         term_lines: tuple[int, int] | None = None,
         op_hint: str | None = None,
+        aliases: tuple[str, ...] = (),
+        ignore_form: str | None = None,
         **fields,
     ) -> Edit:
         fields.setdefault("is_expression", self.is_expression)
@@ -413,6 +440,16 @@ class Site:
             payload = fields.get("obs_payload")
             if isinstance(payload, tuple) and len(payload) >= 3:
                 new_op = payload[2]
+        eff_form = ignore_form or new_op or dropped_term
+        if eff_form is None:
+            stripped = (
+                replacement[1:-1]
+                if replacement.startswith("(") and replacement.endswith(")")
+                else replacement
+            ).strip()
+            if stripped and len(stripped) <= 32 and "\n" not in stripped and "," not in stripped and "]" not in stripped:
+                eff_form = stripped
+        eff_aliases = tuple(a for a in (eff_form, *aliases) if a)
         return Edit(
             stable_id(self.id, rule, replacement),
             self.source.path,
@@ -431,9 +468,22 @@ class Site:
                 new_op=new_op,
                 dropped_term=dropped_term,
                 term_lines=term_lines,
+                aliases=eff_aliases,
             ),
+            ignore_form=eff_form,
+            ignore_aliases=eff_aliases,
             **fields,
         )
+
+
+def format_ignore_hint(edit: Edit, reason: str = "equivalent") -> str:
+    """Return a copy-pasteable `# tmt:ignore[...]` directive targeting a single edit."""
+    form = edit.ignore_form
+    if form and "\n" not in form and "," not in form and "]" not in form:
+        spec = f"{edit.rule}@{edit.column}:{form}"
+    else:
+        spec = f"{edit.rule}@{edit.column}"
+    return f"# tmt:ignore[{spec}] {reason}"
 
 
 def _is_log_receiver(node: ast.AST, log_aliases: frozenset[str]) -> bool:
@@ -662,21 +712,27 @@ def match_directive_for_lines(
     return None
 
 
-def collect_ignore_warnings(
+def _aliases_for_edit(edit: Edit) -> tuple[str, ...]:
+    if edit.ignore_aliases:
+        return edit.ignore_aliases
+    aliases: list[str] = []
+    if edit.ignore_form:
+        aliases.append(edit.ignore_form)
+    if edit.rule == "augassign-operator" and edit.ignore_form and edit.ignore_form.endswith("="):
+        aliases.append(edit.ignore_form[:-1])
+    if edit.rule == "call-substitution" and edit.ignore_form and "." in edit.ignore_form:
+        aliases.append(edit.ignore_form.rsplit(".", 1)[-1])
+    return tuple(dict.fromkeys(aliases))
+
+
+def _match_edit_directives(
     source: Source,
+    by_line: dict[int, list[IgnoreDirective]],
     sites: list[Site],
+    sites_by_id: dict[str, Site],
     edits: list[Edit],
-    *,
-    include_line=None,
-) -> list[str]:
-    """Return advisory warnings for unknown rules, invalid syntax, or unused tmt:ignore directives."""
-    by_line, directives = suppressions_detailed(source)
-    if not directives:
-        return []
-    warnings: list[str] = []
-    # Match each directive against generated edits in this file.
-    sites_by_id = {site.id: site for site in sites}
-    matched_directives: set[tuple[int, int, str | None]] = set()
+) -> set[tuple[int, int, str | None]]:
+    matched: set[tuple[int, int, str | None]] = set()
     for edit in edits:
         if edit.path != source.path or not edit.ignore:
             continue
@@ -690,11 +746,10 @@ def collect_ignore_warnings(
                 edit.column,
             )
             if directive is not None:
-                matched_directives.add(
+                matched.add(
                     (directive.source_line, directive.target_line, directive.raw_rules)
                 )
             continue
-        # Find matching site(s) covering this edit span.
         site = sites_by_id.get(edit.site_id) if edit.site_id else None
         candidate_sites = (
             [site]
@@ -705,6 +760,7 @@ def collect_ignore_warnings(
                 if s.start == edit.start and s.end == edit.end
             ]
         )
+        aliases = _aliases_for_edit(edit)
         for s in candidate_sites:
             if edit.rule == "boolean-operand" and isinstance(s.node, ast.BoolOp):
                 for idx, term in enumerate(s.node.values):
@@ -720,9 +776,10 @@ def collect_ignore_warnings(
                             edit.replacement,
                             dropped_term=safe_unparse(term),
                             term_lines=(term.lineno, term.end_lineno),
+                            aliases=aliases,
                         )
                         if directive is not None:
-                            matched_directives.add(
+                            matched.add(
                                 (
                                     directive.source_line,
                                     directive.target_line,
@@ -747,11 +804,57 @@ def collect_ignore_warnings(
                 edit.rule,
                 edit.replacement,
                 new_op=op_hint,
+                aliases=aliases,
             )
             if directive is not None:
-                matched_directives.add(
+                matched.add(
                     (directive.source_line, directive.target_line, directive.raw_rules)
                 )
+    return matched
+
+
+def _available_selectors_for_line(edits: list[Edit], target_line: int, limit: int = 5) -> list[str]:
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for edit in edits:
+        if not (edit.line <= target_line <= edit.end_line):
+            continue
+        form = edit.ignore_form
+        if form and "\n" not in form and "," not in form and "]" not in form:
+            sel = f"{edit.rule}@{edit.column}:{form}"
+        else:
+            sel = f"{edit.rule}@{edit.column}"
+        if sel not in seen:
+            seen.add(sel)
+            selectors.append(sel)
+            if len(selectors) >= limit:
+                break
+    return selectors
+
+
+def collect_ignore_warnings(
+    source: Source,
+    sites: list[Site],
+    edits: list[Edit],
+    *,
+    include_line=None,
+    excluded_edits: list[Edit] | None = None,
+) -> list[str]:
+    """Return advisory warnings for unknown rules, invalid syntax, or unused tmt:ignore directives."""
+    by_line, directives = suppressions_detailed(source)
+    if not directives:
+        return []
+    warnings: list[str] = []
+    sites_by_id = {site.id: site for site in sites}
+    matched_directives = _match_edit_directives(
+        source, by_line, sites, sites_by_id, edits
+    )
+    excluded_matched = (
+        _match_edit_directives(source, by_line, sites, sites_by_id, excluded_edits)
+        if excluded_edits
+        else set()
+    )
+    file_edits = [edit for edit in edits if edit.path == source.path]
     for directive in directives:
         if include_line is not None and not include_line(
             directive.source_line, directive.target_line
@@ -773,13 +876,29 @@ def collect_ignore_warnings(
             continue
         key = (directive.source_line, directive.target_line, directive.raw_rules)
         if key not in matched_directives:
+            if key in excluded_matched:
+                label = (
+                    f"tmt:ignore[{directive.raw_rules}]"
+                    if directive.raw_rules is not None
+                    else "tmt:ignore"
+                )
+                warnings.append(
+                    f"{source.path}:{directive.source_line}: Redundant {label} already excluded (safe to remove)"
+                )
+                continue
+            avail = _available_selectors_for_line(file_edits, directive.target_line)
+            avail_suffix = (
+                f"; available on line {directive.target_line}: {', '.join(avail)}"
+                if avail
+                else ""
+            )
             if directive.raw_rules is not None:
                 warnings.append(
-                    f"{source.path}:{directive.source_line}: tmt:ignore[{directive.raw_rules}] matched no mutations"
+                    f"{source.path}:{directive.source_line}: tmt:ignore[{directive.raw_rules}] matched no mutations{avail_suffix}"
                 )
             else:
                 warnings.append(
-                    f"{source.path}:{directive.source_line}: tmt:ignore matched no mutations"
+                    f"{source.path}:{directive.source_line}: tmt:ignore matched no mutations{avail_suffix}"
                 )
     return warnings
 
@@ -840,9 +959,177 @@ def is_pure_condition_ast(node: ast.AST) -> bool:
     return False
 
 
+def _is_zero_literal(node: ast.AST | None) -> bool:
+    return node is not None and numeric_literal(node) == 0
+
+
+def _is_pure_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return node.value is None or type(node.value) in (bool, int, float, str, bytes)
+    if isinstance(node, ast.Name):
+        return isinstance(node.ctx, ast.Load)
+    if isinstance(node, ast.UnaryOp):
+        return numeric_literal(node) is not None
+    return False
+
+
+def _same_pure_expr(a: ast.AST, b: ast.AST) -> bool:
+    return _is_pure_expr(a) and _is_pure_expr(b) and safe_ast_dump(a) == safe_ast_dump(b)
+
+
+def _zero_diff_or_clamp_reason(
+    test: ast.AST, zero_expr: ast.AST | None, other_expr: ast.AST | None
+) -> str | None:
+    if (
+        not isinstance(test, ast.Compare)
+        or len(test.ops) != 1
+        or COMPARE[type(test.ops[0])] not in ORDERED
+        or not _is_zero_literal(zero_expr)
+        or other_expr is None
+    ):
+        return None
+    left = test.left
+    right = test.comparators[0]
+    if isinstance(other_expr, ast.BinOp) and isinstance(other_expr.op, ast.Sub):
+        if (
+            _same_pure_expr(other_expr.left, left)
+            and _same_pure_expr(other_expr.right, right)
+        ) or (
+            _same_pure_expr(other_expr.left, right)
+            and _same_pure_expr(other_expr.right, left)
+        ):
+            return "zero-difference boundary: both branches evaluate to 0 at equality (for finite numbers)"
+    if _is_zero_literal(right) and _same_pure_expr(other_expr, left):
+        return "zero-clamp boundary: both branches evaluate to 0 at equality (ignoring -0.0/type differences)"
+    if _is_zero_literal(left) and _same_pure_expr(other_expr, right):
+        return "zero-clamp boundary: both branches evaluate to 0 at equality (ignoring -0.0/type differences)"
+    return None
+
+
+def _collect_boundary_equiv_nodes(tree: ast.AST) -> dict[int, str]:
+    reasons: dict[int, str] = {}
+
+    def scan_body(stmts: list[ast.stmt]) -> None:
+        for idx, stmt in enumerate(stmts):
+            if (
+                isinstance(stmt, ast.If)
+                and not stmt.orelse
+                and len(stmt.body) == 1
+                and isinstance(stmt.body[0], ast.Return)
+                and idx + 1 < len(stmts)
+            ):
+                nxt = stmts[idx + 1]
+                other_expr: ast.AST | None = None
+                if isinstance(nxt, ast.Return):
+                    other_expr = nxt.value
+                elif (
+                    isinstance(nxt, ast.Assign)
+                    and len(nxt.targets) == 1
+                    and isinstance(nxt.targets[0], ast.Name)
+                    and idx + 2 < len(stmts)
+                    and isinstance(stmts[idx + 2], ast.Return)
+                    and isinstance(stmts[idx + 2].value, ast.Name)
+                    and stmts[idx + 2].value.id == nxt.targets[0].id
+                ):
+                    other_expr = nxt.value
+                reason = _zero_diff_or_clamp_reason(
+                    stmt.test, stmt.body[0].value, other_expr
+                )
+                if reason is not None:
+                    reasons[id(stmt.test)] = reason
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.IfExp):
+            reason = _zero_diff_or_clamp_reason(node.test, node.body, node.orelse)
+            if reason is None:
+                reason = _zero_diff_or_clamp_reason(node.test, node.orelse, node.body)
+            if reason is not None:
+                reasons[id(node.test)] = reason
+        for attr in ("body", "orelse", "finalbody"):
+            block = getattr(node, attr, None)
+            if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
+                scan_body(block)
+    return reasons
+
+
+def _collect_math_imports(tree: ast.AST) -> tuple[frozenset[str], frozenset[str]]:
+    math_modules: set[str] = set()
+    math_rounding_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "math":
+                    math_modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "math":
+            for alias in node.names:
+                if alias.name in {"floor", "ceil"}:
+                    math_rounding_names.add(alias.asname or alias.name)
+    return frozenset(math_modules), frozenset(math_rounding_names)
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return _is_constant_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_constant_expr(node.left) and _is_constant_expr(node.right)
+    return False
+
+
+def _is_math_rounding_call(
+    node: ast.AST,
+    math_modules: frozenset[str],
+    math_rounding_names: frozenset[str],
+    shadowed: frozenset[str] = frozenset(),
+) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Name):
+        return node.func.id in math_rounding_names and node.func.id not in shadowed
+    if isinstance(node.func, ast.Attribute):
+        return (
+            node.func.attr in {"floor", "ceil"}
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in math_modules
+            and node.func.value.id not in shadowed
+        )
+    return False
+
+
+def _is_half_step_arg(node: ast.AST) -> bool:
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mult):
+            if numeric_literal(node.left) == 0.5 and not _is_constant_expr(node.right):
+                return True
+            if numeric_literal(node.right) == 0.5 and not _is_constant_expr(node.left):
+                return True
+        if isinstance(node.op, ast.Div):
+            if numeric_literal(node.right) == 2 and not _is_constant_expr(node.left):
+                return True
+    return False
+
+
+def _local_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    names: set[str] = set()
+    args = fn.args
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        names.add(arg.arg)
+    if args.vararg:
+        names.add(args.vararg.arg)
+    if args.kwarg:
+        names.add(args.kwarg.arg)
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+    return frozenset(names)
+
+
 def discover(source: Source, profile: str) -> list[Site]:
     tree = ast.parse(source.text, filename=source.path)
     log_aliases, warning_aliases, warn_names = _collect_message_imports(tree)
+    math_modules, math_rounding_names = _collect_math_imports(tree)
+    boundary_equiv_nodes = _collect_boundary_equiv_nodes(tree)
     ignored_directives, _ = suppressions_detailed(source)
     sites = []
     occurrences: Counter = Counter()
@@ -963,9 +1250,12 @@ def discover(source: Source, profile: str) -> list[Site]:
         bool_context: bool = False,
         message_context: bool = False,
         dict_key_message: bool = False,
+        shadowed: frozenset[str] = frozenset(),
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                shadowed = shadowed | _local_bound_names(node)
         if isinstance(node, (ast.JoinedStr, ast.FormattedValue, ast.pattern)):
             return
         probe = (
@@ -1121,6 +1411,10 @@ def discover(source: Source, profile: str) -> list[Site]:
                     ignore_rules=site_ignores,
                     ignore_directives=site_directives,
                     message_literal=is_msg_literal,
+                    boundary_equiv_reason=boundary_equiv_nodes.get(id(node)),
+                    is_math_rounding_call=_is_math_rounding_call(
+                        node, math_modules, math_rounding_names, shadowed
+                    ),
                 )
             )
         for name, value in ast.iter_fields(node):
@@ -1228,11 +1522,11 @@ def discover(source: Source, profile: str) -> list[Site]:
             else:
                 child_msg = False
             if isinstance(value, ast.AST):
-                visit(value, scope, node, child_bool, child_msg)
+                visit(value, scope, node, child_bool, child_msg, shadowed=shadowed)
             elif isinstance(value, list):
                 for child in value:
                     if isinstance(child, ast.AST):
-                        visit(child, scope, node, child_bool, child_msg)
+                        visit(child, scope, node, child_bool, child_msg, shadowed=shadowed)
 
     visit(tree, ())
     return sites
@@ -1281,6 +1575,8 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
             alternatives = [BOUNDARY[op], FLIP[op]] if op in ORDERED else [FLIP[op]]
             if site.full and op in ORDERED:
                 alternatives += sorted(ORDERED - {op, *alternatives})
+            cmp_right = node.comparators[index]
+            rhs_is_none = isinstance(cmp_right, ast.Constant) and cmp_right.value is None
             for other in alternatives:
                 if site.probe:
                     fields = {"site_id": site.id, "old_op": op, "new_op": other}
@@ -1292,14 +1588,39 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
                     }
                 else:
                     fields = {}
-                edits.append(
-                    site.edit(
-                        "comparison-operator",
-                        comparison_text(node, index, other),
-                        op_hint=other,
-                        **fields,
-                    )
+                cmp_aliases: tuple[str, ...] = ()
+                if rhs_is_none and other in {"==", "!=", "is", "is not"}:
+                    label = f"{other} None"
+                    cmp_aliases = (label, label.replace(" ", ""))
+                replacement_text = comparison_text(node, index, other)
+                form = (
+                    replacement_text[1:-1]
+                    if len(node.ops) > 1
+                    else other
                 )
+                edit = site.edit(
+                    "comparison-operator",
+                    replacement_text,
+                    op_hint=other,
+                    ignore_form=form,
+                    aliases=cmp_aliases,
+                    **fields,
+                )
+                if (
+                    site.boundary_equiv_reason is not None
+                    and op in BOUNDARY
+                    and other == BOUNDARY[op]
+                ):
+                    edit = replace(
+                        edit,
+                        likely_equivalent={
+                            "reason": site.boundary_equiv_reason,
+                            "ignore_hint": format_ignore_hint(
+                                edit, "equivalent boundary"
+                            ),
+                        },
+                    )
+                edits.append(edit)
         if site.probe and observation is not None and op in ORDERED:
             edits.extend(targeted_proposals(site, op, observation))
     if site.full:
@@ -1350,6 +1671,9 @@ def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Ed
             site.edit(
                 "comparison-margin" if constant is None else "comparison-threshold",
                 replacement,
+                ignore_form=replacement[1:-1]
+                if replacement.startswith("(") and replacement.endswith(")")
+                else replacement,
                 site_id=site.id,
                 old_op=op,
                 new_op=op,
@@ -1398,19 +1722,31 @@ def source_proposals(site: Site) -> list[Edit]:
 
     if isinstance(node, ast.AugAssign):
         for op in BINARY.get(type(node.op), ()):
+            sym = BINARY_SYMBOLS.get(op, "")
+            aug_sym = f"{sym}=" if sym else None
             amended = ast.AugAssign(target=node.target, op=op(), value=node.value)
             edits.append(
                 site.edit(
                     "augassign-operator",
                     safe_unparse(amended),
                     is_expression=False,
+                    ignore_form=aug_sym,
+                    aliases=(sym,) if sym else (),
                 )
             )
     if site.deletable_stmt:
-        edits.append(site.edit("statement-delete", "pass", is_expression=False))
+        edits.append(
+            site.edit(
+                "statement-delete",
+                "pass",
+                is_expression=False,
+                ignore_form="pass",
+            )
+        )
     if isinstance(node, ast.BinOp):
         arith_ctx = site.compare_arith_ctx
         for op in BINARY.get(type(node.op), ()):
+            sym = BINARY_SYMBOLS.get(op)
             fields = (
                 {
                     "obs_site_id": f"{site.id}:arith",
@@ -1423,6 +1759,7 @@ def source_proposals(site: Site) -> list[Edit]:
             add(
                 "arithmetic-operator",
                 ast.BinOp(left=node.left, op=op(), right=node.right),
+                ignore_form=sym,
                 **fields,
             )
         if isinstance(node.op, (ast.Div, ast.FloorDiv)) and isinstance(
@@ -1454,7 +1791,12 @@ def source_proposals(site: Site) -> list[Edit]:
             if site.bool_probe
             else {}
         )
-        add("boolean-operator", ast.BoolOp(op=swap, values=node.values), **swap_fields)
+        add(
+            "boolean-operator",
+            ast.BoolOp(op=swap, values=node.values),
+            ignore_form="or" if is_and else "and",
+            **swap_fields,
+        )
         for index in range(len(node.values)):
             dropped = node.values[index]
             terms = node.values[:index] + node.values[index + 1 :]
@@ -1494,9 +1836,16 @@ def source_proposals(site: Site) -> list[Edit]:
                 and arith_ctx[0] == "unaryop"
                 else {}
             )
-            add("unary-operator", node.operand, **fields)
+            op_alias = "not" if isinstance(node.op, ast.Not) else "~"
+            add(
+                "unary-operator",
+                node.operand,
+                aliases=(op_alias, f"remove-{op_alias}"),
+                **fields,
+            )
         else:
             op = ast.USub() if isinstance(node.op, ast.UAdd) else ast.UAdd()
+            op_sym = "-" if isinstance(op, ast.USub) else "+"
             fields = {}
             if lit_ctx is not None and lit_ctx[0] == "single-unary-lit":
                 _, parent_id, cmp_op, shift_left, orig_val, _neg = lit_ctx
@@ -1518,7 +1867,12 @@ def source_proposals(site: Site) -> list[Edit]:
                     "obs_kind": "arith-compare",
                     "obs_payload": (type(op).__name__,),
                 }
-            add("unary-operator", ast.UnaryOp(op=op, operand=node.operand), **fields)
+            add(
+                "unary-operator",
+                ast.UnaryOp(op=op, operand=node.operand),
+                ignore_form=op_sym,
+                **fields,
+            )
     elif isinstance(node, ast.Constant):
         value = node.value
         if type(value) is int:
@@ -1571,18 +1925,44 @@ def source_proposals(site: Site) -> list[Edit]:
             "rindex": "index",
         }
         func = copy.copy(node.func)
+        swapped_call_name: str | None = None
+        swapped_short_name: str | None = None
         if isinstance(func, ast.Name) and func.id in swaps:
-            func.id = swaps[func.id]
-            add(
-                "call-substitution",
-                ast.Call(func=func, args=node.args, keywords=node.keywords),
+            swapped_short_name = swaps[func.id]
+            func.id = swapped_short_name
+            swapped_call_name = swapped_short_name
+        elif isinstance(func, ast.Attribute) and func.attr in swaps:
+            swapped_short_name = swaps[func.attr]
+            func.attr = swapped_short_name
+            swapped_call_name = safe_unparse(func)
+        if swapped_call_name is not None:
+            replacement_node = ast.Call(
+                func=func, args=node.args, keywords=node.keywords
             )
-        if isinstance(func, ast.Attribute) and func.attr in swaps:
-            func.attr = swaps[func.attr]
-            add(
-                "call-substitution",
-                ast.Call(func=func, args=node.args, keywords=node.keywords),
-            )
+            if safe_ast_dump(replacement_node) != safe_ast_dump(node):
+                call_edit = site.edit(
+                    "call-substitution",
+                    f"({safe_unparse(replacement_node)})",
+                    ignore_form=swapped_call_name,
+                    aliases=(swapped_short_name,) if swapped_short_name else (),
+                )
+                if (
+                    site.is_math_rounding_call
+                    and swapped_short_name in {"floor", "ceil"}
+                    and len(node.args) == 1
+                    and _is_half_step_arg(node.args[0])
+                ):
+                    call_edit = replace(
+                        call_edit,
+                        likely_equivalent={
+                            "reason": "math.floor/ceil on half-step expression is equivalent only on even integer inputs",
+                            "counterexample": "e.g. odd integer input such as 3 (3 * 0.5 = 1.5)",
+                            "ignore_hint": format_ignore_hint(
+                                call_edit, "equivalent on even inputs"
+                            ),
+                        },
+                    )
+                edits.append(call_edit)
     if site.condition:
         for value in (True, False):
             fields = (

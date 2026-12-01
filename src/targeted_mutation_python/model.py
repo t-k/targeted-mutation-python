@@ -673,6 +673,10 @@ class Edit:
     obs_site_id: str | None = None
     obs_kind: str | None = None
     obs_payload: tuple = ()
+    ignore_form: str | None = None
+    ignore_aliases: tuple[str, ...] = ()
+    likely_equivalent: dict | None = None
+    added_only: bool = False
 
     def apply(self, text: str) -> str:
         if text[self.start : self.end] != self.expression:

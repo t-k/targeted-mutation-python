@@ -1,0 +1,10 @@
+Feature: ignore_alias, likely_equiv, markdown_report, explain_cmd, emit_todos, weakened_fast
+InputShape: normal, edge_empty, edge_conflict, multi_site
+Outcome: ok, warning_or_note, error_or_skip
+
+IF [Feature] = "ignore_alias" THEN [Outcome] IN {"ok", "warning_or_note"};
+IF [Feature] = "likely_equiv" THEN [Outcome] IN {"ok", "warning_or_note"};
+IF [Feature] = "markdown_report" THEN [Outcome] IN {"ok", "warning_or_note"};
+IF [Feature] = "explain_cmd" THEN [Outcome] IN {"ok", "error_or_skip"};
+IF [Feature] = "emit_todos" THEN [Outcome] IN {"ok", "error_or_skip"};
+IF [Feature] = "weakened_fast" THEN [Outcome] IN {"ok", "warning_or_note"};

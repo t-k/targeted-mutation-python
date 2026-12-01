@@ -1,0 +1,14 @@
+Feature	InputShape	Outcome
+ignore_alias	normal	ok
+ignore_alias	edge_conflict	warning_or_note
+likely_equiv	normal	warning_or_note
+likely_equiv	edge_conflict	ok
+markdown_report	normal	ok
+markdown_report	edge_empty	warning_or_note
+explain_cmd	normal	ok
+explain_cmd	edge_conflict	error_or_skip
+emit_todos	normal	ok
+emit_todos	edge_empty	error_or_skip
+emit_todos	edge_conflict	error_or_skip
+weakened_fast	normal	ok
+weakened_fast	multi_site	warning_or_note

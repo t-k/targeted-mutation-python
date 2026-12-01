@@ -169,7 +169,8 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 - **Terminal safety (`text`):** Strips 7-bit/8-bit ANSI escape sequences, C0/C1 control characters, Unicode BiDi overrides, and embedded newlines from untrusted project strings on `stdout` and `stderr`, while leaving string fields unstripped in `json`, `jsonl`, and `sarif`.
 - **Versioned JSON & JSONL (`schema: 1`):** `threshold_interval` bounds and `distinguishing_input` are serialized as base-10/decimal strings (or `null` when unbounded) so arbitrary-precision Python integers beyond 64 bits never lose precision. `operands` preserves exact type tags (`int` hex, `bytes` hex, `float`, `str`).
 - **SARIF 2.1.0 (`sarif`):** Emits unsuppressed gaps (`warning`) and unsuppressed incomplete verdicts (`error`) with `%SRCROOT%`-relative URIs, UTF-16 `startColumn`/`endColumn` offsets, `invocations[].executionSuccessful`, and `partialFingerprints["targetedMutationId/v1"]`.
-- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (e.g., `# tmt:ignore[condition-constant:True]`, `# tmt:ignore[comparison-operator:>=]`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (when auto-formatters such as `ruff format` or `black` move trailing comments across wrapped lines, prefer a standalone comment line immediately above the target expression). In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules, unmatched directives, and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Inline suppressions (`# tmt:ignore` / `# pragma: no mutate`):** Add `# tmt:ignore [reason]`, rule-scoped `# tmt:ignore[rule1, rule2] [reason]`, mutation-scoped `# tmt:ignore[rule:mutation] [reason]` (supporting natural diff aliases such as `arithmetic-operator:-`, `augassign-operator:-=`, `boolean-operator:or`, `unary-operator:+` / `remove-not`, `call-substitution:math.floor` / `floor`, and `comparison-operator:is not None` / `!= None`), column-scoped `# tmt:ignore[rule@col] [reason]`, or Mutmut-compatible `# pragma: no mutate` on a line intersecting a candidate's AST span or on standalone comment line(s) immediately above its first line (when auto-formatters such as `ruff format` or `black` move trailing comments across wrapped lines, prefer a standalone comment line immediately above the target expression). In multi-line `and`/`or` expressions, placing `# tmt:ignore[boolean-operand]` on a specific operand's line after the first line suppresses only dropping that operand without hiding killable sibling operands. Unknown rules (with `did you mean` suggestions), unmatched directives (with `available on line N:` candidate selectors), redundant ignores pointing only to excluded rules (`Redundant tmt:ignore[...] already excluded`), and inline ignores that also match `killed` mutations emit advisory warnings on `stderr` (and record `counts.suppressed_killed`). Suppressed gaps record `"suppression"` (`"<reason>"`, `"pragma: no mutate"`, `"inline directive"`, `"baseline"`, or `"baseline: <reason>"`), increment `survivor_breakdown.suppressed`, and do not trigger exit code `2`.
+- **Likely-equivalent annotations:** Near-equivalent boundary patterns (such as zero-difference `if a <= b: return 0; return a - b`, zero-clamp `0 if x <= 0 else x`, and `math.floor`/`math.ceil` on non-constant `* 0.5` / `/ 2` expressions) are never silently auto-excluded; instead, surviving gaps carry a `likely_equivalent` note (with counterexample when applicable) and a copy-pasteable `# tmt:ignore[rule@col:form]` hint.
 - **Move-resilient IDs:** Candidate IDs hash `(repo_relative_path, enclosing_scope, normalized_ast, occurrence_in_scope, rule, replacement)`, so adding lines or moving an unchanged function within its file preserves `--baseline` and `--shard` assignments.
 
 ---
@@ -241,6 +242,13 @@ tmtpy analyze --deterministic --audit
 
 # Experimental Linux pytest forkserver (preloads pytest in a guarded broker per worker lane)
 tmtpy analyze --deterministic --runner forkserver -j 4
+
+# Markdown summary report and pytest TODO test skeleton generation
+tmtpy analyze --format markdown --emit-todos tests/test_tmt_todos.py
+
+# Inspect a single mutation ID (full ID or unique prefix) from a JSON/JSONL report or piped stdin
+tmtpy explain a1b2c3d4 --from report.json
+tmtpy analyze --format json | tmtpy explain a1b2c3d4
 ```
 
 ### Option reference (`tmtpy analyze [options] [paths...] [-- pytest_args...]`)
@@ -292,7 +300,8 @@ tmtpy analyze --deterministic --runner forkserver -j 4
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, or `sarif` |
+| `--format <FMT>` | `text` | Report format: `text`, `json`, `jsonl`, `sarif`, or `markdown` |
+| `--emit-todos <FILE>` | — | Atomically create a new pytest `@pytest.mark.skip(reason="TODO: ...")` skeleton file for unreported surviving gaps (refuses to overwrite existing files or symlinks; skips creating the file when there are 0 gaps) |
 | `--output <FILE>` | `stdout` | Write the rendered report atomically to `<FILE>` |
 | `--baseline-log <FILE>` | — | Atomically write the full baseline pytest log to `<FILE>` (useful when many tests fail and stderr output is truncated) |
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |

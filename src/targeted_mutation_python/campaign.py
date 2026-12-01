@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -728,20 +729,31 @@ class Campaign:
         sites_by_path: dict[str, list] = {}
         for site in sites:
             sites_by_path.setdefault(site.source.path, []).append(site)
-        edits_by_path: dict[str, list] = {}
+        exclude_messages = "string-literal:messages" in self.options.excluded_rules
+        active_by_path: dict[str, list] = {}
+        excluded_by_path: dict[str, list] = {}
         for edit in all_edits:
-            edits_by_path.setdefault(edit.path, []).append(edit)
+            is_excluded = edit.rule in self.options.excluded_rules or (
+                exclude_messages
+                and edit.rule == "string-literal"
+                and edit.message_literal
+            )
+            if is_excluded:
+                excluded_by_path.setdefault(edit.path, []).append(edit)
+            else:
+                active_by_path.setdefault(edit.path, []).append(edit)
         for path in self.selection.paths:
             source = load_source(root / path, root)
             warnings.extend(
                 collect_ignore_warnings(
                     source,
                     sites_by_path.get(path, []),
-                    edits_by_path.get(path, []),
+                    active_by_path.get(path, []),
                     include_line=lambda src_ln, tgt_ln, p=path: (
                         self.selection.includes(p, tgt_ln, tgt_ln)
                         or self.selection.includes(p, src_ln, src_ln)
                     ),
+                    excluded_edits=excluded_by_path.get(path, []),
                 )
             )
         return tuple(warnings)
@@ -1394,6 +1406,7 @@ class Campaign:
                 path.write_bytes(data)
             elif path.is_file():
                 path.unlink()
+
         runner = Runner(
             older,
             timeout,
@@ -1402,9 +1415,23 @@ class Campaign:
             after_abnormal_exit=self.options.after_abnormal_exit,
             after_failed_trial=self.options.after_failed_trial,
         )
+        has_shared_basetemp = any(
+            token == "--basetemp" or token.startswith("--basetemp=")
+            for token in self.options.test_args
+        ) or "--basetemp" in os.environ.get("PYTEST_ADDOPTS", "")
+        if not has_shared_basetemp:
+            for cfg_name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
+                cfg_path = workspace.root / cfg_name
+                if cfg_path.is_file():
+                    try:
+                        if "--basetemp" in cfg_path.read_text(encoding="utf-8", errors="ignore"):
+                            has_shared_basetemp = True
+                            break
+                    except OSError:
+                        pass
+        replacements = {}
         try:
             baseline = runner.execute()
-            replacements = {}
             if not baseline.passed:
                 incompatible = (
                     has_source_changes
@@ -1428,12 +1455,15 @@ class Campaign:
                     )
                 report.results = [replacements.get(r.edit.id, r) for r in report.results]
                 return
-            for current in candidates:
-                trial = runner.execute(
+
+            def _run_one(current):
+                return current, runner.execute(
                     "physical",
                     edit=current.edit,
                     trace_subprocesses=self.options.trace_subprocesses,
                 )
+
+            def _record_weakened(current, trial):
                 report.source_runs += 1
                 verdict = trial_status(trial, baseline)
                 if verdict == "failed":
@@ -1447,6 +1477,30 @@ class Campaign:
                         evidence="previous-tests",
                         detail=trial.detail,
                     )
+
+            workers = (
+                1
+                if has_shared_basetemp
+                else min(max(1, self.options.jobs), 4, len(candidates))
+            )
+            if workers <= 1:
+                for current in candidates:
+                    _, trial = _run_one(current)
+                    _record_weakened(current, trial)
+            else:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                pool_closed = False
+                try:
+                    futures = [pool.submit(_run_one, current) for current in candidates]
+                    for future in as_completed(futures):
+                        current, trial = future.result()
+                        _record_weakened(current, trial)
+                    pool.shutdown(wait=True)
+                    pool_closed = True
+                finally:
+                    if not pool_closed:
+                        runner.cancel()
+                        pool.shutdown(wait=True, cancel_futures=True)
             updated = []
             for r in report.results:
                 item = replacements.get(r.edit.id, r)

@@ -23,7 +23,7 @@ from pathlib import Path
 from .campaign import GAPS, BaselineError, Campaign, Options, Report
 from .discovery import KNOWN_RULE_FILTERS
 from .forkserver import supported as forkserver_supported
-from .report import clean, render
+from .report import clean, render, render_explain, render_todo_tests
 from .scope import select
 
 
@@ -31,11 +31,33 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.5.2"
+        return "0.6.0"
+
+
+class _TmtArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str):
+        if message.startswith("unrecognized arguments:"):
+            unknown_tokens = message.split(":", 1)[1].strip().split()
+            option_names = sorted(
+                opt
+                for action in self._actions
+                for opt in action.option_strings
+                if opt.startswith("--")
+            )
+            hints: list[str] = []
+            for tok in unknown_tokens:
+                flag = tok.split("=", 1)[0]
+                if flag.startswith("-"):
+                    match = difflib.get_close_matches(flag, option_names, n=1, cutoff=0.6)
+                    if match:
+                        hints.append(f"Did you mean {match[0]!r} for {flag!r}?")
+            if hints:
+                message = f"{message} ({'; '.join(hints)})"
+        super().error(message)
 
 
 def analysis_parser():
-    parser = argparse.ArgumentParser(
+    parser = _TmtArgumentParser(
         prog="targeted-mutation-python analyze", allow_abbrev=False
     )
     parser.add_argument(
@@ -151,9 +173,17 @@ def analysis_parser():
     parser.add_argument("--show-unreached", action="store_true")
     parser.add_argument("--shard", default="0/1", metavar="INDEX/COUNT")
     parser.add_argument(
-        "--format", choices=["text", "json", "jsonl", "sarif"], default="text"
+        "--format",
+        choices=["text", "json", "jsonl", "sarif", "markdown"],
+        default="text",
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--emit-todos",
+        type=Path,
+        metavar="FILE",
+        help="create a new pytest TODO skeleton file for unreported gaps (refuses to overwrite existing files)",
+    )
     parser.add_argument(
         "--baseline-log",
         type=Path,
@@ -380,7 +410,7 @@ def apply_project_config(
             options.runner = val
         if "format" in table and not cli_has("--format"):
             val = table["format"]
-            if val not in {"text", "json", "jsonl", "sarif"}:
+            if val not in {"text", "json", "jsonl", "sarif", "markdown"}:
                 raise ValueError(f"invalid {section_name}.format: {val!r}")
             options.format = val
         if "baseline" in table and not cli_has("--baseline"):
@@ -473,6 +503,38 @@ def apply_project_config(
             allow_runner_tables=False,
             cli_paths_supplied=cli_paths_supplied,
         )
+
+
+def write_exclusive_text(path: Path, text: str) -> None:
+    """Create a new file atomically and exclusively without overwriting existing files or symlinks."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError(f"refusing to overwrite existing path: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}-",
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            try:
+                os.link(temporary, path)
+            except FileExistsError as error:
+                raise ValueError(
+                    f"refusing to overwrite existing path: {path}"
+                ) from error
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def atomic_text(path, text):
@@ -684,8 +746,15 @@ def run_analyze(arguments):
         parser.error("--undo-changes requires --since")
     if options.replace_baseline and not options.write_baseline:
         parser.error("--replace-baseline requires --write-baseline")
-    if options.list and (options.checkpoint or options.write_baseline):
-        parser.error("--list cannot write a checkpoint or baseline")
+    if options.list and (options.checkpoint or options.write_baseline or options.emit_todos):
+        parser.error("--list cannot write a checkpoint, baseline, or TODO tests")
+    if options.emit_todos is not None:
+        try:
+            os.lstat(options.emit_todos)
+        except FileNotFoundError:
+            pass
+        else:
+            parser.error(f"--emit-todos refuses to overwrite existing path: {options.emit_todos}")
     try:
         validate_rule_filters(options.exclude_rule)
     except ValueError as error:
@@ -710,6 +779,7 @@ def run_analyze(arguments):
             path.resolve()
             for path in (
                 options.output,
+                options.emit_todos,
                 options.checkpoint,
                 options.write_baseline,
                 options.baseline,
@@ -724,6 +794,7 @@ def run_analyze(arguments):
         path.resolve()
         for path in (
             options.output,
+            options.emit_todos,
             options.checkpoint,
             options.write_baseline,
             options.baseline_log,
@@ -738,14 +809,20 @@ def run_analyze(arguments):
             and options.baseline.resolve()
             in {
                 path.resolve()
-                for path in (options.output, options.checkpoint, options.baseline_log)
+                for path in (
+                    options.output,
+                    options.emit_todos,
+                    options.checkpoint,
+                    options.baseline_log,
+                )
                 if path
             }
         )
         or any(path in writable_set for path in skip_killed_paths)
+        or any(path in writable_set for path in lock_files)
     ):
         parser.error(
-            "report, baseline, baseline-log, skip-killed-from and checkpoint paths must be distinct"
+            "report, emit-todos, baseline, baseline-log, skip-killed-from and checkpoint paths must be distinct"
         )
     root = options.root.resolve()
     effective_pytest_args = (
@@ -1006,6 +1083,21 @@ def run_analyze(arguments):
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_handle, fcntl.LOCK_UN)
+    if options.emit_todos and report.exit_code not in {1, 3, 130}:
+        todo_content, gap_count = render_todo_tests(report)
+        if gap_count == 0:
+            if not options.quiet:
+                print(
+                    f"targeted-mutation-python: no unreported gaps; skipped creating {clean(str(options.emit_todos))}",
+                    file=sys.stderr,
+                )
+        else:
+            write_exclusive_text(options.emit_todos, todo_content)
+            if not options.quiet:
+                print(
+                    f"targeted-mutation-python: wrote {gap_count} TODO test(s) to {clean(str(options.emit_todos))}",
+                    file=sys.stderr,
+                )
     _render_and_write_protected(
         lambda: render(
             report,
@@ -1049,6 +1141,111 @@ def _terminate(_signal, _frame):
     raise KeyboardInterrupt
 
 
+def explain_parser():
+    parser = _TmtArgumentParser(
+        prog="targeted-mutation-python explain", allow_abbrev=False
+    )
+    parser.add_argument(
+        "id",
+        help="mutation ID (full ID or unique prefix) to explain",
+    )
+    parser.add_argument(
+        "--from",
+        dest="from_file",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="JSON or JSONL report file (reads piped stdin if omitted)",
+    )
+    return parser
+
+
+def load_report_results(raw: str, source_label: str) -> list[dict]:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"empty report input: {source_label}")
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+        entries = []
+        for item in parsed["results"]:
+            if not isinstance(item, dict):
+                raise ValueError(f"invalid report entry in {source_label}")
+            entries.append(item)
+        return entries
+    entries = []
+    saw_row = False
+    for lineno, line in enumerate(raw.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"invalid JSON/JSONL report input: {source_label}:{lineno}"
+            ) from error
+        row_type = row.get("type") if isinstance(row, dict) else None
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row_type, str)
+            or row_type not in {"result", "summary", "error"}
+        ):
+            raise ValueError(f"invalid JSONL row in {source_label}:{lineno}")
+        saw_row = True
+        if row_type == "result":
+            entries.append(row)
+    if not saw_row:
+        raise ValueError(f"invalid report input: {source_label}")
+    return entries
+
+
+def resolve_explain_entry(entries: list[dict], query: str) -> dict:
+    needle = query.strip()
+    if not needle:
+        raise ValueError("mutation ID must be non-empty")
+    exact = [entry for entry in entries if entry.get("id") == needle]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ValueError(f"multiple entries matched exact id {needle!r}")
+    prefix = [
+        entry
+        for entry in entries
+        if isinstance(entry.get("id"), str) and entry["id"].startswith(needle)
+    ]
+    if len(prefix) == 1:
+        return prefix[0]
+    if len(prefix) > 1:
+        sample = ", ".join(str(e["id"])[:16] for e in prefix[:5])
+        suffix = f", +{len(prefix) - 5} more" if len(prefix) > 5 else ""
+        raise ValueError(
+            f"ambiguous mutation ID prefix {needle!r}; matched {len(prefix)} entries ({sample}{suffix})"
+        )
+    raise ValueError(f"no mutation matched ID {needle!r}")
+
+
+def run_explain(arguments: list[str]) -> int:
+    parser = explain_parser()
+    options = parser.parse_args(arguments)
+    if options.from_file is not None:
+        raw = options.from_file.read_text(encoding="utf-8")
+        source_label = str(options.from_file)
+    else:
+        if sys.stdin.isatty():
+            parser.error(
+                "provide --from FILE or pipe a JSON/JSONL report on stdin"
+            )
+        raw = sys.stdin.read()
+        source_label = "<stdin>"
+    entries = load_report_results(raw, source_label)
+    entry = resolve_explain_entry(entries, options.id)
+    print(render_explain(entry), flush=True)
+    return 0
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments in (["version"], ["--version"]):
@@ -1056,12 +1253,27 @@ def main(argv=None):
         return 0
     if not arguments or arguments in (["--help"], ["-h"]):
         print(
-            "Usage: targeted-mutation-python {analyze,version}\n"
-            "Run targeted-mutation-python analyze --help for analysis options."
+            "Usage: targeted-mutation-python {analyze,explain,version}\n"
+            "Run targeted-mutation-python analyze --help for analysis options.\n"
+            "Run targeted-mutation-python explain --help for explain options."
         )
         return 0
-    if arguments.pop(0) != "analyze":
-        print("targeted-mutation-python: expected analyze or version", file=sys.stderr)
+    command = arguments.pop(0)
+    if command == "explain":
+        try:
+            return run_explain(arguments)
+        except SystemExit as exit:
+            return 1 if exit.code else 0
+        except BrokenPipeError:
+            return 1
+        except (ValueError, OSError) as error:
+            print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
+            return 1
+    if command != "analyze":
+        print(
+            "targeted-mutation-python: expected analyze, explain, or version",
+            file=sys.stderr,
+        )
         return 1
     if os.name != "posix":
         print(

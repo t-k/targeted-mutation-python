@@ -64,6 +64,7 @@ def reversions(root: Path, selection, previous):
                     "git-revert",
                     ignore=reason,
                     is_expression=False,
+                    added_only=not after,
                 )
             )
     return edits
