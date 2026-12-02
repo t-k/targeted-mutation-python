@@ -13,7 +13,13 @@ from unittest.mock import patch
 
 import pytest
 
-from targeted_mutation_python.campaign import BaselineError, Campaign, Options, Report, Result
+from targeted_mutation_python.campaign import (
+    BaselineError,
+    Campaign,
+    Options,
+    Report,
+    Result,
+)
 from targeted_mutation_python.cli import load_report_results, main
 from targeted_mutation_python.discovery import discover, load_source, proposals
 from targeted_mutation_python.model import Edit, Observation
