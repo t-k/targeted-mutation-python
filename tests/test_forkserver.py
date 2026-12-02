@@ -83,6 +83,8 @@ def test_forkserver_preserves_campaign_report_and_workspace(
     assert cold.returncode == warm.returncode == 2, (cold.stderr, warm.stderr)
     old, new = json.loads(cold.stdout), json.loads(warm.stdout)
     assert new["counts"].pop("forkserver_runs") > 0, warm.stderr
+    assert old["capabilities"].pop("runner") == "spawn"
+    assert new["capabilities"].pop("runner") == "forkserver"
     assert new == old
     assert not (work / "test-marker").exists()
     assert not (work / "exited").exists()
@@ -237,7 +239,10 @@ def test_preloaded_broker_module_collision_uses_fresh_runner(
     warm = run_cli(root, *args, "--runner", "forkserver")
     assert cold.returncode == warm.returncode == 2, (cold.stderr, warm.stderr)
     assert "can shadow a preloaded module" in warm.stderr
-    assert json.loads(cold.stdout) == json.loads(warm.stdout)
+    cold_json, warm_json = json.loads(cold.stdout), json.loads(warm.stdout)
+    assert warm_json["capabilities"]["runner"] == "spawn"
+    assert warm_json["capabilities"].pop("configured_runner") == "forkserver"
+    assert cold_json == warm_json
 
 
 def test_nested_test_directories_are_checked_for_import_collisions(tmp_path):
