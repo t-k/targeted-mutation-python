@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import re
 import unicodedata
@@ -97,6 +98,45 @@ def counts(report):
     return result
 
 
+def _tool_version() -> str:
+    try:
+        return importlib.metadata.version("targeted-mutation")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0+unknown"
+
+
+def _capabilities(report) -> dict:
+    configured_runner = getattr(report, "runner", "spawn") or "spawn"
+    ran_without_forkserver = (
+        getattr(report, "forkserver_runs", 0) == 0
+        and (getattr(report, "source_runs", 0) > 0 or getattr(report, "probe_replays", 0) > 0)
+    )
+    effective_runner = (
+        "spawn"
+        if configured_runner == "forkserver"
+        and (getattr(report, "forkserver_warning", None) or ran_without_forkserver)
+        else configured_runner
+    )
+    profile = getattr(report, "profile", "targeted") or "targeted"
+    caps = {
+        "tool_version": _tool_version(),
+        "runner": effective_runner,
+        "profile": profile,
+        "operand_recording": profile != "source-only",
+        "threshold_synthesis": profile in {"targeted", "full"},
+        "reachability": True,
+    }
+    if effective_runner != configured_runner:
+        caps["configured_runner"] = configured_runner
+    return caps
+
+
+def _format_location(path: str, line: int, column: int | None) -> str:
+    if type(column) is int and column >= 1:
+        return f"{path}:{line}:{column}"
+    return f"{path}:{line}"
+
+
 def record(result):
     edit = result.edit
     result_json = {
@@ -131,6 +171,8 @@ def record(result):
         ]
     if result.witness is not None:
         result_json["witness"] = result.witness
+    if result.prior_killed is not None:
+        result_json["prior_killed"] = result.prior_killed
     if edit.ignore_form:
         result_json["ignore_form"] = edit.ignore_form
     if edit.likely_equivalent is not None:
@@ -187,9 +229,16 @@ def sarif(report, root):
     files = {}
     resolved_root = Path(root).resolve()
     for result in report.results:
-        if result.status not in GAPS | INCOMPLETE:
+        is_prior_disagreement = bool(
+            result.prior_killed and result.prior_killed.get("disagreed")
+        )
+        if result.status not in GAPS | INCOMPLETE and not is_prior_disagreement:
             continue
-        if result.suppression and result.status not in INCOMPLETE:
+        if (
+            result.suppression
+            and result.status not in INCOMPLETE
+            and not (is_prior_disagreement and result.status == "unreached")
+        ):
             continue
         edit = result.edit
         uri = _sarif_uri(edit.path)
@@ -212,12 +261,14 @@ def sarif(report, root):
                 else col
             )
 
-        region = {
+        region: dict[str, int] = {
             "startLine": edit.line,
-            "startColumn": utf16(edit.line, edit.column),
             "endLine": edit.end_line,
-            "endColumn": utf16(edit.end_line, edit.end_column),
         }
+        if type(edit.column) is int and edit.column >= 1:
+            region["startColumn"] = utf16(edit.line, edit.column)
+        if type(edit.end_column) is int and edit.end_column >= 1:
+            region["endColumn"] = utf16(edit.end_line, edit.end_column)
         location = {
             "artifactLocation": {
                 "uri": uri,
@@ -225,9 +276,56 @@ def sarif(report, root):
             },
             "region": region,
         }
-        message = f"{result.status}: {edit.expression} → {edit.replacement}"
+        replacement_text = (
+            "<removed (added-only hunk)>"
+            if edit.added_only
+            else edit.replacement
+        )
+        msg_parts = [f"{result.status}: {edit.expression} → {replacement_text}"]
+        if edit.missing is not None:
+            operand = (
+                "operand margin" if edit.rule == "comparison-margin" else "left operand"
+            )
+            msg_parts.append(f"distinguishing {operand}: {number_text(edit.missing)}")
+        if edit.bounds is not None:
+            low = number_text(edit.bounds.lower) or "unbounded"
+            high = number_text(edit.bounds.upper) or "unbounded"
+            msg_parts.append(f"undistinguished interval: {low} through {high}")
+        if result.test:
+            msg_parts.append(f"observed in {clean(result.test)}")
+        if result.witness and result.witness.get("assertion"):
+            msg_parts.append(f"suggested: {clean(str(result.witness['assertion']))}")
+        if result.prior_killed and result.prior_killed.get("disagreed"):
+            msg_parts.append("prior report: killed (disagreed with current runner)")
+        message = "; ".join(msg_parts)
         if result.detail:
             message = f"{message} ({clean(result.detail)})"
+        properties: dict = {
+            "id": edit.id,
+            "status": result.status,
+            "evidence": result.evidence,
+            "expression": edit.expression,
+            "mutation": edit.replacement,
+        }
+        if result.detail:
+            properties["detail"] = clean(result.detail)
+        if result.test:
+            properties["test"] = result.test
+        if edit.missing is not None:
+            properties["distinguishing_input"] = number_text(edit.missing)
+        if edit.bounds is not None:
+            properties["threshold_interval"] = {
+                "lower": number_text(edit.bounds.lower),
+                "upper": number_text(edit.bounds.upper),
+            }
+        if result.witness is not None:
+            properties["witness"] = result.witness
+        if result.prior_killed is not None:
+            properties["prior_killed"] = result.prior_killed
+        if edit.likely_equivalent is not None:
+            properties["likely_equivalent"] = edit.likely_equivalent
+        if result.status in GAPS:
+            properties["ignore_hint"] = format_ignore_hint(edit)
         entries.append(
             {
                 "ruleId": edit.rule,
@@ -235,7 +333,7 @@ def sarif(report, root):
                 "message": {"text": message},
                 "locations": [{"physicalLocation": location}],
                 "partialFingerprints": {"targetedMutationId/v1": edit.id},
-                "properties": {"status": result.status, "evidence": result.evidence},
+                "properties": properties,
             }
         )
     return {
@@ -399,9 +497,18 @@ def _render_markdown(
     visible = [
         result
         for result in report.results
-        if result.status in shown
+        if (
+            result.status in shown
+            or bool(result.prior_killed and result.prior_killed.get("disagreed"))
+        )
         and not (
-            result.suppression and result.status not in INCOMPLETE and not show_selected
+            result.suppression
+            and result.status not in INCOMPLETE
+            and not show_selected
+            and not (
+                result.status == "unreached"
+                and bool(result.prior_killed and result.prior_killed.get("disagreed"))
+            )
         )
     ]
     if visible:
@@ -424,8 +531,9 @@ def _render_markdown(
                 if edit.added_only
                 else edit.replacement
             )
+            loc = _format_location(edit.path, edit.line, edit.column)
             lines.append(
-                f"- **{label}** {_md_code(f'{edit.path}:{edit.line}:{edit.column}')} "
+                f"- **{label}** {_md_code(loc)} "
                 f"({_md_code(edit.rule)}, {_md_code(edit.id)})"
             )
             lines.append(
@@ -448,6 +556,8 @@ def _render_markdown(
                 )
             if result.test:
                 lines.append(f"  - observed in {_md_code(result.test)}")
+            if result.prior_killed and result.prior_killed.get("disagreed"):
+                lines.append("  - prior report: killed (disagreed with current runner)")
             if result.witness:
                 w = f"[{clean(str(result.witness['status']))}] {_md_code(str(result.witness['assertion']))}"
                 if (
@@ -476,7 +586,9 @@ def render_explain(entry: dict) -> str:
     label = clean(str(entry.get("status", "unknown")).upper().replace("-", " "))
     path = clean(str(entry.get("path", "")))
     line = clean(str(entry.get("line", "?")))
-    column = clean(str(entry.get("column", "?")))
+    raw_column = entry.get("column")
+    has_column = type(raw_column) is int and raw_column >= 1
+    loc = f"{path}:{line}:{raw_column}" if has_column else f"{path}:{line}"
     rule = clean(str(entry.get("rule", "")))
     evidence = clean(str(entry.get("evidence", "")))
     expr = clean(str(entry.get("expression", "")))
@@ -486,7 +598,7 @@ def render_explain(entry: dict) -> str:
         else clean(str(entry.get("mutation", "")))
     )
     lines = [
-        f"{label} {path}:{line}:{column}",
+        f"{label} {loc}",
         f"  id: {clean(str(entry.get('id', '')))}",
         f"  rule: {rule}",
         f"  evidence: {evidence}",
@@ -494,6 +606,17 @@ def render_explain(entry: dict) -> str:
     ]
     if entry.get("suppression"):
         lines.append(f"  suppression: {clean(str(entry['suppression']))}")
+    if entry.get("prior_killed") is not None:
+        pk = entry["prior_killed"]
+        if not isinstance(pk, dict):
+            raise ValueError("invalid report entry: prior_killed must be an object")
+        pk_status = clean(str(pk.get("status", "killed")))
+        if pk.get("disagreed"):
+            lines.append(f"  prior report: {pk_status} (disagreed with current runner)")
+        elif pk.get("inconclusive"):
+            lines.append(f"  prior report: {pk_status} (inconclusive in current runner)")
+        else:
+            lines.append(f"  prior report: {pk_status}")
     if entry.get("test"):
         lines.append(f"  observed in: {clean(str(entry['test']))}")
     if entry.get("operands") is not None:
@@ -529,9 +652,17 @@ def render_explain(entry: dict) -> str:
     ignore_hint = entry.get("ignore_hint")
     if not ignore_hint and isinstance(eq, dict):
         ignore_hint = eq.get("ignore_hint")
-    if not ignore_hint and rule and column != "?":
+    if not ignore_hint and rule:
         form = entry.get("ignore_form")
-        spec = f"{rule}@{column}:{form}" if form else f"{rule}@{column}"
+        loc_rule = f"{rule}@{raw_column}" if has_column else rule
+        valid_form = (
+            isinstance(form, str)
+            and bool(form)
+            and "\n" not in form
+            and "," not in form
+            and "]" not in form
+        )
+        spec = f"{loc_rule}:{form}" if valid_form else loc_rule
         ignore_hint = f"# tmt:ignore[{spec}] <reason>"
     if ignore_hint:
         lines.append(f"  suppress: {clean(str(ignore_hint))}")
@@ -568,8 +699,9 @@ def render_todo_tests(report) -> tuple[str, int]:
             if edit.added_only
             else clean(edit.replacement)
         )
+        loc = _format_location(clean(edit.path), edit.line, edit.column)
         reason = (
-            f"TODO: kill {edit.rule} at {clean(edit.path)}:{edit.line}:{edit.column} "
+            f"TODO [{edit.id}]: kill {edit.rule} at {loc} "
             f"({clean(edit.expression)} -> {replacement})"
         )
         lines.append(f"@pytest.mark.skip(reason={reason!r})")
@@ -610,6 +742,7 @@ def render(
         payload = {
             "schema": 1,
             "exit_code": report.exit_code,
+            "capabilities": _capabilities(report),
             "counts": counts(report),
             "results": [record(result) for result in report.results],
         }
@@ -635,6 +768,7 @@ def render(
             "schema": 1,
             "type": "summary",
             "exit_code": report.exit_code,
+            "capabilities": _capabilities(report),
             "counts": counts(report),
         }
         digests = _file_digests(report, root)
@@ -668,9 +802,19 @@ def render(
             | ({"unreached"} if show_unreached else set())
             | ({"killed", "unreached"} if show_selected else set())
         )
-        if result.status not in shown:
+        if result.status not in shown and not (
+            result.prior_killed and result.prior_killed.get("disagreed")
+        ):
             continue
-        if result.suppression and result.status not in INCOMPLETE and not show_selected:
+        if (
+            result.suppression
+            and result.status not in INCOMPLETE
+            and not show_selected
+            and not (
+                result.status == "unreached"
+                and bool(result.prior_killed and result.prior_killed.get("disagreed"))
+            )
+        ):
             continue
         edit = result.edit
         label = result.status.upper().replace("-", " ")
@@ -679,9 +823,10 @@ def render(
             if edit.added_only
             else clean(edit.replacement)
         )
+        loc = _format_location(clean(edit.path), edit.line, edit.column)
         lines.extend(
             [
-                f"{label} {clean(edit.path)}:{edit.line}:{edit.column} [{clean(edit.id)}]",
+                f"{label} {loc} [{clean(edit.id)}]",
                 f"  {clean(edit.expression)} → {replacement_text} [{result.evidence}]",
             ]
         )
@@ -696,6 +841,8 @@ def render(
             lines.append(f"  undistinguished interval: {low} through {high}")
         if result.test:
             lines.append(f"  observed in {clean(result.test)}")
+        if result.prior_killed and result.prior_killed.get("disagreed"):
+            lines.append("  prior report: killed (disagreed with current runner)")
         if result.witness:
             witness_line = f"  [{result.witness['status']}] {clean(result.witness['assertion'])}"
             if result.witness.get("detail") and result.witness["status"] == "unverified":

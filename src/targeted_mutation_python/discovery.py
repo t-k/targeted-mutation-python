@@ -479,10 +479,12 @@ class Site:
 def format_ignore_hint(edit: Edit, reason: str = "equivalent") -> str:
     """Return a copy-pasteable `# tmt:ignore[...]` directive targeting a single edit."""
     form = edit.ignore_form
+    has_col = type(edit.column) is int and edit.column >= 1
+    loc_rule = f"{edit.rule}@{edit.column}" if has_col else edit.rule
     if form and "\n" not in form and "," not in form and "]" not in form:
-        spec = f"{edit.rule}@{edit.column}:{form}"
+        spec = f"{loc_rule}:{form}"
     else:
-        spec = f"{edit.rule}@{edit.column}"
+        spec = loc_rule
     return f"# tmt:ignore[{spec}] {reason}"
 
 

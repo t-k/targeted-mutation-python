@@ -9,6 +9,7 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None
+import ast
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from .campaign import (
     Report,
     load_killed_entries,
 )
-from .discovery import KNOWN_RULE_FILTERS
+from .discovery import KNOWN_RULE_FILTERS, safe_ast_dump
 from .forkserver import supported as forkserver_supported
 from .report import clean, render, render_explain, render_todo_tests
 from .scope import select
@@ -629,6 +630,29 @@ def validate_test_selectors(root: Path, selectors: tuple[str, ...]) -> None:
                 raise ValueError(f"test path does not exist: {file_part}")
 
 
+def _normalize_expr_whitespace(value: str) -> str:
+    """Normalize formatting whitespace in Python expressions while preserving literals and block structure."""
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    for mode in ("eval", "exec"):
+        try:
+            tree = ast.parse(stripped, mode=mode)
+            return f"ast:{mode}:{safe_ast_dump(tree)}"
+        except SyntaxError:
+            continue
+    # Fallback for partial multi-line hunks (e.g. git-revert): preserve line and indent structure.
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _baseline_field_matches(key: str, left: object, right: object) -> bool:
+    if key in ("expression", "mutation"):
+        return isinstance(left, str) and isinstance(right, str) and (
+            _normalize_expr_whitespace(left) == _normalize_expr_whitespace(right)
+        )
+    return left == right
+
+
 def load_baseline_entries(path: Path) -> dict[str, dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
@@ -661,10 +685,21 @@ def load_baseline_entries(path: Path) -> dict[str, dict]:
                 entry["reason"] = cleaned
                 entries[finding_id] = entry
             else:
+                for key in ("path", "rule", "expression", "mutation"):
+                    if (
+                        key in existing
+                        and existing[key] is not None
+                        and key in item
+                        and item[key] is not None
+                        and not _baseline_field_matches(key, existing[key], item[key])
+                    ):
+                        raise ValueError(
+                            f"conflicting duplicate baseline entry for {finding_id} ({key}): {path}"
+                        )
                 if cleaned:
                     existing["reason"] = cleaned
                 for key, val in item.items():
-                    if key not in existing:
+                    if key not in existing or existing[key] is None:
                         existing[key] = val
         else:
             raise ValueError(f"invalid baseline file: {path}")
@@ -676,6 +711,55 @@ def load_baseline(path: Path) -> dict[str, str]:
         fid: entry.get("reason", "")
         for fid, entry in load_baseline_entries(path).items()
     }
+
+
+def _baseline_entry_mismatches(entry: dict, edit) -> list[str]:
+    checks = (
+        ("path", edit.path),
+        ("rule", edit.rule),
+        ("expression", edit.expression),
+        ("mutation", edit.replacement),
+    )
+    mismatches: list[str] = []
+    for key, expected in checks:
+        if (
+            key in entry
+            and entry[key] is not None
+            and not _baseline_field_matches(key, entry[key], expected)
+        ):
+            mismatches.append(key)
+    return mismatches
+
+
+def apply_baseline(results, entries: dict[str, dict]):
+    if not entries:
+        return list(results), []
+    updated = []
+    warnings: list[str] = []
+    for result in results:
+        entry = entries.get(result.edit.id)
+        if entry is None or result.status not in GAPS:
+            updated.append(result)
+            continue
+        mismatches = _baseline_entry_mismatches(entry, result.edit)
+        if mismatches:
+            fields = ", ".join(mismatches)
+            warnings.append(
+                f"baseline entry {result.edit.id} at "
+                f"{result.edit.path}:{result.edit.line} not applied: "
+                f"metadata mismatch ({fields})"
+            )
+            updated.append(result)
+            continue
+        reason = entry.get("reason", "")
+        updated.append(
+            replace(
+                result,
+                suppression=result.suppression
+                or (f"baseline: {reason}" if reason else "baseline"),
+            )
+        )
+    return updated, warnings
 
 
 def baseline_ids(path):
@@ -835,14 +919,16 @@ def run_analyze(arguments):
         pytest_args if cli_pytest_args_supplied else options.pytest_args
     )
     test_args = (*options.test, *effective_pytest_args)
-    previous = {}
+    previous_entries: dict[str, dict] = {}
     try:
         if not options.list:
             validate_test_selectors(root, tuple(options.test))
         selection = select(
             root, options.paths, options.lines, options.since, tuple(options.exclude)
         )
-        previous = load_baseline(options.baseline) if options.baseline else {}
+        previous_entries = (
+            load_baseline_entries(options.baseline) if options.baseline else {}
+        )
         effective_skip_killed_paths = (
             () if options.audit else skip_killed_paths
         )
@@ -991,21 +1077,16 @@ def run_analyze(arguments):
             f"({evaluated_count}/{len(report.results)} evaluated){resume_hint}",
             file=sys.stderr,
         )
-    if previous:
-        report.results = [
-            replace(
-                result,
-                suppression=result.suppression
-                or (
-                    f"baseline: {previous[result.edit.id]}"
-                    if previous[result.edit.id]
-                    else "baseline"
-                ),
-            )
-            if result.edit.id in previous and result.status in GAPS
-            else result
-            for result in report.results
-        ]
+    if previous_entries:
+        report.results, baseline_warnings = apply_baseline(
+            report.results, previous_entries
+        )
+        if baseline_warnings and not options.quiet:
+            for warning in baseline_warnings:
+                print(
+                    f"targeted-mutation-python: warning: {clean(warning)}",
+                    file=sys.stderr,
+                )
     if options.fail_on_empty and not options.list and report.exit_code == 0:
         evaluated = any(r.status in GAPS | {"killed"} for r in report.results)
         if not report.results or not evaluated:
@@ -1035,10 +1116,18 @@ def run_analyze(arguments):
                 existing_entries: dict[str, dict] = {}
                 if baseline_dest.exists():
                     existing_entries = load_baseline_entries(baseline_dest)
-                existing_reasons = dict(previous)
-                for fid, entry in existing_entries.items():
-                    if entry.get("reason"):
-                        existing_reasons[fid] = entry["reason"]
+
+                def _matched_reason(edit) -> str:
+                    for source in (existing_entries, previous_entries):
+                        entry = source.get(edit.id)
+                        if (
+                            entry is not None
+                            and entry.get("reason")
+                            and not _baseline_entry_mismatches(entry, edit)
+                        ):
+                            return entry["reason"]
+                    return ""
+
                 evaluated_results = [
                     r for r in report.results if r.status in GAPS | {"killed"}
                 ]
@@ -1073,7 +1162,7 @@ def run_analyze(arguments):
                                     "rule": edit.rule,
                                     "expression": edit.expression,
                                     "mutation": edit.replacement,
-                                    "reason": existing_reasons.get(edit.id, ""),
+                                    "reason": _matched_reason(edit),
                                 },
                             )
                     findings = [by_id[fid] for fid in sorted(by_id)]

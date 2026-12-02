@@ -108,6 +108,7 @@ class Result:
     observed_operands: Sample | None = None
     witness: dict | None = None
     suppression: str | None = None
+    prior_killed: dict | None = None
 
 
 @dataclass
@@ -141,6 +142,8 @@ class Report:
     file_digests: dict[str, str] | None = None
     prior_warnings: tuple[str, ...] = ()
     exit_code_override: int | None = None
+    runner: str = "spawn"
+    profile: str = "targeted"
 
     @property
     def exit_code(self):
@@ -1137,7 +1140,7 @@ class Campaign:
         )
         empty_reason = None
         if not edits:
-            if not self.selection.paths and not self.options.undo_changes:
+            if not self.selection.paths:
                 empty_reason = "no Python (.py) source files matched the selected scope"
             elif not sites and not self.options.undo_changes:
                 empty_reason = "no mutation sites in the selected scope"
@@ -1168,10 +1171,12 @@ class Campaign:
                 self.root, (edit.path for edit in edits)
             ),
             prior_warnings=prior_warnings,
+            runner=self.options.runner,
+            profile=self.options.profile,
         )
 
     def run(self) -> Report:
-        report = Report()
+        report = Report(runner=self.options.runner, profile=self.options.profile)
         runner: Runner | None = None
         mutants: list[Edit] | None = None
         try:
@@ -1209,8 +1214,12 @@ class Campaign:
                     auto_excluded=tuple(workspace.auto_excluded),
                     ignore_likely_equivalent=self.options.ignore_likely_equivalent,
                     prior_warnings=prior_warnings,
+                    runner=self.options.runner,
+                    profile=self.options.profile,
                 )
-                if not sites and not self.options.undo_changes:
+                if not sites and (
+                    not self.options.undo_changes or not self.selection.paths
+                ):
                     report.empty_reason = (
                         "no Python (.py) source files matched the selected scope"
                         if not self.selection.paths
@@ -1585,6 +1594,22 @@ class Campaign:
 
         def _record_outcome(idx, outcome, probe_runs, source_runs, pruned, audited):
             nonlocal done, killed_so_far, gaps_so_far, incomplete_so_far
+            if (
+                outcome.edit.id in bypass_checkpoint_ids
+                and outcome.status != "not-evaluated"
+            ):
+                if outcome.status in INCOMPLETE:
+                    pk_info = {
+                        "status": "killed",
+                        "disagreed": False,
+                        "inconclusive": True,
+                    }
+                else:
+                    pk_info = {
+                        "status": "killed",
+                        "disagreed": outcome.status != "killed",
+                    }
+                outcome = replace(outcome, prior_killed=pk_info)
             completed[idx] = outcome
             done += 1
             killed_so_far += outcome.status == "killed"
@@ -1738,7 +1763,10 @@ class Campaign:
         if not candidates:
             if unchanged_edit_ids:
                 report.results = [
-                    r for r in report.results if r.edit.id not in unchanged_edit_ids
+                    r
+                    for r in report.results
+                    if r.edit.id not in unchanged_edit_ids
+                    or r.prior_killed is not None
                 ]
             return
         storage = workspace.storage / "previous"
@@ -1803,15 +1831,28 @@ class Campaign:
                     # preserve current changed-line findings and drop unchanged-only extras.
                     if unchanged_edit_ids:
                         report.results = [
-                            r for r in report.results if r.edit.id not in unchanged_edit_ids
+                            r
+                            for r in report.results
+                            if r.edit.id not in unchanged_edit_ids
+                            or r.prior_killed is not None
                         ]
                     return
                 for current in candidates:
+                    pk = (
+                        {
+                            **current.prior_killed,
+                            "current_status": current.status,
+                            "current_evidence": current.evidence,
+                        }
+                        if current.prior_killed is not None
+                        else None
+                    )
                     replacements[current.edit.id] = replace(
                         current,
                         status="error",
                         evidence="previous-tests",
                         detail=f"previous pytest baseline did not pass: {baseline.detail}",
+                        prior_killed=pk,
                     )
                 report.results = [replacements.get(r.edit.id, r) for r in report.results]
                 return
@@ -1827,15 +1868,37 @@ class Campaign:
                 report.source_runs += 1
                 verdict = trial_status(trial, baseline)
                 if verdict == "failed":
+                    pk = (
+                        {
+                            **current.prior_killed,
+                            "current_status": current.status,
+                            "current_evidence": current.evidence,
+                        }
+                        if current.prior_killed is not None
+                        else None
+                    )
                     replacements[current.edit.id] = replace(
-                        current, status="weakened-test", evidence="previous-tests"
+                        current,
+                        status="weakened-test",
+                        evidence="previous-tests",
+                        prior_killed=pk,
                     )
                 elif verdict != "passed":
+                    pk = (
+                        {
+                            **current.prior_killed,
+                            "current_status": current.status,
+                            "current_evidence": current.evidence,
+                        }
+                        if current.prior_killed is not None
+                        else None
+                    )
                     replacements[current.edit.id] = replace(
                         current,
                         status="error",
                         evidence="previous-tests",
                         detail=trial.detail,
+                        prior_killed=pk,
                     )
 
             workers = (
@@ -1866,6 +1929,7 @@ class Campaign:
                 item = replacements.get(r.edit.id, r)
                 if (
                     r.edit.id in unchanged_edit_ids
+                    and item.prior_killed is None
                     and item.status not in {"weakened-test"} | INCOMPLETE
                 ):
                     continue
@@ -1879,6 +1943,7 @@ class Campaign:
                 item = replacements.get(r.edit.id, r)
                 if (
                     r.edit.id in unchanged_edit_ids
+                    and item.prior_killed is None
                     and item.status not in {"weakened-test"} | INCOMPLETE
                 ):
                     continue

@@ -1,0 +1,8 @@
+# v0.8.1 cross-TMT dogfooding fixes combinatorial model
+BaselineEntry: none, v1_id_only, v2_match, v2_mismatch_expr, v2_mismatch_rule, v2_mismatch_path, v2_mismatch_mutation
+PriorSample: none, sampled_killed, sampled_survived
+ReportFormat: text, json, jsonl, sarif, markdown
+ColumnState: valid_1based, missing_or_zero
+EmptyDirMode: normal_files, empty_dir_default, empty_dir_fail_on_empty, empty_dir_undo_changes
+
+IF [EmptyDirMode] <> "normal_files" THEN [BaselineEntry] = "none" AND [PriorSample] = "none" AND [ColumnState] = "valid_1based";

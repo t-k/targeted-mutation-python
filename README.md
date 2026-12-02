@@ -222,6 +222,10 @@ tmtpy analyze --deterministic --verify-witnesses
 # Narrow to specific files, line ranges, test nodes, and extra pytest arguments after --
 tmtpy analyze src/cart.py --lines src/cart.py:10-40 --test tests/test_cart.py -- -k "discount or shipping"
 
+# Minimal CI setup: record a baseline once, then gate PRs with a compact Markdown summary and fail-on-empty guard
+tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
+tmtpy analyze --deterministic --baseline .tmt-baseline.json --fail-on-empty --format markdown --markdown-summary --output tmt-summary.md
+
 # Pull request gate: changed lines + untracked files, change-block reversion, weakened-test check, and SARIF output
 tmtpy analyze --since origin/main --undo-changes --format sarif --output tmt.sarif
 
