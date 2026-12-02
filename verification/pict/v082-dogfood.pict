@@ -1,0 +1,9 @@
+# v0.8.2 cross-TMT dogfooding fixes combinatorial model
+GitAttr: normal, binary_attr, minus_diff_attr
+BaselineState: pass, fail_ordinary, fail_instrumented
+ReportFormat: text, json, jsonl, sarif, markdown
+GatePolicy: default, ignore_likely_equivalent
+ExecutionEvent: normal, cancelled_mid_trial, const_compare
+
+IF [BaselineState] <> "pass" THEN [GitAttr] = "normal" AND [GatePolicy] = "default" AND [ExecutionEvent] = "normal";
+IF [ExecutionEvent] <> "normal" THEN [BaselineState] = "pass" AND [GitAttr] = "normal";

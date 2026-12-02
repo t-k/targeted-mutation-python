@@ -32,7 +32,14 @@ from .campaign import (
 )
 from .discovery import KNOWN_RULE_FILTERS, safe_ast_dump
 from .forkserver import supported as forkserver_supported
-from .report import clean, render, render_explain, render_todo_tests
+from .report import (
+    clean,
+    render,
+    render_baseline_error_markdown,
+    render_baseline_error_sarif,
+    render_explain,
+    render_todo_tests,
+)
 from .scope import select
 
 
@@ -40,7 +47,19 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.8.0"
+        return "0.8.2"
+
+
+def _silence_broken_stdout() -> None:
+    """Redirect stdout to /dev/null after BrokenPipeError to avoid shutdown noise."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 class _TmtArgumentParser(argparse.ArgumentParser):
@@ -998,6 +1017,14 @@ def run_analyze(arguments):
                 ),
                 options.output,
             )
+        elif options.format == "sarif":
+            _render_and_write_protected(
+                lambda err=error: render_baseline_error_sarif(err), options.output
+            )
+        elif options.format == "markdown":
+            _render_and_write_protected(
+                lambda err=error: render_baseline_error_markdown(err), options.output
+            )
         return 1
     if report.auto_excluded and not options.quiet:
         skipped = ", ".join(clean(path) for path in report.auto_excluded)
@@ -1263,6 +1290,18 @@ def explain_parser():
     return parser
 
 
+def _validate_result_entry(item: object, source_label: str) -> dict:
+    if (
+        not isinstance(item, dict)
+        or not isinstance(item.get("id"), str)
+        or not item["id"].strip()
+        or not isinstance(item.get("status"), str)
+        or not item["status"].strip()
+    ):
+        raise ValueError(f"invalid report entry in {source_label}")
+    return item
+
+
 def load_report_results(raw: str, source_label: str) -> list[dict]:
     stripped = raw.strip()
     if not stripped:
@@ -1272,12 +1311,13 @@ def load_report_results(raw: str, source_label: str) -> list[dict]:
     except json.JSONDecodeError:
         parsed = None
     if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
-        entries = []
-        for item in parsed["results"]:
-            if not isinstance(item, dict):
-                raise ValueError(f"invalid report entry in {source_label}")
-            entries.append(item)
-        return entries
+        return [_validate_result_entry(item, source_label) for item in parsed["results"]]
+    if (
+        isinstance(parsed, dict)
+        and "type" not in parsed
+        and ("id" in parsed or "status" in parsed)
+    ):
+        return [_validate_result_entry(parsed, source_label)]
     entries = []
     saw_row = False
     for lineno, line in enumerate(raw.splitlines(), start=1):
@@ -1299,7 +1339,7 @@ def load_report_results(raw: str, source_label: str) -> list[dict]:
             raise ValueError(f"invalid JSONL row in {source_label}:{lineno}")
         saw_row = True
         if row_type == "result":
-            entries.append(row)
+            entries.append(_validate_result_entry(row, f"{source_label}:{lineno}"))
     if not saw_row:
         raise ValueError(f"invalid report input: {source_label}")
     return entries
@@ -1396,23 +1436,35 @@ def run_explain(arguments: list[str]) -> int:
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments in (["version"], ["--version"]):
-        print(_version())
-        return 0
-    if not arguments or arguments in (["--help"], ["-h"]):
-        print(
-            "Usage: targeted-mutation-python {analyze,explain,version}\n"
-            "Run targeted-mutation-python analyze --help for analysis options.\n"
-            "Run targeted-mutation-python explain --help for explain options."
-        )
-        return 0
+    try:
+        if arguments in (["version"], ["--version"]):
+            print(_version(), flush=True)
+            return 0
+        if not arguments or arguments in (["--help"], ["-h"]):
+            print(
+                "Usage: targeted-mutation-python {analyze,explain,version}\n"
+                "Run targeted-mutation-python analyze --help for analysis options.\n"
+                "Run targeted-mutation-python explain --help for explain options.",
+                flush=True,
+            )
+            return 0
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 1
     command = arguments.pop(0)
     if command == "explain":
         try:
             return run_explain(arguments)
         except SystemExit as exit:
+            if not exit.code:
+                try:
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    _silence_broken_stdout()
+                    return 1
             return 1 if exit.code else 0
         except BrokenPipeError:
+            _silence_broken_stdout()
             return 1
         except (ValueError, OSError) as error:
             print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
@@ -1437,8 +1489,15 @@ def main(argv=None):
             previous_signal = signal.signal(signal.SIGTERM, _terminate)
         return run_analyze(arguments)
     except SystemExit as exit:
+        if not exit.code:
+            try:
+                sys.stdout.flush()
+            except BrokenPipeError:
+                _silence_broken_stdout()
+                return 1
         return 1 if exit.code else 0
     except BrokenPipeError:
+        _silence_broken_stdout()
         return 1
     except KeyboardInterrupt:
         print("targeted-mutation-python: analysis interrupted", file=sys.stderr)

@@ -1,0 +1,13 @@
+GitAttr	BaselineState	ReportFormat	GatePolicy	ExecutionEvent
+normal	pass	text	default	normal
+binary_attr	pass	json	default	normal
+minus_diff_attr	pass	json	default	normal
+normal	fail_ordinary	sarif	default	normal
+normal	fail_ordinary	markdown	default	normal
+normal	fail_ordinary	json	default	normal
+normal	fail_instrumented	sarif	default	normal
+normal	fail_instrumented	markdown	default	normal
+normal	pass	json	ignore_likely_equivalent	normal
+normal	pass	jsonl	ignore_likely_equivalent	normal
+normal	pass	json	default	cancelled_mid_trial
+normal	pass	json	default	const_compare

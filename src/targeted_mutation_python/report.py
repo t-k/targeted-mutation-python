@@ -125,6 +125,9 @@ def _capabilities(report) -> dict:
         "operand_recording": profile != "source-only",
         "threshold_synthesis": profile in {"targeted", "full"},
         "reachability": True,
+        "ignore_likely_equivalent": bool(
+            getattr(report, "ignore_likely_equivalent", False)
+        ),
     }
     if effective_runner != configured_runner:
         caps["configured_runner"] = configured_runner
@@ -724,6 +727,73 @@ def render_todo_tests(report) -> tuple[str, int]:
         lines.append("    raise NotImplementedError")
         lines.append("")
     return "\n".join(lines), len(gaps)
+
+
+def _sarif_escape_message(text: str) -> str:
+    """Escape literal braces per SARIF 2.1.0 §3.11.5 so text is not parsed as placeholders."""
+    return text.replace("{", "{{").replace("}", "}}")
+
+
+def render_baseline_error_sarif(error) -> str:
+    """Render a SARIF 2.1.0 report describing a failed or mismatched pytest baseline."""
+    payload = error.to_dict()["error"]
+    lines = error.format_lines()
+    raw_text = "\n".join(lines) if lines else clean(str(payload.get("message", "")))
+    message_text = _sarif_escape_message(raw_text)
+    sarif_doc = {
+        "$schema": "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "targeted-mutation-python",
+                        "rules": [],
+                    }
+                },
+                "invocations": [
+                    {
+                        "executionSuccessful": False,
+                        "toolExecutionNotifications": [
+                            {
+                                "level": "error",
+                                "descriptor": {"id": str(payload.get("kind", "baseline-failed"))},
+                                "message": {"text": message_text},
+                                "properties": payload,
+                            }
+                        ],
+                    }
+                ],
+                "columnKind": "utf16CodeUnits",
+                "results": [],
+            }
+        ],
+    }
+    return json.dumps(sarif_doc, indent=2)
+
+
+def render_baseline_error_markdown(error) -> str:
+    """Render a Markdown report describing a failed or mismatched pytest baseline."""
+    formatted = error.format_lines()
+    detail_lines = formatted if formatted else [clean(str(error))]
+    longest = max(
+        (len(m.group(0)) for line in detail_lines for m in re.finditer(r"`+", line)),
+        default=0,
+    )
+    fence = "`" * max(3, longest + 1)
+    lines = [
+        "# Targeted Mutation Report",
+        "",
+        "> [!CAUTION]",
+        "> Baseline pytest run failed; mutation analysis did not start.",
+        "",
+        "## Details",
+        "",
+        f"{fence}text",
+        *detail_lines,
+        fence,
+    ]
+    return "\n".join(lines)
 
 
 def render(

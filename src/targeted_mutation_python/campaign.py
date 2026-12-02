@@ -1176,7 +1176,11 @@ class Campaign:
         )
 
     def run(self) -> Report:
-        report = Report(runner=self.options.runner, profile=self.options.profile)
+        report = Report(
+            ignore_likely_equivalent=self.options.ignore_likely_equivalent,
+            runner=self.options.runner,
+            profile=self.options.profile,
+        )
         runner: Runner | None = None
         mutants: list[Edit] | None = None
         try:
@@ -2099,6 +2103,9 @@ class Campaign:
             if storage == "physical" and self.options.trace_subprocesses:
                 exec_kwargs["trace_subprocesses"] = True
             trial = runner.execute(storage, **exec_kwargs)
+            if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
+                probe_runs += storage == "overlay"
+                source_runs += storage == "physical"
             if getattr(trial, "cancelled", False):
                 return (
                     Result(
@@ -2113,8 +2120,6 @@ class Campaign:
                     False,
                     False,
                 )
-            probe_runs += storage == "overlay"
-            source_runs += storage == "physical"
             if (
                 storage == "overlay"
                 and not trial.transport_error
@@ -2130,6 +2135,8 @@ class Campaign:
                 if self.options.trace_subprocesses:
                     exec_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **exec_kwargs)
+                if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
+                    source_runs += 1
                 if getattr(trial, "cancelled", False):
                     return (
                         Result(
@@ -2144,7 +2151,6 @@ class Campaign:
                         False,
                         False,
                     )
-                source_runs += 1
             if trial.spawned or trial.bypassed:
                 observation = "unknown"
                 sample = None
@@ -2160,6 +2166,9 @@ class Campaign:
                 if storage == "physical" and self.options.trace_subprocesses:
                     full_kwargs["trace_subprocesses"] = True
                 trial = runner.execute(storage, **full_kwargs)
+                if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
+                    probe_runs += storage == "overlay"
+                    source_runs += storage == "physical"
                 if getattr(trial, "cancelled", False):
                     return (
                         Result(
@@ -2174,8 +2183,6 @@ class Campaign:
                         False,
                         False,
                     )
-                probe_runs += storage == "overlay"
-                source_runs += storage == "physical"
                 expected_baseline = baseline
                 if trial.spawned or trial.bypassed:
                     observation = "unknown"
@@ -2284,7 +2291,7 @@ class Campaign:
                     probe_runs,
                     source_runs,
                     False,
-                    False,
+                    bool(getattr(physical, "launched", False)),
                 )
             if status == "unreached":
                 if trial_status(physical, baseline) != "passed" or physical.active:
@@ -2335,7 +2342,7 @@ class Campaign:
                         probe_runs,
                         source_runs,
                         False,
-                        False,
+                        audited,
                     )
                 if checked["status"] == "verified":
                     verified_witness = checked
@@ -2381,7 +2388,7 @@ class Campaign:
                         probe_runs,
                         source_runs,
                         False,
-                        False,
+                        audited,
                     )
                 if in_place is not None:
                     witness = in_place

@@ -117,6 +117,8 @@ def changed(root: Path, revision: str):
             "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
+            "--text",
             "--no-color",
             "--unified=0",
             commit.decode(),

@@ -1641,7 +1641,9 @@ def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Ed
     lhs = site.node.left
     rhs = site.node.comparators[0]
     rhs_constant = numeric_literal(rhs)
-    lhs_constant = numeric_literal(lhs) if rhs_constant is None else None
+    lhs_constant = numeric_literal(lhs)
+    if rhs_constant is not None and lhs_constant is not None:
+        return []
     shift_left = rhs_constant is None and lhs_constant is not None
     constant = lhs_constant if shift_left else rhs_constant
     eff_op = MIRROR[op] if shift_left else op

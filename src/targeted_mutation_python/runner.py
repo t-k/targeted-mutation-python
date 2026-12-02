@@ -90,6 +90,7 @@ class Trial:
     baseline_progress: dict | None = None
     first_activated_failure: dict | None = None
     cancelled: bool = False
+    launched: bool = False
 
     @property
     def signature(self):
@@ -1256,6 +1257,7 @@ class Runner:
                         self.active_forkservers.add(server)
                         server.go()
                         dispatched = True
+                        self._thread_local.launched = True
                         self.forkserver_runs += 1
                     try:
                         return server.wait(self.timeout), False
@@ -1306,6 +1308,7 @@ class Runner:
                         start_new_session=True,
                     )
                     self.running.add(process.pid)
+                    self._thread_local.launched = True
                 if hasattr(os, "waitid"):
                     if not _wait_exited_nowait(process.pid, self.timeout):
                         timed_out = True
@@ -1382,6 +1385,7 @@ class Runner:
         trace_subprocesses: bool = False,
         track_progress: bool = False,
     ):
+        self._thread_local.launched = False
         forked = (
             self.forkservers is not None
             and use_forkserver
@@ -1517,7 +1521,11 @@ class Runner:
                 detail, log_truncated = _read_log_excerpt(log)
                 if timed_out:
                     if self.cancelled:
-                        return Trial(detail="interrupted", cancelled=True)
+                        return Trial(
+                            detail="interrupted",
+                            cancelled=True,
+                            launched=bool(getattr(self._thread_local, "launched", False)),
+                        )
                     now = wall_time()
                     now_mono = monotonic()
                     recorded = getattr(self._thread_local, "timeout_wall", None)
@@ -1546,7 +1554,11 @@ class Runner:
                     if route in {"physical", "overlay"}:
                         self._run_failed_trial_hook("timeout", status)
                     if self.cancelled:
-                        return Trial(detail="interrupted", cancelled=True)
+                        return Trial(
+                            detail="interrupted",
+                            cancelled=True,
+                            launched=bool(getattr(self._thread_local, "launched", False)),
+                        )
                     timeout_detail = detail or f"pytest timed out after {self.timeout:g}s"
                     if route in {"physical", "overlay"}:
                         parts = []
@@ -1596,7 +1608,11 @@ class Runner:
                     )
                 if status or not response.exists():
                     if self.cancelled:
-                        return Trial(detail="interrupted", cancelled=True)
+                        return Trial(
+                            detail="interrupted",
+                            cancelled=True,
+                            launched=bool(getattr(self._thread_local, "launched", False)),
+                        )
                     if status is not None and status < 0:
                         hook_reason = "signal"
                         try:
@@ -1614,7 +1630,11 @@ class Runner:
                     if route in {"physical", "overlay"}:
                         self._run_failed_trial_hook(hook_reason, status)
                     if self.cancelled:
-                        return Trial(detail="interrupted", cancelled=True)
+                        return Trial(
+                            detail="interrupted",
+                            cancelled=True,
+                            launched=bool(getattr(self._thread_local, "launched", False)),
+                        )
                     return Trial(
                         detail=merged_detail,
                         log_truncated=log_truncated,
@@ -1625,7 +1645,11 @@ class Runner:
                 if route in {"physical", "overlay"} and result.get("code") not in (0, None):
                     self._run_failed_trial_hook("failed", result.get("code"))
                     if self.cancelled:
-                        return Trial(detail="interrupted", cancelled=True)
+                        return Trial(
+                            detail="interrupted",
+                            cancelled=True,
+                            launched=bool(getattr(self._thread_local, "launched", False)),
+                        )
                 if result["outside"]:
                     return Trial(
                         detail=f"project modules imported outside the snapshot: {result['outside']}",
@@ -1723,5 +1747,9 @@ class Runner:
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             if self.cancelled:
-                return Trial(detail="interrupted", cancelled=True)
+                return Trial(
+                    detail="interrupted",
+                    cancelled=True,
+                    launched=bool(getattr(self._thread_local, "launched", False)),
+                )
             return Trial(detail=str(error), transport_error=forked)
