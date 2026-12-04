@@ -19,6 +19,8 @@ Conventional Python mutation tools (`mutmut`, `pytest-gremlins`, `cosmic-ray`) a
 2. **`SURVIVED` conflates missing inputs with weak assertions.** Along the Reachability–Infection–Propagation–Reveal (RIPR) model, a surviving comparison mutant means either no test passed an input that changes the comparison (**`INPUT GAP`**) or the comparison flipped during a test and the suite still passed (**`ASSERTION GAP`**). `targeted-mutation-python` separates the two, records the pytest node ID where the comparison outcome diverged (when observed inside a test), and—with `--verify-witnesses` (`--suggest-assertions`)—runs a generated pytest check against both the original code and a physical source edit before marking it `[verified]`.
 3. **Explicit determinism with sound process isolation.** By default, every trial runs in a fresh Python interpreter and an independent workspace snapshot using physical source edits. Opting into `--deterministic` skips comparison replays whose recorded exact operands prove identical outcomes (using a 3-bit order-class mask checked in Lean 4) and enables an in-memory import overlay—falling back to physical source replays when `sys.addaudithook` detects subprocess creation or uninstrumented execution of an observed project file.
 
+![Classic Mutation Testing vs. Targeted Mutation Testing](docs/images/classic-vs-targeted.svg)
+
 | Dimension | Conventional Python mutation tools | `targeted-mutation-python` (`tmtpy`) |
 | --- | --- | --- |
 | **Boundary & margin discovery** | Fixed token/literal templates | Synthesizes nearest undistinguished arbitrary-precision `int` thresholds, `math.nextafter` `float` boundaries, and variable-RHS `int` margins (`a >= (b - 1)`) from runtime extrema |
