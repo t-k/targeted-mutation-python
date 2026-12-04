@@ -1,0 +1,7 @@
+# CI workflow & LPT xdist scheduling combinatorial model
+CollectionInput: mixed_all_tiers, parametrized_intra_tier, subset_no_tier0, heavy_only, reverse_order
+ExecMode: serial_default, xdist_controller, xdist_worker
+RunnerPlatform: ubuntu_24_04, macos_15
+PythonMinor: 3.11, 3.12, 3.13, 3.14
+
+IF [RunnerPlatform] = "macos_15" THEN [PythonMinor] IN {3.11, 3.14};
