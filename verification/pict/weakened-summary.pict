@@ -1,0 +1,9 @@
+# --since weakened-test precheck, interruption, incomplete accounting, and summary model
+SourceScope: diff_and_unchanged, outside_path_source_diff, test_only_no_source_diff
+TestChangeKind: compatible_weakened, compatible_intact, incompatible_old_tests, interrupted_mid_dispatch
+UnchangedTrialState: clean, current_incomplete, previous_incomplete
+ReportFormat: text, json, jsonl, markdown
+
+IF [SourceScope] = "test_only_no_source_diff" THEN [TestChangeKind] <> "incompatible_old_tests";
+IF [TestChangeKind] = "incompatible_old_tests" THEN [UnchangedTrialState] = "clean";
+IF [TestChangeKind] = "interrupted_mid_dispatch" THEN [UnchangedTrialState] <> "previous_incomplete";

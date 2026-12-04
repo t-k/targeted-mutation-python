@@ -79,6 +79,9 @@ def counts(report):
 
     if likely_equivalent:
         result["likely_equivalent"] = likely_equivalent
+    weakened_tests = statuses["weakened-test"]
+    if weakened_tests:
+        result["weakened_tests"] = weakened_tests
     timed_out = statuses["timeout"]
     if timed_out:
         result["timed_out"] = timed_out
@@ -95,7 +98,38 @@ def counts(report):
         result["skipped_killed"] = report.skipped_killed
     if report.sampled_prior_killed:
         result["sampled_prior_killed"] = report.sampled_prior_killed
+    weakened_checked = getattr(report, "weakened_checked", 0)
+    weakened_pending = getattr(report, "weakened_pending_comparison", 0)
+    weakened_not_eval = getattr(report, "weakened_not_evaluated", 0)
+    weakened_skipped = getattr(report, "weakened_skipped_reason", None)
+    if weakened_checked or weakened_pending or weakened_not_eval or weakened_skipped:
+        wc: dict[str, object] = {
+            "evaluated": weakened_checked,
+            "weakened": getattr(report, "weakened_found", 0),
+            "incomplete": getattr(report, "weakened_incomplete", 0),
+        }
+        if weakened_pending:
+            wc["pending_comparison"] = weakened_pending
+        if weakened_not_eval:
+            wc["not_evaluated"] = weakened_not_eval
+        if weakened_skipped:
+            wc["skipped_reason"] = weakened_skipped
+        result["weakened_checks"] = wc
     return result
+
+
+def _format_weakened_checks_summary(wc: dict[str, object]) -> str:
+    skipped = wc.get("skipped_reason")
+    if skipped and not wc.get("evaluated") and not wc.get("not_evaluated"):
+        return f"skipped ({str(skipped).replace('_', ' ')})"
+    parts = [f"{wc['weakened']} weakened"]
+    if wc.get("incomplete"):
+        parts.append(f"{wc['incomplete']} incomplete")
+    if wc.get("pending_comparison"):
+        parts.append(f"{wc['pending_comparison']} pending comparison")
+    if wc.get("not_evaluated"):
+        parts.append(f"{wc['not_evaluated']} not evaluated")
+    return f"{wc['evaluated']} evaluated ({', '.join(parts)})"
 
 
 def _tool_version() -> str:
@@ -434,6 +468,8 @@ def _render_markdown(
             f"| Replays avoided | {summary['avoided']} |",
         ]
     )
+    if summary.get("weakened_tests"):
+        lines.append(f"| Weakened tests | {summary['weakened_tests']} |")
     if summary.get("likely_equivalent"):
         lines.append(f"| Likely equivalent | {summary['likely_equivalent']} |")
     if summary.get("killed_by_timeout"):
@@ -446,6 +482,10 @@ def _render_markdown(
         lines.append(f"| Skipped (prior report) | {summary['skipped_killed']} |")
     if summary.get("sampled_prior_killed"):
         lines.append(f"| Sampled (prior killed) | {summary['sampled_prior_killed']} |")
+    if wc := summary.get("weakened_checks"):
+        lines.append(
+            f"| Weakened-test checks | {_format_weakened_checks_summary(wc)} |"
+        )
 
     by_path: dict[str, Counter] = {}
     for result in report.results:
@@ -940,9 +980,14 @@ def render(
         if summary.get("killed_by_timeout")
         else f"{summary['killed']} killed"
     )
+    survived_notes: list[str] = []
+    if summary.get("weakened_tests"):
+        survived_notes.append(f"{summary['weakened_tests']} weakened-test")
+    if summary.get("likely_equivalent"):
+        survived_notes.append(f"{summary['likely_equivalent']} likely-equivalent")
     survived_text = (
-        f"{summary['survived']} survived ({summary['likely_equivalent']} likely-equivalent)"
-        if summary.get("likely_equivalent")
+        f"{summary['survived']} survived ({', '.join(survived_notes)})"
+        if survived_notes
         else f"{summary['survived']} survived"
     )
     incomplete_text = (
@@ -962,6 +1007,10 @@ def render(
     if summary.get("sampled_prior_killed"):
         summary_line += (
             f", {summary['sampled_prior_killed']} sampled from prior killed"
+        )
+    if wc := summary.get("weakened_checks"):
+        summary_line += (
+            f"; weakened-test checks: {_format_weakened_checks_summary(wc)}"
         )
     if is_list and report.dynamic_edits_possible:
         summary_line += (

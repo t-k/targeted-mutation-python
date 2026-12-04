@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -37,7 +38,7 @@ from .model import (
 )
 from .revert import reversions
 from .runner import Runner, Trial, describe_signature_diff, summarize_signature_diff
-from .scope import Selection, previous_files, test_file
+from .scope import Selection, git, previous_files, test_file
 from .witness import suggestions, synthesize_in_test_assertion, verify
 from .workspace import Workspace
 
@@ -144,6 +145,15 @@ class Report:
     exit_code_override: int | None = None
     runner: str = "spawn"
     profile: str = "targeted"
+    weakened_checked: int = 0
+    weakened_found: int = 0
+    weakened_incomplete: int = 0
+    weakened_pending_comparison: int = 0
+    weakened_not_evaluated: int = 0
+    weakened_skipped_reason: str | None = None
+    weakened_note: str | None = None
+    dispatched_total: int = 0
+    dispatched_evaluated: int = 0
 
     @property
     def exit_code(self):
@@ -931,12 +941,121 @@ def load_killed_entries(
 
 class Campaign:
     def __init__(
-        self, root: Path, selection: Selection, options: Options, progress=None
+        self,
+        root: Path,
+        selection: Selection,
+        options: Options,
+        progress=None,
+        notice=None,
     ):
         self.root = root.resolve()
         self.selection = selection
         self.options = options
         self.progress = progress
+        self.notice = notice
+
+    def _has_any_production_changes(self) -> bool:
+        if not self.options.since:
+            return bool(self.selection.paths)
+        try:
+            top_raw = git(self.root, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+            git_top = Path(os.fsdecode(top_raw))
+            commit = (
+                git(
+                    git_top,
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{self.options.since}^{{commit}}",
+                )
+                .decode()
+                .strip()
+            )
+            diff_names = git(
+                git_top,
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                commit,
+            ).split(b"\0")
+            untracked_names = git(
+                git_top,
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+            ).split(b"\0")
+        except ValueError:
+            return False
+        for raw in (*diff_names, *untracked_names):
+            if not raw or not raw.endswith(b".py"):
+                continue
+            if not test_file(os.fsdecode(raw)):
+                return True
+        return False
+
+    @staticmethod
+    def _finalize_unchanged_results(
+        report: Report,
+        unchanged_edit_ids: set[str] | frozenset[str],
+        *,
+        interrupted: bool = False,
+        compared_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> Report:
+        if not unchanged_edit_ids:
+            return report
+        report.dispatched_total = len(report.results)
+        report.dispatched_evaluated = sum(
+            1 for r in report.results if r.status != "not-evaluated"
+        )
+        kept: list[Result] = []
+        checked = 0
+        weakened_found = 0
+        weakened_inc = 0
+        pending_cmp = 0
+        not_eval = 0
+        for item in report.results:
+            if item.edit.id not in unchanged_edit_ids:
+                kept.append(item)
+                continue
+            if item.status == "not-evaluated":
+                not_eval += 1
+                if item.prior_killed is not None:
+                    kept.append(item)
+                continue
+            checked += 1
+            if item.status == "weakened-test":
+                weakened_found += 1
+                kept.append(item)
+            elif item.status in INCOMPLETE:
+                weakened_inc += 1
+                kept.append(item)
+            elif (
+                interrupted
+                and item.status in GAPS | {"unreached"}
+                and item.edit.rule != "git-revert"
+                and not item.suppression
+                and item.edit.id not in compared_ids
+            ):
+                pending_cmp += 1
+                kept.append(
+                    replace(
+                        item,
+                        status="not-evaluated",
+                        evidence="interrupted",
+                        detail="interrupted before weakened-test comparison",
+                    )
+                )
+            elif item.prior_killed is not None:
+                kept.append(item)
+        report.results = kept
+        report.weakened_checked = checked
+        report.weakened_found = weakened_found
+        report.weakened_incomplete = weakened_inc
+        report.weakened_pending_comparison = pending_cmp
+        report.weakened_not_evaluated = not_eval
+        return report
 
     def _sites(self, root, *, include_unchanged=False):
         if not include_unchanged:
@@ -1205,6 +1324,7 @@ class Campaign:
                 )
                 changed_sites = self._sites(workspace.seed)
                 changed_site_ids = {site.id for site in changed_sites}
+                has_source_changes = bool(changed_sites) or self._has_any_production_changes()
                 if tests_changed and self.options.since:
                     all_sites = self._sites(workspace.seed, include_unchanged=True)
                     sites = all_sites
@@ -1230,6 +1350,117 @@ class Campaign:
                         else "no mutation sites in the selected scope"
                     )
                     return report
+                initial_timeout = (
+                    self.options.baseline_timeout
+                    if self.options.baseline_timeout is not None
+                    else (300.0 if self.options.timeout is None else self.options.timeout)
+                )
+                runner = Runner(
+                    workspace,
+                    initial_timeout,
+                    self.options.test_args,
+                    kill_grace=self.options.kill_grace,
+                    after_abnormal_exit=self.options.after_abnormal_exit,
+                    after_failed_trial=self.options.after_failed_trial,
+                )
+                resources.callback(runner.close)
+                started = monotonic()
+                target_paths = sorted({site.source.path for site in sites})
+                baseline = runner.execute(
+                    coverage_paths=target_paths,
+                    save_log=self.options.baseline_log,
+                    track_progress=True,
+                )
+                baseline_elapsed = monotonic() - started
+                if not baseline.passed:
+                    if baseline.timed_out:
+                        summary = (
+                            f"ordinary pytest baseline timed out after {initial_timeout:g}s "
+                            "(increase with --baseline-timeout)"
+                        )
+                    elif (
+                        baseline.code == 0
+                        and baseline.collected
+                        and baseline.called_count == 0
+                        and baseline.skipped_count > 0
+                    ):
+                        summary = (
+                            f"ordinary pytest baseline had 0 runnable tests "
+                            f"({baseline.skipped_count} skipped)"
+                        )
+                    else:
+                        summary = "ordinary pytest baseline did not pass"
+                    raise BaselineError(
+                        "ordinary",
+                        summary,
+                        baseline,
+                        self.options.baseline_log,
+                        report.auto_excluded,
+                        hook_warnings=tuple(runner.hook_warnings),
+                        graceful_timeouts=runner.graceful_timeouts,
+                        forced_kills=runner.forced_kills,
+                        elapsed_seconds=baseline_elapsed,
+                        timeout_seconds=initial_timeout,
+                    )
+                if baseline.log_save_error is not None:
+                    raise OSError(
+                        f"could not write baseline log {self.options.baseline_log}: "
+                        f"{baseline.log_save_error}"
+                    )
+                report.tests = len(baseline.collected)
+                trial_timeout = (
+                    max(5.0, 5.0 + 5.0 * baseline_elapsed)
+                    if self.options.timeout is None
+                    else self.options.timeout
+                )
+                prechecked_older = None
+                keep_only_sampled_unchanged = False
+                if tests_changed and self.options.since and unchanged_site_ids:
+                    older_runner, has_shared_basetemp = self._prepare_previous_runner(
+                        workspace, previous, timeout=trial_timeout, resources=resources
+                    )
+                    older_baseline = older_runner.execute()
+                    if (
+                        not older_baseline.passed
+                        and has_source_changes
+                        and not older_baseline.timed_out
+                        and older_baseline.code in (1, 2, 4, 5)
+                    ):
+                        report.graceful_timeouts += older_runner.graceful_timeouts
+                        report.forced_kills += older_runner.forced_kills
+                        report.hook_warnings = (
+                            *report.hook_warnings,
+                            *older_runner.hook_warnings,
+                        )
+                        older_runner.close()
+                        tests_changed = False
+                        report.weakened_skipped_reason = "incompatible_previous_tests"
+                        report.weakened_note = (
+                            f"skipped weakened-test checks (previous tests since "
+                            f"{self.options.since} did not pass against current code)"
+                        )
+                        if self.options.sample_prior_killed > 0 and (
+                            skip_ids or skip_entries
+                        ):
+                            keep_only_sampled_unchanged = True
+                            report.sites = len(changed_sites)
+                        else:
+                            sites = changed_sites
+                            unchanged_site_ids = set()
+                            report.sites = len(sites)
+                            if not sites and (
+                                not self.options.undo_changes or not self.selection.paths
+                            ):
+                                report.empty_reason = (
+                                    "no mutation sites in the selected scope"
+                                )
+                                return report
+                    else:
+                        prechecked_older = (
+                            older_runner,
+                            older_baseline,
+                            has_shared_basetemp,
+                        )
                 observe = {}
                 extra_observe = {}
                 for site in sites:
@@ -1307,69 +1538,6 @@ class Campaign:
                                     "is_left": is_left,
                                 }
                             )
-                initial_timeout = (
-                    self.options.baseline_timeout
-                    if self.options.baseline_timeout is not None
-                    else (300.0 if self.options.timeout is None else self.options.timeout)
-                )
-                runner = Runner(
-                    workspace,
-                    initial_timeout,
-                    self.options.test_args,
-                    kill_grace=self.options.kill_grace,
-                    after_abnormal_exit=self.options.after_abnormal_exit,
-                    after_failed_trial=self.options.after_failed_trial,
-                )
-                resources.callback(runner.close)
-                started = monotonic()
-                target_paths = sorted({site.source.path for site in sites})
-                baseline = runner.execute(
-                    coverage_paths=target_paths,
-                    save_log=self.options.baseline_log,
-                    track_progress=True,
-                )
-                baseline_elapsed = monotonic() - started
-                if not baseline.passed:
-                    if baseline.timed_out:
-                        summary = (
-                            f"ordinary pytest baseline timed out after {initial_timeout:g}s "
-                            "(increase with --baseline-timeout)"
-                        )
-                    elif (
-                        baseline.code == 0
-                        and baseline.collected
-                        and baseline.called_count == 0
-                        and baseline.skipped_count > 0
-                    ):
-                        summary = (
-                            f"ordinary pytest baseline had 0 runnable tests "
-                            f"({baseline.skipped_count} skipped)"
-                        )
-                    else:
-                        summary = "ordinary pytest baseline did not pass"
-                    raise BaselineError(
-                        "ordinary",
-                        summary,
-                        baseline,
-                        self.options.baseline_log,
-                        report.auto_excluded,
-                        hook_warnings=tuple(runner.hook_warnings),
-                        graceful_timeouts=runner.graceful_timeouts,
-                        forced_kills=runner.forced_kills,
-                        elapsed_seconds=baseline_elapsed,
-                        timeout_seconds=initial_timeout,
-                    )
-                if baseline.log_save_error is not None:
-                    raise OSError(
-                        f"could not write baseline log {self.options.baseline_log}: "
-                        f"{baseline.log_save_error}"
-                    )
-                report.tests = len(baseline.collected)
-                trial_timeout = (
-                    max(5.0, 5.0 + 5.0 * baseline_elapsed)
-                    if self.options.timeout is None
-                    else self.options.timeout
-                )
                 probe_timeout = initial_timeout
                 runner.timeout = probe_timeout
                 probe_started = monotonic()
@@ -1478,6 +1646,25 @@ class Campaign:
                     unchanged_edit_ids |= {
                         edit.id for edit in mutants if edit.site_id in unchanged_site_ids
                     }
+                if keep_only_sampled_unchanged and unchanged_edit_ids:
+                    mutants = [
+                        edit
+                        for edit in mutants
+                        if edit.id not in unchanged_edit_ids
+                        or edit.id in sampled_prior_ids
+                    ]
+                    unchanged_edit_ids = set()
+                    report.file_digests = compute_file_digests(
+                        workspace.seed, (edit.path for edit in mutants)
+                    )
+                    if not mutants:
+                        report.empty_reason = (
+                            f"all {skipped_killed} mutation candidate(s) were already killed "
+                            "in --skip-killed-from"
+                            if skipped_killed
+                            else "no mutation candidates matched after filtering"
+                        )
+                        return report
                 checkpoint_path = self.options.checkpoint
                 if checkpoint_path:
                     configuration = {
@@ -1526,6 +1713,18 @@ class Campaign:
                         report.forkserver_warning = runner.enable_forkserver(
                             probe, observe, extra_observe
                         )
+                    if (
+                        unchanged_edit_ids
+                        and self.notice is not None
+                        and not self.options.quiet
+                    ):
+                        scoped_total = len(mutants) - len(unchanged_edit_ids)
+                        self.notice(
+                            f"checking {scoped_total} scoped + {len(unchanged_edit_ids)} "
+                            f"unchanged candidate(s) for weakened tests since "
+                            f"{self.options.since} (pass --no-weakened-tests to check "
+                            "changed lines only)"
+                        )
                     self._dispatch(
                         mutants,
                         probe.observations,
@@ -1536,16 +1735,31 @@ class Campaign:
                         probe.extra_observations,
                         probe.chain_hits,
                         bypass_checkpoint_ids=sampled_prior_ids,
+                        unchanged_edit_ids=frozenset(unchanged_edit_ids),
                     )
-                if tests_changed and not report.interrupted:
-                    self._weakened(
-                        report,
-                        workspace,
-                        previous,
-                        unchanged_edit_ids,
-                        has_source_changes=bool(changed_sites),
-                        timeout=runner.timeout,
-                    )
+                if tests_changed:
+                    if not report.interrupted:
+                        self._weakened(
+                            report,
+                            workspace,
+                            previous,
+                            unchanged_edit_ids,
+                            has_source_changes=has_source_changes,
+                            timeout=runner.timeout,
+                            prechecked=prechecked_older,
+                        )
+                    else:
+                        if prechecked_older is not None:
+                            older_runner, _, _ = prechecked_older
+                            report.graceful_timeouts += older_runner.graceful_timeouts
+                            report.forced_kills += older_runner.forced_kills
+                            report.hook_warnings = (
+                                *report.hook_warnings,
+                                *older_runner.hook_warnings,
+                            )
+                        self._finalize_unchanged_results(
+                            report, unchanged_edit_ids, interrupted=True
+                        )
                 return report
         except KeyboardInterrupt:
             if runner is not None:
@@ -1586,6 +1800,7 @@ class Campaign:
         chain_hits=None,
         *,
         bypass_checkpoint_ids: frozenset[str] = frozenset(),
+        unchanged_edit_ids: frozenset[str] = frozenset(),
     ):
         pool = ThreadPoolExecutor(max_workers=self.options.jobs)
         pool_closed = False
@@ -1595,9 +1810,34 @@ class Campaign:
         killed_so_far = 0
         gaps_so_far = 0
         incomplete_so_far = 0
+        scoped_total = sum(1 for e in mutants if e.id not in unchanged_edit_ids)
+        weakened_total = len(mutants) - scoped_total
+        scoped_done = 0
+        scoped_killed = 0
+        scoped_gaps = 0
+        scoped_incomplete = 0
+        weakened_done = 0
+        weakened_killed = 0
+        weakened_gaps = 0
+        weakened_incomplete = 0
+        progress_accepts_breakdown = False
+        if self.progress is not None:
+            try:
+                sig = inspect.signature(self.progress)
+                progress_accepts_breakdown = (
+                    "breakdown" in sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                progress_accepts_breakdown = False
 
         def _record_outcome(idx, outcome, probe_runs, source_runs, pruned, audited):
             nonlocal done, killed_so_far, gaps_so_far, incomplete_so_far
+            nonlocal scoped_done, scoped_killed, scoped_gaps, scoped_incomplete
+            nonlocal weakened_done, weakened_killed, weakened_gaps, weakened_incomplete
             if (
                 outcome.edit.id in bypass_checkpoint_ids
                 and outcome.status != "not-evaluated"
@@ -1616,9 +1856,22 @@ class Campaign:
                 outcome = replace(outcome, prior_killed=pk_info)
             completed[idx] = outcome
             done += 1
-            killed_so_far += outcome.status == "killed"
-            gaps_so_far += outcome.status in GAPS
-            incomplete_so_far += outcome.status in INCOMPLETE
+            is_killed = outcome.status == "killed"
+            is_gap = outcome.status in GAPS
+            is_inc = outcome.status in INCOMPLETE
+            killed_so_far += is_killed
+            gaps_so_far += is_gap
+            incomplete_so_far += is_inc
+            if outcome.edit.id in unchanged_edit_ids:
+                weakened_done += 1
+                weakened_killed += is_killed
+                weakened_gaps += is_gap
+                weakened_incomplete += is_inc
+            else:
+                scoped_done += 1
+                scoped_killed += is_killed
+                scoped_gaps += is_gap
+                scoped_incomplete += is_inc
             report.probe_replays += probe_runs
             report.source_runs += source_runs
             report.avoided += pruned and outcome.status == "input-gap"
@@ -1688,6 +1941,28 @@ class Campaign:
             killed_so_far = sum(r.status == "killed" for r in completed.values())
             gaps_so_far = sum(r.status in GAPS for r in completed.values())
             incomplete_so_far = sum(r.status in INCOMPLETE for r in completed.values())
+            scoped_done = sum(
+                1 for r in completed.values() if r.edit.id not in unchanged_edit_ids
+            )
+            scoped_killed = sum(
+                r.status == "killed"
+                for r in completed.values()
+                if r.edit.id not in unchanged_edit_ids
+            )
+            scoped_gaps = sum(
+                r.status in GAPS
+                for r in completed.values()
+                if r.edit.id not in unchanged_edit_ids
+            )
+            scoped_incomplete = sum(
+                r.status in INCOMPLETE
+                for r in completed.values()
+                if r.edit.id not in unchanged_edit_ids
+            )
+            weakened_done = done - scoped_done
+            weakened_killed = killed_so_far - scoped_killed
+            weakened_gaps = gaps_so_far - scoped_gaps
+            weakened_incomplete = incomplete_so_far - scoped_incomplete
             last_report = monotonic()
             for future in as_completed(jobs):
                 outcome, probe_runs, source_runs, pruned, audited = future.result()
@@ -1700,9 +1975,30 @@ class Campaign:
                     and not self.options.quiet
                     and (now - last_report >= 2.0)
                 ):
-                    self.progress(
-                        done, total, killed_so_far, gaps_so_far, incomplete_so_far
-                    )
+                    if weakened_total > 0 and progress_accepts_breakdown:
+                        self.progress(
+                            done,
+                            total,
+                            killed_so_far,
+                            gaps_so_far,
+                            incomplete_so_far,
+                            breakdown={
+                                "scoped_done": scoped_done,
+                                "scoped_total": scoped_total,
+                                "scoped_killed": scoped_killed,
+                                "scoped_gaps": scoped_gaps,
+                                "scoped_incomplete": scoped_incomplete,
+                                "weakened_done": weakened_done,
+                                "weakened_total": weakened_total,
+                                "weakened_killed": weakened_killed,
+                                "weakened_gaps": weakened_gaps,
+                                "weakened_incomplete": weakened_incomplete,
+                            },
+                        )
+                    else:
+                        self.progress(
+                            done, total, killed_so_far, gaps_so_far, incomplete_so_far
+                        )
                     last_report = now
             report.results = [completed[i] for i in range(len(mutants))]
         except KeyboardInterrupt:
@@ -1747,41 +2043,28 @@ class Campaign:
             if not pool_closed:
                 pool.shutdown(wait=True, cancel_futures=True)
 
-    def _weakened(
+    def _prepare_previous_runner(
         self,
-        report,
-        workspace,
-        previous,
-        unchanged_edit_ids=frozenset(),
+        workspace: Workspace,
+        previous: dict[str, bytes | None],
         *,
-        has_source_changes=True,
-        timeout=30.0,
-    ):
-        candidates = [
-            r
-            for r in report.results
-            if r.status in GAPS | {"unreached"}
-            and r.edit.rule != "git-revert"
-            and not r.suppression
-        ]
-        if not candidates:
-            if unchanged_edit_ids:
-                report.results = [
-                    r
-                    for r in report.results
-                    if r.edit.id not in unchanged_edit_ids
-                    or r.prior_killed is not None
-                ]
-            return
+        timeout: float,
+        resources: ExitStack | None = None,
+    ) -> tuple[Runner, bool]:
         storage = workspace.storage / "previous"
-        storage.mkdir()
+        storage.mkdir(exist_ok=True)
         older = Workspace(workspace.root, storage)
+        if older.seed.exists():
+            shutil.rmtree(older.seed)
         shutil.copytree(workspace.seed, older.seed, symlinks=True)
         for name, data in previous.items():
             if not test_file(name):
                 continue
             rel_parts = Path(name)
-            candidates_rel = [name, *(p.as_posix() for p in rel_parts.parents if p.as_posix() != ".")]
+            candidates_rel = [
+                name,
+                *(p.as_posix() for p in rel_parts.parents if p.as_posix() != "."),
+            ]
             if any(
                 fnmatch.fnmatchcase(part, pattern)
                 for part in candidates_rel
@@ -1799,7 +2082,7 @@ class Campaign:
             elif path.is_file():
                 path.unlink()
 
-        runner = Runner(
+        older_runner = Runner(
             older,
             timeout,
             self.options.test_args,
@@ -1807,6 +2090,8 @@ class Campaign:
             after_abnormal_exit=self.options.after_abnormal_exit,
             after_failed_trial=self.options.after_failed_trial,
         )
+        if resources is not None:
+            resources.callback(older_runner.close)
         has_shared_basetemp = any(
             token == "--basetemp" or token.startswith("--basetemp=")
             for token in self.options.test_args
@@ -1816,23 +2101,72 @@ class Campaign:
                 cfg_path = workspace.root / cfg_name
                 if cfg_path.is_file():
                     try:
-                        if "--basetemp" in cfg_path.read_text(encoding="utf-8", errors="ignore"):
+                        if "--basetemp" in cfg_path.read_text(
+                            encoding="utf-8", errors="ignore"
+                        ):
                             has_shared_basetemp = True
                             break
                     except OSError:
                         pass
+        return older_runner, has_shared_basetemp
+
+    def _weakened(
+        self,
+        report,
+        workspace,
+        previous,
+        unchanged_edit_ids=frozenset(),
+        *,
+        has_source_changes=True,
+        timeout=30.0,
+        prechecked=None,
+    ):
+        candidates = [
+            r
+            for r in report.results
+            if r.status in GAPS | {"unreached"}
+            and r.edit.rule != "git-revert"
+            and not r.suppression
+        ]
+        if not candidates:
+            if prechecked is not None:
+                older_runner, _, _ = prechecked
+                report.graceful_timeouts += older_runner.graceful_timeouts
+                report.forced_kills += older_runner.forced_kills
+                report.hook_warnings = (
+                    *report.hook_warnings,
+                    *older_runner.hook_warnings,
+                )
+            self._finalize_unchanged_results(report, unchanged_edit_ids)
+            return
+
+        owns_runner = prechecked is None
+        if prechecked is None:
+            runner, has_shared_basetemp = self._prepare_previous_runner(
+                workspace, previous, timeout=timeout
+            )
+            baseline = None
+        else:
+            runner, baseline, has_shared_basetemp = prechecked
+
         replacements = {}
+        compared_ids: set[str] = set()
         try:
-            baseline = runner.execute()
+            if baseline is None:
+                baseline = runner.execute()
             if not baseline.passed:
                 incompatible = (
                     has_source_changes
                     and not baseline.timed_out
-                    and baseline.code in (1, 2)
+                    and baseline.code in (1, 2, 4, 5)
                 )
                 if incompatible:
-                    # Production code changed incompatibly with previous tests;
-                    # preserve current changed-line findings and drop unchanged-only extras.
+                    report.weakened_skipped_reason = "incompatible_previous_tests"
+                    if not report.weakened_note and self.options.since:
+                        report.weakened_note = (
+                            f"skipped weakened-test checks (previous tests since "
+                            f"{self.options.since} did not pass against current code)"
+                        )
                     if unchanged_edit_ids:
                         report.results = [
                             r
@@ -1859,6 +2193,7 @@ class Campaign:
                         prior_killed=pk,
                     )
                 report.results = [replacements.get(r.edit.id, r) for r in report.results]
+                self._finalize_unchanged_results(report, unchanged_edit_ids)
                 return
 
             def _run_one(current):
@@ -1904,6 +2239,7 @@ class Campaign:
                         detail=trial.detail,
                         prior_killed=pk,
                     )
+                compared_ids.add(current.edit.id)
 
             workers = (
                 1
@@ -1928,35 +2264,24 @@ class Campaign:
                     if not pool_closed:
                         runner.cancel()
                         pool.shutdown(wait=True, cancel_futures=True)
-            updated = []
-            for r in report.results:
-                item = replacements.get(r.edit.id, r)
-                if (
-                    r.edit.id in unchanged_edit_ids
-                    and item.prior_killed is None
-                    and item.status not in {"weakened-test"} | INCOMPLETE
-                ):
-                    continue
-                updated.append(item)
-            report.results = updated
+            report.results = [replacements.get(r.edit.id, r) for r in report.results]
+            self._finalize_unchanged_results(report, unchanged_edit_ids)
         except KeyboardInterrupt:
             runner.cancel()
             report.interrupted = True
-            updated = []
-            for r in report.results:
-                item = replacements.get(r.edit.id, r)
-                if (
-                    r.edit.id in unchanged_edit_ids
-                    and item.prior_killed is None
-                    and item.status not in {"weakened-test"} | INCOMPLETE
-                ):
-                    continue
-                updated.append(item)
-            report.results = updated
+            report.results = [replacements.get(r.edit.id, r) for r in report.results]
+            self._finalize_unchanged_results(
+                report,
+                unchanged_edit_ids,
+                interrupted=True,
+                compared_ids=compared_ids,
+            )
         finally:
             report.graceful_timeouts += runner.graceful_timeouts
             report.forced_kills += runner.forced_kills
             report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
+            if owns_runner:
+                runner.close()
 
     def _evaluate(
         self,

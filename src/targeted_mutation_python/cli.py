@@ -792,6 +792,31 @@ def load_killed_ids(
     return frozenset(fid for _, fid in entries)
 
 
+def format_progress_line(
+    done: int,
+    total: int,
+    killed: int,
+    gaps: int,
+    incomplete: int,
+    *,
+    breakdown: dict[str, int] | None = None,
+) -> str:
+    if breakdown and breakdown.get("weakened_total", 0) > 0:
+        return (
+            f"targeted-mutation-python: {done}/{total} evaluated "
+            f"(scoped {breakdown['scoped_done']}/{breakdown['scoped_total']}: "
+            f"{breakdown['scoped_killed']} killed, {breakdown['scoped_gaps']} gaps, "
+            f"{breakdown['scoped_incomplete']} incomplete; "
+            f"weakened-test checks {breakdown['weakened_done']}/{breakdown['weakened_total']}: "
+            f"{breakdown['weakened_killed']} killed, {breakdown['weakened_gaps']} survived, "
+            f"{breakdown['weakened_incomplete']} incomplete)"
+        )
+    return (
+        f"targeted-mutation-python: {done}/{total} evaluated "
+        f"({killed} killed, {gaps} gaps, {incomplete} incomplete)"
+    )
+
+
 def run_analyze(arguments):
     parser = analysis_parser()
     pytest_args = []
@@ -952,10 +977,18 @@ def run_analyze(arguments):
             () if options.audit else skip_killed_paths
         )
 
-        def _emit_progress(done, total, killed, gaps, incomplete):
+        def _emit_progress(done, total, killed, gaps, incomplete, *, breakdown=None):
             print(
-                f"targeted-mutation-python: {done}/{total} evaluated "
-                f"({killed} killed, {gaps} gaps, {incomplete} incomplete)",
+                format_progress_line(
+                    done, total, killed, gaps, incomplete, breakdown=breakdown
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+
+        def _emit_notice(message: str) -> None:
+            print(
+                f"targeted-mutation-python: {clean(message)}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -999,6 +1032,7 @@ def run_analyze(arguments):
                 quiet=options.quiet,
             ),
             progress=_emit_progress,
+            notice=_emit_notice,
         )
         report = campaign.list() if options.list else campaign.run()
     except KeyboardInterrupt:
@@ -1053,6 +1087,11 @@ def run_analyze(arguments):
             f"targeted-mutation-python: {clean(report.list_note)}",
             file=sys.stderr,
         )
+    if getattr(report, "weakened_note", None) and not options.quiet:
+        print(
+            f"targeted-mutation-python: {clean(report.weakened_note)}",
+            file=sys.stderr,
+        )
     if report.ignore_warnings and not options.quiet:
         for warning in report.ignore_warnings:
             print(
@@ -1093,7 +1132,12 @@ def run_analyze(arguments):
                 file=sys.stderr,
             )
     if report.interrupted:
-        evaluated_count = sum(1 for r in report.results if r.status != "not-evaluated")
+        total_count = getattr(report, "dispatched_total", 0) or len(report.results)
+        evaluated_count = (
+            getattr(report, "dispatched_evaluated", 0)
+            if getattr(report, "dispatched_total", 0)
+            else sum(1 for r in report.results if r.status != "not-evaluated")
+        )
         resume_hint = (
             "; rerun with the same --checkpoint to resume remaining mutations"
             if options.checkpoint
@@ -1101,7 +1145,7 @@ def run_analyze(arguments):
         )
         print(
             f"targeted-mutation-python: analysis interrupted "
-            f"({evaluated_count}/{len(report.results)} evaluated){resume_hint}",
+            f"({evaluated_count}/{total_count} evaluated){resume_hint}",
             file=sys.stderr,
         )
     if previous_entries:
