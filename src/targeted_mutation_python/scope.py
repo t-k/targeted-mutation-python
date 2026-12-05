@@ -164,13 +164,13 @@ def changed(root: Path, revision: str):
         ".",
     ).split(b"\0")
     result, deletions = {}, {}
-    index = 0
-    while index < len(fields) and fields[index]:
-        status = fields[index]
+    remaining = iter(fields)
+    for status in remaining:
+        if not status:
+            break
         # Renames and copies carry the previous path before the current one.
-        previous = fields[index + 1] if status[:1] in b"RC" else None
-        name = fields[index + (2 if previous is not None else 1)]
-        index += 3 if previous is not None else 2
+        previous = next(remaining) if status[:1] in b"RC" else None
+        name = next(remaining)
         if not name.endswith(b".py"):
             continue
         path = os.fsdecode(name)

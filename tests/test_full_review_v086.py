@@ -618,6 +618,13 @@ def test_sample_prior_killed_requires_skip_killed_from(tmp_path, capsys):
     )
     assert code == 1
     assert "--sample-prior-killed requires --skip-killed-from" in capsys.readouterr().err
+    assert cli.main(
+        ["analyze", "--root", str(tmp_path), "--sample-prior-killed", "1"]
+    ) == 1
+    assert "requires --skip-killed-from" in capsys.readouterr().err
+    assert cli.main(
+        ["analyze", "--root", str(tmp_path), "--list", "--sample-prior-killed", "0"]
+    ) == 0
 
 
 # --- R-10: worker instrumentation robustness ---
