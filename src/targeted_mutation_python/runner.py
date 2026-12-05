@@ -161,16 +161,21 @@ _PYTEST_VALUE_OPTIONS = frozenset(
 
 
 def _remap_into_snapshot(value: str, original: Path, snapshot_project: Path):
-    """Return the snapshot path for an absolute path inside the project."""
-    if not os.path.isabs(value):
+    """Return the snapshot path for an absolute path inside the project.
+
+    A pytest node ID suffix (``::test[param]``) is kept as written: only the
+    file part is a path.
+    """
+    head, sep, tail = value.partition("::")
+    if not os.path.isabs(head):
         return None
     try:
-        candidate = Path(value).resolve()
+        candidate = Path(head).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
     if not candidate.is_relative_to(original):
         return None
-    return str(snapshot_project / candidate.relative_to(original))
+    return f"{snapshot_project / candidate.relative_to(original)}{sep}{tail}"
 
 
 def _remap_test_args(

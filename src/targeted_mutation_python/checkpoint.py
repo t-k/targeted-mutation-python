@@ -168,7 +168,7 @@ def identity(root, configuration, edits):
 
 
 _HEADER_LEAD = b'{"schema":1,"identity":"'
-_HEADER_REST = re.compile(rb'[0-9a-f]*"?')
+_HEADER_REST = re.compile(rb'[0-9a-f]*(?:"}?)?')
 
 
 def _is_torn_header(line: bytes) -> bool:

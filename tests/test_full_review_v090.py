@@ -1,4 +1,4 @@
-"""Regression and PICT matrix tests for the v0.8.6 full-project review fixes."""
+"""Regression and PICT matrix tests for the v0.9.0 full-project review fixes."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from targeted_mutation_python.worker import Taps, _is_benign_non_python_popen
 from targeted_mutation_python.workspace import Workspace
 
 REPO = Path(__file__).resolve().parents[1]
-PICT_TSV = REPO / "verification" / "pict" / "full-review-v086.tsv"
+PICT_TSV = REPO / "verification" / "pict" / "full-review-v090.tsv"
 
 
 def _load_pict_rows() -> list[dict[str, str]]:
@@ -271,6 +271,8 @@ def test_validate_checkpoint_result_rejects_malformed_fields(result):
     "row",
     [
         "[1]",
+        "5",
+        '"text"',
         '{"id":"a"}',
         '{"id":"a","result":{},"extra":1}',
         '{"id":1,"result":{}}',
@@ -367,6 +369,7 @@ def test_identity_ignores_exactly_what_workers_do_not_receive():
         b'{"schema":1,"identity":"',
         b'{"schema":1,"identity":"0a1f',
         b'{"schema":1,"identity":"0a1f"',
+        b'{"schema":1,"identity":"0a1f"}',
     ],
 )
 def test_torn_header_prefixes_are_recovered(tmp_path, line):
@@ -433,6 +436,11 @@ def check_report(value: str, fmt: str, tmp: Path) -> None:
     )
     text = render(report, fmt, tmp)
     assert "\x1b" not in text and "\x07" not in text
+    if fmt in ("json", "sarif"):
+        assert text == json.dumps(_strict_loads(text), indent=2, ensure_ascii=True)
+    else:
+        first = text.splitlines()[0]
+        assert first == json.dumps(_strict_loads(first))
     if fmt == "jsonl":
         rows = [_strict_loads(line) for line in text.splitlines()]
         record = rows[0]
@@ -569,6 +577,35 @@ def test_remap_keeps_relative_option_values(tmp_path, monkeypatch):
     assert _remap_test_args((f"-c={real}/x.ini",), root, tmp_path / "snap") == [
         f"-c={tmp_path / 'snap'}/x.ini"
     ]
+
+
+@pytest.mark.parametrize("form", ["separate", "equals"])
+def test_remap_keeps_node_ids_in_option_values(tmp_path, form):
+    root = tmp_path / "real"
+    (root / "tests").mkdir(parents=True)
+    snap = tmp_path / "snap"
+    real = root.resolve()
+    node = "tests/test_a.py::test_x[a/../b]"
+    args = (
+        ("--deselect", f"{real}/{node}")
+        if form == "separate"
+        else (f"--deselect={real}/{node}",)
+    )
+    expected = (
+        ["--deselect", f"{snap}/{node}"]
+        if form == "separate"
+        else [f"--deselect={snap}/{node}"]
+    )
+    assert _remap_test_args(args, root, snap) == expected
+
+
+def test_remap_keeps_relative_selectors_relative(tmp_path, monkeypatch):
+    root = tmp_path / "real"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests" / "test_a.py").write_text("", encoding="utf-8")
+    monkeypatch.chdir(root)
+    args = ("tests/test_a.py", "tests/test_a.py::test_x", "-x")
+    assert _remap_test_args(args, root, tmp_path / "snap") == list(args)
 
 
 def test_remap_leaves_non_path_option_values_alone(tmp_path):
@@ -807,6 +844,12 @@ def test_benign_popen_check_resolves_bare_and_path_commands(tmp_path, monkeypatc
     inside.write_text("", encoding="utf-8")
     assert not _is_benign_non_python_popen(
         (str(inside), ["git", "status"], None, None), root
+    )
+
+
+def test_benign_popen_check_rejects_commands_missing_from_path(tmp_path):
+    assert not _is_benign_non_python_popen(
+        (None, ["tmt-definitely-not-a-command"], None, None), tmp_path
     )
 
 
