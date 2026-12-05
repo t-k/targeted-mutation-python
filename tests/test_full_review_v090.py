@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -996,3 +997,58 @@ def test_trial_cleanup_failure_keeps_the_computed_result(tmp_path, monkeypatch):
         assert (project / "m.py").is_file()
         finished = True
     assert finished
+
+
+# --- Repeated SIGTERM while the process shuts down ---
+
+
+def _interrupt_by_sigterm(_arguments):
+    cli._terminate(signal.SIGTERM, None)
+
+
+@pytest.mark.parametrize("entry", ["main", "console_main"])
+def test_sigterm_disposition_after_interrupt(monkeypatch, entry):
+    """The process entry keeps ignoring SIGTERM after an interrupt; library calls restore it."""
+    previous = signal.getsignal(signal.SIGTERM)
+    marker = signal.SIG_DFL if previous is not signal.SIG_DFL else signal.default_int_handler
+    signal.signal(signal.SIGTERM, marker)
+    monkeypatch.setattr(cli, "run_analyze", _interrupt_by_sigterm)
+    monkeypatch.setattr(sys, "argv", ["tmtpy", "analyze"])
+    try:
+        if entry == "main":
+            assert cli.main(["analyze"]) == 130
+            assert signal.getsignal(signal.SIGTERM) is marker
+        else:
+            assert cli.console_main() == 130
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_console_main_restores_handler_when_not_interrupted(monkeypatch):
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(cli, "run_analyze", lambda _arguments: 0)
+    monkeypatch.setattr(sys, "argv", ["tmtpy", "analyze"])
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        assert cli.console_main() == 0
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        # A later library call starts clean even after an earlier interrupt.
+        monkeypatch.setattr(cli, "run_analyze", _interrupt_by_sigterm)
+        assert cli.console_main() == 130
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        monkeypatch.setattr(cli, "run_analyze", lambda _arguments: 0)
+        assert cli.main(["analyze"]) == 0
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_installed_scripts_and_module_use_console_main():
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = project["project"]["scripts"]
+    assert set(scripts.values()) == {"targeted_mutation_python.cli:console_main"}
+    module = (REPO / "src" / "targeted_mutation_python" / "__main__.py").read_text(
+        encoding="utf-8"
+    )
+    assert "console_main()" in module

@@ -1327,8 +1327,12 @@ def _write_report_protected(content: str, output: Path | None) -> None:
     _render_and_write_protected(lambda: content, output)
 
 
+_sigterm = {"received": False}
+
+
 def _terminate(_signal, _frame):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    _sigterm["received"] = True
     raise KeyboardInterrupt
 
 
@@ -1495,7 +1499,18 @@ def run_explain(arguments: list[str]) -> int:
     return 0
 
 
-def main(argv=None):
+def console_main():
+    """Entry point for the installed scripts and ``python -m``.
+
+    After SIGTERM interrupts a run, keep ignoring SIGTERM until the process
+    exits: a repeated signal during interpreter shutdown would otherwise
+    replace exit code 130 with death by signal. Library callers of main() get
+    their previous handler back.
+    """
+    return main(keep_sigterm_ignored=True)
+
+
+def main(argv=None, *, keep_sigterm_ignored=False):
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         if arguments in (["version"], ["--version"]):
@@ -1547,6 +1562,7 @@ def main(argv=None):
             __import__("threading").current_thread()
             is __import__("threading").main_thread()
         ):
+            _sigterm["received"] = False
             previous_signal = signal.signal(signal.SIGTERM, _terminate)
         return run_analyze(arguments)
     except SystemExit as exit:
@@ -1567,5 +1583,7 @@ def main(argv=None):
         print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
         return 1
     finally:
-        if previous_signal is not None:
+        if previous_signal is not None and not (
+            keep_sigterm_ignored and _sigterm["received"]
+        ):
             signal.signal(signal.SIGTERM, previous_signal)

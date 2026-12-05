@@ -1,5 +1,6 @@
 import ast
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -294,7 +295,10 @@ def test_checkpoint_ignores_volatile_env_and_invalidates_on_editable_change(
     monkeypatch.setenv("TERM_SESSION_ID", "sess-2")
     second = identity(root, {"a": 1}, [])
     assert first == second
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    # CI reruns already set GITHUB_RUN_ATTEMPT, so pick a value that differs.
+    monkeypatch.setenv(
+        "GITHUB_RUN_ATTEMPT", os.environ.get("GITHUB_RUN_ATTEMPT", "") + "-changed"
+    )
     third = identity(root, {"a": 1}, [])
     assert second != third
 

@@ -28,9 +28,9 @@ Repository = "https://github.com/t-k/targeted-mutation-python"
 Issues = "https://github.com/t-k/targeted-mutation-python/issues"
 
 [project.scripts]
-targeted-mutation = "targeted_mutation_python.cli:main"
-targeted-mutation-python = "targeted_mutation_python.cli:main"
-tmtpy = "targeted_mutation_python.cli:main"
+targeted-mutation = "targeted_mutation_python.cli:console_main"
+targeted-mutation-python = "targeted_mutation_python.cli:console_main"
+tmtpy = "targeted_mutation_python.cli:console_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/targeted_mutation_python"]
