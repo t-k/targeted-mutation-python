@@ -269,7 +269,7 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 | --- | --- | --- |
 | `[paths...]` | `src` if present, else `.` | Python files or directories relative to `--root` (test directories, `conftest.py`, `test_*.py`, `*_test.py`, and symlinks are skipped during directory walks) |
 | `--root <DIR>` | current directory | Target pytest project root |
-| `--lines <PATH:FIRST[-LAST]>` | — | Restrict mutations to specific 1-based line ranges (repeatable; intersects `--since`) |
+| `--lines <PATH:FIRST[-LAST]>` | — | Restrict mutations to specific 1-based line ranges (repeatable; intersects `--since`; exits with code `1` if any specified path is non-`.py` or does not match a selected source file after `[paths...]` and `--exclude` filtering) |
 | `--since <REV>` | — | Restrict mutations to lines changed since Git `<REV>` plus untracked `.py` files, and check modified conventional test files (`test*/`, `test_*.py`, `*_test.py`, `conftest.py`) for `WEAKENED TEST` |
 | `--undo-changes` | `false` | Also revert diff blocks in selected modified tracked Python files back to `--since` (requires `--since`; newly added or deleted files are not reverted) |
 | `--no-weakened-tests` | `false` | Skip replaying current gaps against test files restored from `--since` |

@@ -1,0 +1,8 @@
+Feature: initial_eta, lines_scope
+Quiet: false, true
+Parallelism: single, multi
+CheckpointState: none, partial_resume, all_resumed
+ScopeCondition: matched, unmatched_entries_disjoint, unmatched_excluded, non_py_with_entries, since_empty_diff
+
+IF [Feature] = "initial_eta" THEN [ScopeCondition] = "matched";
+IF [Feature] = "lines_scope" THEN [Parallelism] = "single" AND [CheckpointState] = "none";

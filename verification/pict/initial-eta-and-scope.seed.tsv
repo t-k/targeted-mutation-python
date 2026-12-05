@@ -1,0 +1,11 @@
+Feature	Quiet	Parallelism	CheckpointState	ScopeCondition
+initial_eta	false	single	none	matched
+initial_eta	false	multi	none	matched
+initial_eta	false	multi	partial_resume	matched
+initial_eta	false	single	all_resumed	matched
+initial_eta	true	multi	none	matched
+lines_scope	false	single	none	unmatched_entries_disjoint
+lines_scope	false	single	none	unmatched_excluded
+lines_scope	false	single	none	non_py_with_entries
+lines_scope	false	single	none	since_empty_diff
+lines_scope	true	single	none	unmatched_entries_disjoint

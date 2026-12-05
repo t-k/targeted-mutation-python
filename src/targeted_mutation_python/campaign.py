@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import inspect
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -391,6 +392,49 @@ class BaselineError(RuntimeError):
         for warning in self.hook_warnings:
             lines.append(f"warning: {clean(warning)}")
         return lines
+
+
+def format_duration(seconds: float) -> str:
+    """Format a duration in seconds as a compact human-readable string."""
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = 0.0
+    if seconds < 9.995:
+        return f"{seconds:.2f}s"
+    if seconds < 59.95:
+        return f"{seconds:.1f}s"
+    total_seconds = round(seconds)
+    if total_seconds < 3600:
+        minutes, secs = divmod(total_seconds, 60)
+        return f"{minutes}m {secs:02d}s"
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}h {minutes:02d}m {secs:02d}s"
+
+
+def format_initial_eta_notice(
+    pending: int,
+    baseline_seconds: float,
+    jobs: int,
+    *,
+    resumed: int = 0,
+) -> str | None:
+    """Format a rough start-of-evaluation ETA notice, or None if nothing is pending."""
+    if pending <= 0:
+        return None
+    safe_jobs = max(1, jobs)
+    safe_baseline = (
+        baseline_seconds
+        if math.isfinite(baseline_seconds) and baseline_seconds > 0
+        else 0.0
+    )
+    waves = math.ceil(pending / safe_jobs)
+    estimated_seconds = waves * safe_baseline
+    resumed_part = f", {resumed} resumed from checkpoint" if resumed > 0 else ""
+    return (
+        f"evaluating {pending} candidate(s) "
+        f"(baseline {format_duration(safe_baseline)}, jobs {safe_jobs}"
+        f"{resumed_part}; est. ~{format_duration(estimated_seconds)})"
+    )
 
 
 def classify(route, observation, run, applied):
@@ -1725,6 +1769,26 @@ class Campaign:
                             f"{self.options.since} (pass --no-weakened-tests to check "
                             "changed lines only)"
                         )
+                    if self.notice is not None and not self.options.quiet:
+                        resumed_count = (
+                            sum(
+                                1
+                                for edit in mutants
+                                if edit.id not in sampled_prior_ids
+                                and edit.id in checkpoint.records
+                            )
+                            if checkpoint
+                            else 0
+                        )
+                        pending_count = len(mutants) - resumed_count
+                        eta_notice = format_initial_eta_notice(
+                            pending_count,
+                            baseline_elapsed,
+                            self.options.jobs,
+                            resumed=resumed_count,
+                        )
+                        if eta_notice is not None:
+                            self.notice(eta_notice)
                     self._dispatch(
                         mutants,
                         probe.observations,

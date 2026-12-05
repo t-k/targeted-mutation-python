@@ -178,6 +178,8 @@ def select(
         rel = _relative_to_root(target, root, name, kind="line selector path")
         if not target.is_file():
             raise ValueError(f"no such source file: {name}")
+        if target.suffix != ".py":
+            raise ValueError(f"expected a .py file: {name}")
         normalized = (
             target.read_bytes()
             .decode("utf-8", errors="replace")
@@ -230,6 +232,12 @@ def select(
         for p in paths
         if not any(fnmatch.fnmatchcase(p, pattern) for pattern in exclude)
     }
+    unmatched_lines = sorted(set(requested) - paths)
+    if unmatched_lines:
+        joined = ", ".join(unmatched_lines)
+        raise ValueError(
+            f"--lines path(s) did not match any selected source file: {joined}"
+        )
     revision, deletions = changed(root, since) if since else (None, {})
     ranges = requested if requested else revision
     if requested:
