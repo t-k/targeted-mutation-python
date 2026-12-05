@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -54,6 +55,51 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         run: python -m pytest -p xdist -n auto --dist load --maxschedchunk=1
       - run: targeted-mutation-python version && tmtpy version && targeted-mutation version
+
+  formal:
+    name: Formal verification (TLA+ & PICT seeds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-java@v4.7.1
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Verify PICT seed coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          for seed in verification/pict/*.seed.tsv; do
+            tsv="${seed%.seed.tsv}.tsv"
+            python3 scripts/pict-check "$tsv" "$seed"
+          done
+      - name: Cache pinned tla2tools.jar
+        uses: actions/cache@v5.1.0
+        with:
+          path: ~/.cache/tmt-tlaplus
+          key: tla2tools-v1.8.0-05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
+      - name: Run TLC model checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset='https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
+          sha256='05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e'
+          mkdir -p "$HOME/.cache/tmt-tlaplus"
+          jar="$HOME/.cache/tmt-tlaplus/tla2tools.jar"
+          if [[ ! -f "$jar" ]] || ! printf '%s  %s\n' "$sha256" "$jar" | sha256sum -c -; then
+            curl --fail --silent --show-error --location --retry 3 --output "$jar" "$asset"
+          fi
+          printf '%s  %s\n' "$sha256" "$jar" | sha256sum -c -
+          for model in Campaign WorkerWait ForkServer; do
+            java -XX:+UseParallelGC -Xmx512m -cp "$jar" tlc2.TLC -workers 1 -cleanup \
+              -config "verification/tla/${model}.cfg" "verification/tla/${model}.tla"
+          done
 
   lockfile:
     name: The lockfile of the actions is current

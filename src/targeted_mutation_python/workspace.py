@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
-from .scope import OMIT, is_cargo_target_dir
+from .scope import compile_exclude_matcher, is_cargo_target_dir, is_omitted_dir
 
 
 @cache
@@ -120,6 +120,7 @@ class Workspace:
         self.auto_excluded = []
         partial_include_roots: set[str] = set()
         effective_includes = self._effective_include_patterns()
+        matches_exclude = compile_exclude_matcher(self.root, self.patterns)
 
         def ignore(directory: str, names: list[str]) -> set[str]:
             parent = Path(directory)
@@ -147,9 +148,7 @@ class Workspace:
                     ignored.add(name)
                     continue
                 rel = child.relative_to(self.root).as_posix()
-                if any(
-                    fnmatch.fnmatchcase(rel, pattern) for pattern in self.patterns
-                ):
+                if matches_exclude(rel):
                     ignored.add(name)
                     continue
                 if name == ".hypothesis":
@@ -161,7 +160,7 @@ class Workspace:
                     ignored.add(name)
                     continue
                 if (
-                    name in OMIT
+                    is_omitted_dir(self.root, parent, name)
                     or rel == ".claude/worktrees"
                     or name.endswith((".pyc", ".pyo"))
                 ):

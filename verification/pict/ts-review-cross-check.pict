@@ -1,0 +1,5 @@
+DirExclusion: root_build, pkg_root_build, nested_src_build, root_docs_local, nested_src_docs_local
+ExcludeArg: literal_bracket_exists, glob_pattern, none
+RevertScope: full_file, partial_second_hunk, none
+WorkerExit: normal, timeout_grace_exit, timeout_grace_expired, external_signal_after_hit
+FailOnEmptyWeakened: unreached_weakened_baselined, reached_weakened_baselined, normal_reached

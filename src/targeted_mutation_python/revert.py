@@ -33,7 +33,7 @@ def reversions(root: Path, selection, previous):
         for action, a, b, c, d in difflib.SequenceMatcher(
             None, current, past, autojunk=False
         ).get_opcodes():
-            if action == "equal" or not selection.reverts(path, a + 1, max(a + 1, b)):
+            if action == "equal":
                 continue
             before = "".join(current[a:b])
             after = "".join(past[c:d])
@@ -42,6 +42,8 @@ def reversions(root: Path, selection, previous):
             key = (before, after)
             occurrence = occurrences.get(key, 0)
             occurrences[key] = occurrence + 1
+            if not selection.reverts(path, a + 1, max(a + 1, b)):
+                continue
             last_line = max(a + 1, b)
             endpoint = len(source.lines[last_line - 1]) + 1 if before else 1
             edit_id = stable_id(path, "git-revert", before, after, str(occurrence))

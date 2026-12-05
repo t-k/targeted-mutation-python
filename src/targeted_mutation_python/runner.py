@@ -692,21 +692,70 @@ def _event_wait(pid: int, timeout: float) -> bool | None:
     return None
 
 
-def _wait_exited_nowait(pid: int, timeout: float) -> bool:
-    """Wait until pid exits without reaping it (keeps PID owned for killpg)."""
-    if timeout <= 0:
-        return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
-    deadline = monotonic() + timeout
-    if _event_wait(pid, timeout) is True:
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-            return True
-    while True:
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-            return True
-        remaining = deadline - monotonic()
-        if remaining <= 0:
+def _kqueue_wait_exited_nowait(pid: int, timeout: float) -> bool | None:
+    """Wait until pid exits via kqueue NOTE_EXIT without reaping it."""
+    if not hasattr(select, "kqueue") or timeout > 86_400:
+        return None
+    wait_timeout = max(0.0, timeout)
+    try:
+        with closing(select.kqueue()) as queue:
+            watch = select.kevent(
+                pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            events = queue.control([watch], 1, wait_timeout)
+            for event in events:
+                if event.flags & select.KQ_EV_ERROR:
+                    if event.data == errno.ESRCH:
+                        return True
+                    return None
+                if event.fflags & select.KQ_NOTE_EXIT:
+                    return True
             return False
-        select.select([], [], [], min(0.02, remaining))
+    except OSError as error:
+        if error.errno == errno.ESRCH:
+            return True
+        return None
+
+
+def _can_wait_nowait() -> bool:
+    return hasattr(os, "waitid") or hasattr(select, "kqueue")
+
+
+def _wait_exited_nowait(pid: int, timeout: float) -> bool | None:
+    """Wait until pid exits without reaping it (keeps PID owned for killpg).
+
+    Returns True when exited, False on timeout, or None when the non-reaping
+    wait backend is unavailable or failed (caller should fall back to wait_for_exit).
+    """
+    if hasattr(os, "waitid"):
+        if timeout <= 0:
+            return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+        deadline = monotonic() + timeout
+        if _event_wait(pid, timeout) is True:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return True
+        while True:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return True
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False
+            select.select([], [], [], min(0.02, remaining))
+    if hasattr(select, "kqueue"):
+        deadline = monotonic() + max(0.0, timeout)
+        while True:
+            remaining = 0.0 if timeout <= 0 else max(0.0, deadline - monotonic())
+            result = _kqueue_wait_exited_nowait(pid, min(remaining, 86_400.0))
+            if result is True:
+                return True
+            if result is None:
+                return None
+            if timeout <= 0 or deadline - monotonic() <= 0:
+                return False
+    return None
 
 
 def wait_for_exit(process: subprocess.Popen, timeout: float) -> int:
@@ -1309,22 +1358,42 @@ class Runner:
                     )
                     self.running.add(process.pid)
                     self._thread_local.launched = True
-                if hasattr(os, "waitid"):
-                    if not _wait_exited_nowait(process.pid, self.timeout):
-                        timed_out = True
-                        self._thread_local.timeout_wall = wall_time()
-                        self._thread_local.timeout_mono = monotonic()
-                        if self.kill_grace > 0:
-                            signal_group(process.pid, signal.SIGTERM)
-                            if not _wait_exited_nowait(process.pid, self.kill_grace):
+                wait_deadline = monotonic() + self.timeout
+                nowait_result = (
+                    _wait_exited_nowait(process.pid, self.timeout)
+                    if _can_wait_nowait()
+                    else None
+                )
+                if nowait_result is True:
+                    pass
+                elif nowait_result is False:
+                    timed_out = True
+                    self._thread_local.timeout_wall = wall_time()
+                    self._thread_local.timeout_mono = monotonic()
+                    if self.kill_grace > 0:
+                        grace_deadline = monotonic() + self.kill_grace
+                        signal_group(process.pid, signal.SIGTERM)
+                        grace_result = _wait_exited_nowait(
+                            process.pid, self.kill_grace
+                        )
+                        if grace_result is None:
+                            try:
+                                wait_for_exit(
+                                    process, max(0.0, grace_deadline - monotonic())
+                                )
+                            except subprocess.TimeoutExpired:
                                 kill_grace_expired = True
                                 signal_group(process.pid, signal.SIGKILL)
-                        else:
+                                process.wait()
+                        elif not grace_result:
                             kill_grace_expired = True
                             signal_group(process.pid, signal.SIGKILL)
+                    else:
+                        kill_grace_expired = True
+                        signal_group(process.pid, signal.SIGKILL)
                 else:
                     try:
-                        wait_for_exit(process, self.timeout)
+                        wait_for_exit(process, max(0.0, wait_deadline - monotonic()))
                     except subprocess.TimeoutExpired:
                         timed_out = True
                         self._thread_local.timeout_wall = wall_time()
@@ -1345,17 +1414,8 @@ class Runner:
                 if process is not None:
                     with self.lock:
                         self.running.discard(process.pid)
-                    if timed_out and not kill_grace_expired:
-                        if process.returncode is None:
-                            process.wait()
-                        try:
-                            os.killpg(process.pid, 0)
-                            # Child processes remained in the process group after parent exited.
-                            kill_grace_expired = True
-                        except (ProcessLookupError, PermissionError):
-                            pass
-                    signal_group(process.pid, signal.SIGKILL)
                     if process.returncode is None:
+                        signal_group(process.pid, signal.SIGKILL)
                         process.wait()
         if timed_out and not self.cancelled:
             self._record_timeout(kill_grace_expired)
@@ -1635,7 +1695,16 @@ class Runner:
                             cancelled=True,
                             launched=bool(getattr(self._thread_local, "launched", False)),
                         )
+                    exit_progress = (
+                        _parse_baseline_progress(progress_path, wall_time())
+                        if progress_path is not None
+                        else None
+                    )
+                    activated_before_exit = bool(
+                        exit_progress and exit_progress.get("activated")
+                    ) or _subproc_hits_activated(subproc_hits_path)
                     return Trial(
+                        active=activated_before_exit,
                         detail=merged_detail,
                         log_truncated=log_truncated,
                         log_saved=log_saved,

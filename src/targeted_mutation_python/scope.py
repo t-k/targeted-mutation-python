@@ -26,12 +26,67 @@ OMIT = frozenset(
         ".ruff_cache",
         ".mypy_cache",
         "node_modules",
-        "build",
-        "dist",
-        "docs.local",
     }
 )
+PACKAGE_ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg")
+PACKAGE_BUILD_DIRS = frozenset({"build", "dist"})
 TEST_DIRS = frozenset({"test", "tests", "testdata", "testing"})
+
+
+def is_package_root(parent: Path, root: Path) -> bool:
+    if parent == root:
+        return True
+    return any((parent / marker).is_file() for marker in PACKAGE_ROOT_MARKERS)
+
+
+def is_omitted_dir(root: Path, parent: Path, name: str) -> bool:
+    if name in OMIT:
+        return True
+    if name == "docs.local":
+        return parent == root
+    if name in PACKAGE_BUILD_DIRS:
+        return is_package_root(parent, root)
+    return False
+
+
+def compile_exclude_matcher(root: Path, patterns: tuple[str, ...] | list[str]):
+    """Return a predicate matching project-relative POSIX paths against exclude patterns.
+
+    Patterns that match an existing path (including symlinks) under ``root`` are
+    treated literally using their lexical project-relative path so paths
+    containing glob metacharacters like ``[1]`` are not misinterpreted as globs
+    and symlink exclusions match the symlink itself rather than its target.
+    """
+    resolved_root = root.resolve()
+    literals: set[str] = set()
+    globs: list[str] = []
+    for pattern in patterns:
+        if not pattern or os.path.isabs(pattern):
+            globs.append(pattern)
+            continue
+        normalized = pattern.rstrip("/")
+        if not normalized:
+            continue
+        if os.sep != "/":
+            normalized = normalized.replace(os.sep, "/")
+        lexical = os.path.normpath(normalized)
+        if os.sep != "/":
+            lexical = lexical.replace(os.sep, "/")
+        if lexical in {".", ".."} or lexical.startswith("../"):
+            globs.append(pattern)
+            continue
+        candidate = resolved_root / lexical
+        if candidate.is_symlink() or candidate.exists():
+            literals.add(lexical)
+        else:
+            globs.append(pattern)
+
+    def matches(rel: str) -> bool:
+        if any(rel == lit or rel.startswith(lit + "/") for lit in literals):
+            return True
+        return any(fnmatch.fnmatchcase(rel, pattern) for pattern in globs)
+
+    return matches
 
 
 def _has_cargo_cachedir_tag(path: Path) -> bool:
@@ -211,7 +266,8 @@ def select(
                 dirs[:] = [
                     d
                     for d in dirs
-                    if d not in OMIT | TEST_DIRS
+                    if not is_omitted_dir(root, current_dir, d)
+                    and d not in TEST_DIRS
                     and not d.startswith(".")
                     and not is_cargo_target_dir(current_dir, d)
                 ]
@@ -227,11 +283,8 @@ def select(
                         paths.add(current.relative_to(root).as_posix())
         else:
             raise ValueError(f"source path does not exist: {entry}")
-    paths = {
-        p
-        for p in paths
-        if not any(fnmatch.fnmatchcase(p, pattern) for pattern in exclude)
-    }
+    matches_exclude = compile_exclude_matcher(root, exclude)
+    paths = {p for p in paths if not matches_exclude(p)}
     unmatched_lines = sorted(set(requested) - paths)
     if unmatched_lines:
         joined = ", ".join(unmatched_lines)

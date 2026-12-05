@@ -229,7 +229,7 @@ tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
 tmtpy analyze --deterministic --baseline .tmt-baseline.json --fail-on-empty --format markdown --markdown-summary --output tmt-summary.md
 
 # Pull request gate: changed lines + untracked files, change-block reversion, weakened-test check, and SARIF output
-tmtpy analyze --since origin/main --undo-changes --format sarif --output tmt.sarif
+tmtpy analyze --since "$(git merge-base origin/main HEAD)" --undo-changes --format sarif --output tmt.sarif
 
 # Incremental adoption: record current gaps once, then block only new gaps in CI
 tmtpy analyze --deterministic --write-baseline .tmt-baseline.json

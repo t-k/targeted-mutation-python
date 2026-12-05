@@ -785,6 +785,12 @@ def baseline_ids(path):
     return set(load_baseline(path))
 
 
+def _has_current_evaluation(results) -> bool:
+    return any(
+        r.status in GAPS | {"killed"} and r.reached_by_current for r in results
+    )
+
+
 def load_killed_ids(
     paths: list[Path], *, root: Path | None = None
 ) -> frozenset[str]:
@@ -1159,7 +1165,7 @@ def run_analyze(arguments):
                     file=sys.stderr,
                 )
     if options.fail_on_empty and not options.list and report.exit_code == 0:
-        evaluated = any(r.status in GAPS | {"killed"} for r in report.results)
+        evaluated = _has_current_evaluation(report.results)
         if not report.results or not evaluated:
             reason = (
                 report.empty_reason

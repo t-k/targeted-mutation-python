@@ -15,7 +15,29 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from .scope import OMIT
+from .scope import is_cargo_target_dir, is_omitted_dir
+
+EDITABLE_DOT_OMIT = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        ".tox",
+        ".nox",
+        ".worktree",
+        ".worktrees",
+        ".pytest_cache",
+        ".hypothesis",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".claude",
+        ".vscode",
+        ".idea",
+        ".eggs",
+        ".cache",
+    }
+)
 
 VOLATILE_ENV = frozenset(
     {
@@ -96,8 +118,13 @@ def identity(root, configuration, edits):
     for editable in _editable_roots(root):
         text(f"editable:{editable}")
         for directory, dirs, files in os.walk(editable):
+            current_dir = Path(directory)
             dirs[:] = sorted(
-                d for d in dirs if d not in OMIT and not d.startswith(".")
+                d
+                for d in dirs
+                if not is_omitted_dir(editable, current_dir, d)
+                and d not in EDITABLE_DOT_OMIT
+                and not is_cargo_target_dir(current_dir, d)
             )
             for name in sorted(files):
                 if name.endswith(".py"):

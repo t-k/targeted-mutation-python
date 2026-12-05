@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import fnmatch
 import hashlib
 import inspect
 import json
@@ -39,7 +38,7 @@ from .model import (
 )
 from .revert import reversions
 from .runner import Runner, Trial, describe_signature_diff, summarize_signature_diff
-from .scope import Selection, git, previous_files, test_file
+from .scope import Selection, compile_exclude_matcher, git, previous_files, test_file
 from .witness import suggestions, synthesize_in_test_assertion, verify
 from .workspace import Workspace
 
@@ -111,6 +110,7 @@ class Result:
     witness: dict | None = None
     suppression: str | None = None
     prior_killed: dict | None = None
+    reached_by_current: bool = True
 
 
 @dataclass
@@ -2121,6 +2121,9 @@ class Campaign:
         if older.seed.exists():
             shutil.rmtree(older.seed)
         shutil.copytree(workspace.seed, older.seed, symlinks=True)
+        matches_copy_exclude = compile_exclude_matcher(
+            workspace.root, self.options.copy_exclude
+        )
         for name, data in previous.items():
             if not test_file(name):
                 continue
@@ -2129,11 +2132,7 @@ class Campaign:
                 name,
                 *(p.as_posix() for p in rel_parts.parents if p.as_posix() != "."),
             ]
-            if any(
-                fnmatch.fnmatchcase(part, pattern)
-                for part in candidates_rel
-                for pattern in self.options.copy_exclude
-            ):
+            if any(matches_copy_exclude(part) for part in candidates_rel):
                 continue
             path = older.seed / name
             if not path.resolve().is_relative_to(older.seed):
@@ -2285,6 +2284,7 @@ class Campaign:
                         status="weakened-test",
                         evidence="previous-tests",
                         prior_killed=pk,
+                        reached_by_current=(current.status != "unreached"),
                     )
                 elif verdict != "passed":
                     pk = (
