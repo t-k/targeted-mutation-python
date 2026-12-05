@@ -164,14 +164,20 @@ class Workspace:
                     ignored.add(name)
                     continue
                 if child.is_symlink():
+                    # Path.resolve() treats loops differently across Python
+                    # versions (RuntimeError before 3.13, a partial path after),
+                    # so follow the chain with realpath, which reports a loop as
+                    # ELOOP everywhere. A loop that passes outside the project
+                    # must not be copied: it would lead back into the real tree.
                     try:
-                        inside = child.resolve().is_relative_to(self.root)
-                    except (OSError, RuntimeError):
-                        # A symlink loop cannot be followed by the tests either.
+                        target = Path(os.path.realpath(child, strict=True))
+                    except FileNotFoundError:
+                        target = Path(os.path.realpath(child))
+                    except OSError:
                         self.auto_excluded.append(rel)
                         ignored.add(name)
                         continue
-                    if not inside:
+                    if not target.is_relative_to(self.root):
                         ignored.add(name)
                         continue
                 elif not _copyable(child):

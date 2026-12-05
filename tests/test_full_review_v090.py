@@ -672,6 +672,29 @@ def test_snapshot_keeps_internal_symlinks_and_drops_external_ones(tmp_path):
     assert workspace.auto_excluded == []
 
 
+def test_snapshot_skips_loops_through_outside_and_keeps_inside_dangling_links(
+    tmp_path,
+):
+    base = tmp_path.resolve()
+    root = base / "t"
+    outside = base / "outside"
+    (root / "src").mkdir(parents=True)
+    outside.mkdir()
+    (root / "src" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "src" / "a").symlink_to(outside / "b")
+    (outside / "b").symlink_to(root / "src" / "a")
+    (root / "src" / "dangling").symlink_to("missing.py")
+    (root / "src" / "dangling_out").symlink_to(outside / "missing.py")
+    storage = base / "storage"
+    storage.mkdir()
+    workspace = Workspace(root, storage)
+    workspace.prepare()
+    assert workspace.auto_excluded == ["src/a"]
+    assert not os.path.lexists(workspace.seed / "src" / "a")
+    assert not os.path.lexists(workspace.seed / "src" / "dangling_out")
+    assert os.readlink(workspace.seed / "src" / "dangling") == "missing.py"
+
+
 def test_snapshot_skips_unix_socket_and_unreadable_directory(tmp_path):
     import socket
 
