@@ -267,6 +267,65 @@ def test_validate_checkpoint_result_rejects_malformed_fields(result):
     assert not validate_checkpoint_result(result)
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        "[1]",
+        '{"id":"a"}',
+        '{"id":"a","result":{},"extra":1}',
+        '{"id":1,"result":{}}',
+        '{"id":"a","result":[]}',
+    ],
+)
+def test_checkpoint_rejects_malformed_rows_without_a_validator(tmp_path, row):
+    path = tmp_path / "journal.jsonl"
+    header = '{"schema":1,"identity":"abc"}'
+    path.write_text(f"{header}\n{row}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupt checkpoint record"):
+        with Checkpoint(path, "abc"):
+            pass
+
+
+def test_checkpoint_without_validator_accepts_any_result_and_rejects_duplicates(
+    tmp_path,
+):
+    path = tmp_path / "journal.jsonl"
+    header = '{"schema":1,"identity":"abc"}'
+    row = '{"id":"a","result":{"anything":1}}'
+    path.write_text(f"{header}\n{row}\n", encoding="utf-8")
+    with Checkpoint(path, "abc") as journal:
+        assert journal.records == {"a": {"anything": 1}}
+    path.write_text(f"{header}\n{row}\n{row}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupt checkpoint record"):
+        with Checkpoint(path, "abc"):
+            pass
+
+
+def test_validate_checkpoint_result_never_raises_on_unhashable_status():
+    assert not validate_checkpoint_result({**GOOD_RESULT, "status": ["killed"]})
+
+
+def test_identity_tolerates_distributions_without_name_or_version(
+    tmp_path, monkeypatch
+):
+    import importlib.metadata
+    import types
+
+    def fake(name, version):
+        return types.SimpleNamespace(
+            name=name, version=version, read_text=lambda _name: None
+        )
+
+    dists = [fake(None, "1"), fake("a", "1"), fake("a", None), fake("b", "2")]
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda: iter(dists))
+    first = identity(tmp_path, {}, [])
+    dists[1] = fake("a", "9")
+    assert identity(tmp_path, {}, []) != first
+    dists[1] = fake("a", "1")
+    dists[0] = fake("named", "1")
+    assert identity(tmp_path, {}, []) != first
+
+
 # --- R-5: identity ignores per-session environment variables only ---
 
 
@@ -471,6 +530,47 @@ def test_remap_handles_absolute_option_values(tmp_path, case):
     check_pytest_arg(case, tmp_path)
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        "-c", "-k", "-m", "-o", "-p", "-r", "-W", "--basetemp", "--confcutdir",
+        "--deselect", "--ignore", "--ignore-glob", "--junit-xml", "--junitxml",
+        "--log-file", "--override-ini", "--pythonwarnings", "--rootdir",
+    ],
+)
+def test_remap_treats_next_argument_as_option_value(tmp_path, option):
+    root = tmp_path / "real"
+    outside = tmp_path / "elsewhere"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "f").write_text("", encoding="utf-8")
+    snap = tmp_path / "snap"
+    real = root.resolve()
+    assert _remap_test_args((option, f"{real}/x"), root, snap) == [
+        option,
+        f"{snap}/x",
+    ]
+    assert _remap_test_args((option, f"{outside}/f"), root, snap) == [
+        option,
+        f"{outside}/f",
+    ]
+    # Only one argument is consumed as the value.
+    with pytest.raises(ValueError, match="outside project"):
+        _remap_test_args((option, "value", f"{outside}/f"), root, snap)
+
+
+def test_remap_keeps_relative_option_values(tmp_path, monkeypatch):
+    root = tmp_path / "real"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    args = ("--junitxml=out.xml", "--junitxml", "out.xml", "-c=x.ini")
+    assert _remap_test_args(args, root, tmp_path / "snap") == list(args)
+    real = root.resolve()
+    assert _remap_test_args((f"-c={real}/x.ini",), root, tmp_path / "snap") == [
+        f"-c={tmp_path / 'snap'}/x.ini"
+    ]
+
+
 def test_remap_leaves_non_path_option_values_alone(tmp_path):
     root = tmp_path / "real"
     root.mkdir()
@@ -516,6 +616,23 @@ def check_tree_entry(case: str, tmp: Path) -> None:
 )
 def test_snapshot_skips_special_entries(tmp_path, case):
     check_tree_entry(case, tmp_path)
+
+
+def test_snapshot_keeps_internal_symlinks_and_drops_external_ones(tmp_path):
+    root = tmp_path / "t"
+    root.mkdir()
+    (root / "m.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "alias.py").symlink_to("m.py")
+    (tmp_path / "outside.txt").write_text("o\n", encoding="utf-8")
+    (root / "external").symlink_to(tmp_path / "outside.txt")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    workspace = Workspace(root.resolve(), storage)
+    workspace.prepare()
+    assert (workspace.seed / "alias.py").is_symlink()
+    assert (workspace.seed / "alias.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not os.path.lexists(workspace.seed / "external")
+    assert workspace.auto_excluded == []
 
 
 def test_snapshot_skips_unix_socket_and_unreadable_directory(tmp_path):
@@ -625,6 +742,26 @@ def test_sample_prior_killed_requires_skip_killed_from(tmp_path, capsys):
     assert cli.main(
         ["analyze", "--root", str(tmp_path), "--list", "--sample-prior-killed", "0"]
     ) == 0
+    capsys.readouterr()
+    # With --skip-killed-from the option is valid.
+    prior = tmp_path / "prior.json"
+    prior.write_text(
+        json.dumps({"schema": 1, "exit_code": 0, "counts": {}, "results": []}),
+        encoding="utf-8",
+    )
+    assert cli.main(
+        [
+            "analyze", "--root", str(tmp_path), "--list",
+            "--skip-killed-from", str(prior), "--sample-prior-killed", "2",
+        ]
+    ) == 0
+    capsys.readouterr()
+    # A value from [tool.tmt] applies only to runs that pass --skip-killed-from.
+    (tmp_path / "pyproject.toml").write_text(
+        PROJECT["pyproject.toml"] + "\n[tool.tmt]\nsample_prior_killed = 2\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["analyze", "--root", str(tmp_path), "--list"]) == 0
 
 
 # --- R-10: worker instrumentation robustness ---
@@ -653,6 +790,34 @@ def test_benign_popen_check_survives_symlink_loop(tmp_path):
     assert _is_benign_non_python_popen((None, ["bad\0name/x"], None, None), tmp_path) is False
 
 
+def test_benign_popen_check_resolves_bare_and_path_commands(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    outside = tmp_path / "tools"
+    root.mkdir()
+    outside.mkdir()
+    monkeypatch.chdir(root)
+    # A bare command is looked up on PATH, not relative to the working directory.
+    assert _is_benign_non_python_popen((None, ["git", "status"], None, None), root)
+    assert not _is_benign_non_python_popen((None, ["git", "push"], None, None), root)
+    # A path is taken as given, even when it is not executable.
+    plain = outside / "git"
+    plain.write_text("", encoding="utf-8")
+    assert _is_benign_non_python_popen((str(plain), ["git", "status"], None, None), root)
+    inside = root / "git"
+    inside.write_text("", encoding="utf-8")
+    assert not _is_benign_non_python_popen(
+        (str(inside), ["git", "status"], None, None), root
+    )
+
+
+def test_fstrings_are_not_mutation_sites(tmp_path):
+    edits = _edits(
+        tmp_path, "def f(x):\n    y = f'{x >= 10} and {x + 1}'\n    return x > 3\n"
+    )
+    assert edits
+    assert all(edit.line == 3 for edit in edits)
+
+
 def test_popen_of_symlink_loop_behaves_like_plain_pytest(tmp_path):
     _write_project(tmp_path)
     (tmp_path / "tests" / "test_spawn.py").write_text(
@@ -673,8 +838,11 @@ def test_popen_of_symlink_loop_behaves_like_plain_pytest(tmp_path):
 
 @pytest.mark.skipif(sys.version_info < (3, 14), reason="t-strings need Python 3.14")
 def test_template_strings_are_not_mutation_sites(tmp_path):
-    edits = _edits(tmp_path, "def f(x):\n    return t'{x >= 10} and {x + 1}'\n")
-    assert all(edit.rule == "return-value" for edit in edits)
+    edits = _edits(
+        tmp_path, "def f(x):\n    y = t'{x >= 10} and {x + 1}'\n    return x > 3\n"
+    )
+    assert edits
+    assert all(edit.line == 3 for edit in edits)
 
 
 # --- R-11 / R-12: release hygiene ---
@@ -713,3 +881,52 @@ def test_publish_workflow_checks_tag_and_isolates_oidc():
     assert "twine check" in build
     assert "GITHUB_REF_NAME" in build and "refs/tags/v" in build
     assert "needs: [verify, build]" in publish
+
+
+def test_ci_tests_the_oldest_supported_pytest_and_pins_ruff():
+    ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    pytest_spec = next(
+        dep for dep in project["project"]["dependencies"] if dep.startswith("pytest")
+    )
+    floor = re.search(r">=(\d+)", pytest_spec)[1]
+    assert f'"pytest=={floor}.0.0"' in ci
+    assert re.search(r"pip install --disable-pip-version-check ruff==\d+\.\d+\.\d+", ci)
+
+
+def test_trial_cleanup_failure_keeps_the_computed_result(tmp_path, monkeypatch):
+    """A sandbox that cannot be fully removed must not turn a finished trial into an error."""
+    import errno
+    import shutil
+
+    root = tmp_path / "t"
+    root.mkdir()
+    (root / "m.py").write_text("x = 1\n", encoding="utf-8")
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    workspace = Workspace(root, storage)
+    workspace.prepare()
+    real_rmtree = shutil.rmtree
+
+    def busy_rmtree(path, ignore_errors=False, onerror=None, *, onexc=None, **kwargs):
+        # Simulate a grandchild that keeps writing while the sandbox is removed.
+        real_rmtree(path, ignore_errors=True)
+        if ignore_errors:
+            return
+        try:
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+        except OSError as error:
+            # CPython's handlers re-raise with a bare ``raise``.
+            if onexc is not None:
+                onexc(os.rmdir, path, error)
+            elif onerror is not None:
+                onerror(os.rmdir, path, sys.exc_info())
+            else:
+                raise
+
+    monkeypatch.setattr(shutil, "rmtree", busy_rmtree)
+    finished = False
+    with workspace.trial() as (_sandbox, project):
+        assert (project / "m.py").is_file()
+        finished = True
+    assert finished

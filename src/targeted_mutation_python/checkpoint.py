@@ -229,7 +229,6 @@ class Checkpoint:
             # else is some other file and must not be overwritten.
             if not _is_torn_header(first):
                 raise ValueError(f"corrupt checkpoint: {self.path}")
-            handle.seek(0)
             handle.truncate(0)
             self._append(header)
             return

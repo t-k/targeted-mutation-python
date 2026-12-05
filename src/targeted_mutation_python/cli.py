@@ -1189,11 +1189,7 @@ def run_analyze(arguments):
                     f"targeted-mutation-python: --fail-on-empty triggered: {clean(reason)}",
                     file=sys.stderr,
                 )
-    if (
-        options.only_ids
-        and report.exit_code == 0
-        and report.empty_reason == NO_ID_MATCH
-    ):
+    if report.empty_reason == NO_ID_MATCH:
         # A stale or mistyped ID must not look like a passing re-check.
         report.exit_code_override = 1
         print(f"targeted-mutation-python: error: {NO_ID_MATCH}", file=sys.stderr)

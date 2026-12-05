@@ -46,7 +46,7 @@ def strict(value):
 
 
 def dumps(value, **options) -> str:
-    return json.dumps(strict(value), allow_nan=False, **options)
+    return json.dumps(strict(value), **options)
 
 
 def clean_lines(value: str) -> list[str]:

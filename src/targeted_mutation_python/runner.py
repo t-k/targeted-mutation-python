@@ -190,16 +190,16 @@ def _remap_test_args(
             continue
         if arg.startswith("-"):
             name, eq, value = arg.partition("=")
-            if eq and name.startswith("--"):
+            if eq:
                 moved = _remap_into_snapshot(value, original, snapshot_project)
                 if moved is not None:
                     arg = f"{name}={moved}"
-            elif not eq:
+            else:
                 value_expected = arg in _PYTEST_VALUE_OPTIONS
             remapped.append(arg)
             continue
         head, sep, tail = arg.partition("::")
-        if head and os.path.isabs(head):
+        if os.path.isabs(head):
             candidate = Path(head).resolve()
             if candidate.is_relative_to(original):
                 rel = candidate.relative_to(original)

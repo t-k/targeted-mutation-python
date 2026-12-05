@@ -224,7 +224,12 @@ class Workspace:
 
     @contextmanager
     def trial(self):
-        with tempfile.TemporaryDirectory(prefix="trial-", dir=self.storage) as temp:
+        # A grandchild that is still writing can keep the sandbox from being
+        # removed. That must not discard the trial's result: the leftover lives
+        # under the campaign's own storage directory.
+        with tempfile.TemporaryDirectory(
+            prefix="trial-", dir=self.storage, ignore_cleanup_errors=True
+        ) as temp:
             sandbox = Path(temp)
             project = sandbox / "project"
             self._copy_to(project)

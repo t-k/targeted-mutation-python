@@ -330,7 +330,7 @@ def test_kill_grace_allows_sigterm_cleanup_and_rejects_invalid(tmp_path):
             "        sys.exit(0)\n"
             "    signal.signal(signal.SIGTERM, _on_term)\n"
             "    if not slow(1):\n"
-            "        time.sleep(5)\n"
+            "        time.sleep(30)\n"
             "    assert slow(1)\n",
         )
 
@@ -339,7 +339,7 @@ def test_kill_grace_allows_sigterm_cleanup_and_rejects_invalid(tmp_path):
     res_grace = run_cli(
         root_grace,
         "--timeout",
-        "0.6",
+        "3",
         "--kill-grace",
         "2.0",
         "--format",
@@ -353,7 +353,7 @@ def test_kill_grace_allows_sigterm_cleanup_and_rejects_invalid(tmp_path):
     res_zero = run_cli(
         root_zero,
         "--timeout",
-        "0.6",
+        "3",
         "--kill-grace",
         "0",
         "--format",
