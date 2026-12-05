@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .campaign import (
     GAPS,
+    NO_ID_MATCH,
     BaselineError,
     Campaign,
     Options,
@@ -853,6 +854,12 @@ def run_analyze(arguments):
         parser.error("--jobs and --timeout must be positive")
     if options.sample_prior_killed < 0:
         parser.error("--sample-prior-killed must be non-negative")
+    if (
+        options.sample_prior_killed > 0
+        and not options.skip_killed_from
+        and _cli_has_flag(arguments, "--sample-prior-killed")
+    ):
+        parser.error("--sample-prior-killed requires --skip-killed-from")
     if options.markdown_summary:
         if _cli_has_flag(arguments, "--format") and options.format != "markdown":
             parser.error("--markdown-summary can only be used with --format markdown")
@@ -1182,6 +1189,14 @@ def run_analyze(arguments):
                     f"targeted-mutation-python: --fail-on-empty triggered: {clean(reason)}",
                     file=sys.stderr,
                 )
+    if (
+        options.only_ids
+        and report.exit_code == 0
+        and report.empty_reason == NO_ID_MATCH
+    ):
+        # A stale or mistyped ID must not look like a passing re-check.
+        report.exit_code_override = 1
+        print(f"targeted-mutation-python: error: {NO_ID_MATCH}", file=sys.stderr)
     if options.write_baseline and report.exit_code not in {1, 3, 130}:
         baseline_dest = options.write_baseline
         baseline_dest.parent.mkdir(parents=True, exist_ok=True)

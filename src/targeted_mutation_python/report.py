@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import re
 import unicodedata
 from collections import Counter
@@ -31,6 +32,21 @@ def clean(value):
         if char in "\n\r\t"
         or unicodedata.category(char) not in {"Cc", "Cf", "Zl", "Zp"}
     )
+
+
+def strict(value):
+    """Replace non-finite floats so the document is valid for strict JSON parsers."""
+    if type(value) is float and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: strict(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [strict(item) for item in value]
+    return value
+
+
+def dumps(value, **options) -> str:
+    return json.dumps(strict(value), allow_nan=False, **options)
 
 
 def clean_lines(value: str) -> list[str]:
@@ -318,7 +334,9 @@ def sarif(report, root):
             if edit.added_only
             else edit.replacement
         )
-        msg_parts = [f"{result.status}: {edit.expression} → {replacement_text}"]
+        msg_parts = [
+            f"{result.status}: {clean(edit.expression)} → {clean(replacement_text)}"
+        ]
         if edit.missing is not None:
             operand = (
                 "operand margin" if edit.rule == "comparison-margin" else "left operand"
@@ -809,7 +827,7 @@ def render_baseline_error_sarif(error) -> str:
             }
         ],
     }
-    return json.dumps(sarif_doc, indent=2)
+    return dumps(sarif_doc, indent=2)
 
 
 def render_baseline_error_markdown(error) -> str:
@@ -868,7 +886,7 @@ def render(
             payload["empty_reason"] = report.empty_reason
         if is_list and report.dynamic_edits_possible:
             payload["dynamic_edits_possible"] = True
-        return json.dumps(payload, indent=2)
+        return dumps(payload, indent=2)
     if format == "jsonl":
         lines = [
             {"schema": 1, "type": "result", **record(result)}
@@ -892,9 +910,9 @@ def render(
         if is_list and report.dynamic_edits_possible:
             summary_row["dynamic_edits_possible"] = True
         lines.append(summary_row)
-        return "\n".join(json.dumps(row) for row in lines)
+        return "\n".join(dumps(row) for row in lines)
     if format == "sarif":
-        return json.dumps(sarif(report, root), indent=2)
+        return dumps(sarif(report, root), indent=2)
     if format == "markdown":
         return _render_markdown(
             report,

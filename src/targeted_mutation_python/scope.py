@@ -151,22 +151,32 @@ def changed(root: Path, revision: str):
     commit = git(
         root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"
     ).strip()
-    names = git(
+    fields = git(
         root,
         "diff",
         "--relative",
-        "--name-only",
+        "--name-status",
+        "--find-renames",
         "-z",
         "--diff-filter=ACMR",
         commit.decode(),
         "--",
         ".",
-    )
+    ).split(b"\0")
     result, deletions = {}, {}
-    for name in names.split(b"\0"):
+    index = 0
+    while index < len(fields) and fields[index]:
+        status = fields[index]
+        # Renames and copies carry the previous path before the current one.
+        previous = fields[index + 1] if status[:1] in b"RC" else None
+        name = fields[index + (2 if previous is not None else 1)]
+        index += 3 if previous is not None else 2
         if not name.endswith(b".py"):
             continue
         path = os.fsdecode(name)
+        # Diffing a renamed file by its new path alone reports every line as
+        # added, so pair it with the previous path to keep the real hunks.
+        pathspecs = [path] if previous is None else [os.fsdecode(previous), path]
         diff = git(
             root,
             "--literal-pathspecs",
@@ -176,9 +186,11 @@ def changed(root: Path, revision: str):
             "--text",
             "--no-color",
             "--unified=0",
+            "--find-renames",
+            "--relative",
             commit.decode(),
             "--",
-            path,
+            *pathspecs,
         )
         result[path] = []
         for match in re.finditer(rb"(?m)^@@ .*? \+(\d+)(?:,(\d+))? @@", diff):

@@ -1,0 +1,7 @@
+IgnoreDedupe	SinceChange	CheckpointFile	EnvChange	ReportValue	ReportFormat	PytestArg	TreeEntry
+none	modified	absent	none	plain	json	relative	regular
+other_rule_ignored	renamed_with_edit	torn_header	volatile_var	esc_in_literal	sarif	eq_inside_root	self_symlink
+first_rule_ignored	renamed_only	bad_status	stable_var	nan_operand	json	value_outside_root	fifo
+same_rule_duplicate	modified	valid	volatile_var	nan_operand	jsonl	selector_inside_root	unreadable_file
+all_rules_ignored	added	missing_evidence	none	inf_operand	json	selector_outside_root	regular
+none	modified	torn_tail	stable_var	plain	sarif	eq_outside_root	regular

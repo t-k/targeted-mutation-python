@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,21 @@ def _mac_clone(source: Path, destination: Path) -> bool:
         )
         == 0
     )
+
+
+def _copyable(path: Path) -> bool:
+    """Return whether copytree can copy this non-symlink entry.
+
+    FIFOs, sockets and devices are not files to copy, and an unreadable file
+    or directory would abort the whole snapshot.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        return False
+    if stat.S_ISDIR(mode):
+        return os.access(path, os.R_OK | os.X_OK)
+    return stat.S_ISREG(mode) and os.access(path, os.R_OK)
 
 
 class Workspace:
@@ -140,15 +156,26 @@ class Workspace:
                     child in self.excluded
                     or child == self.storage
                     or (child == prefix and prefix != self.root)
-                    or (
-                        child.is_symlink()
-                        and not child.resolve().is_relative_to(self.root)
-                    )
                 ):
                     ignored.add(name)
                     continue
                 rel = child.relative_to(self.root).as_posix()
                 if matches_exclude(rel):
+                    ignored.add(name)
+                    continue
+                if child.is_symlink():
+                    try:
+                        inside = child.resolve().is_relative_to(self.root)
+                    except (OSError, RuntimeError):
+                        # A symlink loop cannot be followed by the tests either.
+                        self.auto_excluded.append(rel)
+                        ignored.add(name)
+                        continue
+                    if not inside:
+                        ignored.add(name)
+                        continue
+                elif not _copyable(child):
+                    self.auto_excluded.append(rel)
                     ignored.add(name)
                     continue
                 if name == ".hypothesis":

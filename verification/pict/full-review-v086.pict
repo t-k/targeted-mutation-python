@@ -1,0 +1,8 @@
+IgnoreDedupe: none, same_rule_duplicate, other_rule_ignored, first_rule_ignored, all_rules_ignored
+SinceChange: modified, renamed_with_edit, renamed_only, added
+CheckpointFile: absent, valid, torn_header, torn_tail, bad_status, missing_evidence
+EnvChange: none, volatile_var, stable_var
+ReportValue: plain, esc_in_literal, nan_operand, inf_operand
+ReportFormat: json, jsonl, sarif
+PytestArg: relative, eq_inside_root, eq_outside_root, value_outside_root, selector_inside_root, selector_outside_root
+TreeEntry: regular, self_symlink, fifo, unreadable_file

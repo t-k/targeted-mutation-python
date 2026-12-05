@@ -51,6 +51,24 @@ GAPS = frozenset(
         "weakened-test",
     }
 )
+NO_ID_MATCH = "no mutation candidates matched --id"
+
+
+def validate_checkpoint_result(result: dict) -> bool:
+    """Return whether a journaled verdict can be replayed without re-running."""
+    witness = result.get("witness")
+    test = result.get("test")
+    return (
+        type(result.get("status")) is str
+        and result["status"] in GAPS | {"killed", "unreached"}
+        and type(result.get("evidence")) is str
+        and type(result.get("detail", "")) is str
+        and type(result.get("has_sample", True)) is bool
+        and (test is None or type(test) is str)
+        and (witness is None or type(witness) is dict)
+    )
+
+
 INCOMPLETE = frozenset(
     {
         "error",
@@ -1313,7 +1331,7 @@ class Campaign:
                     "in --skip-killed-from"
                 )
             elif self.options.only_ids:
-                empty_reason = "no mutation candidates matched --id"
+                empty_reason = NO_ID_MATCH
             else:
                 empty_reason = "no mutation candidates matched after filtering"
         return Report(
@@ -1676,7 +1694,7 @@ class Campaign:
                             "in --skip-killed-from"
                         )
                     elif self.options.only_ids:
-                        report.empty_reason = "no mutation candidates matched --id"
+                        report.empty_reason = NO_ID_MATCH
                     else:
                         report.empty_reason = "no mutation candidates matched after filtering"
                     return report
@@ -1742,6 +1760,7 @@ class Campaign:
                         checkpoint_path,
                         identity(workspace.seed, configuration, mutants),
                         reset_on_mismatch=self.options.checkpoint_reset_on_mismatch,
+                        validate=validate_checkpoint_result,
                     )
                 else:
                     journal = nullcontext()

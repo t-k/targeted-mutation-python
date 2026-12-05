@@ -135,14 +135,71 @@ class Trial:
         )
 
 
+# pytest options whose next argument is a value rather than a test selector.
+_PYTEST_VALUE_OPTIONS = frozenset(
+    {
+        "-c",
+        "-k",
+        "-m",
+        "-o",
+        "-p",
+        "-r",
+        "-W",
+        "--basetemp",
+        "--confcutdir",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--junit-xml",
+        "--junitxml",
+        "--log-file",
+        "--override-ini",
+        "--pythonwarnings",
+        "--rootdir",
+    }
+)
+
+
+def _remap_into_snapshot(value: str, original: Path, snapshot_project: Path):
+    """Return the snapshot path for an absolute path inside the project."""
+    if not os.path.isabs(value):
+        return None
+    try:
+        candidate = Path(value).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not candidate.is_relative_to(original):
+        return None
+    return str(snapshot_project / candidate.relative_to(original))
+
+
 def _remap_test_args(
     args: tuple[str, ...], original_root: Path, snapshot_project: Path
 ) -> list[str]:
     original = original_root.resolve()
     remapped = []
+    value_expected = False
     for arg in args:
+        if value_expected:
+            # The value of an option such as ``--junitxml PATH``: keep trials
+            # inside the snapshot, and pass paths outside the project through.
+            value_expected = False
+            remapped.append(
+                _remap_into_snapshot(arg, original, snapshot_project) or arg
+            )
+            continue
+        if arg.startswith("-"):
+            name, eq, value = arg.partition("=")
+            if eq and name.startswith("--"):
+                moved = _remap_into_snapshot(value, original, snapshot_project)
+                if moved is not None:
+                    arg = f"{name}={moved}"
+            elif not eq:
+                value_expected = arg in _PYTEST_VALUE_OPTIONS
+            remapped.append(arg)
+            continue
         head, sep, tail = arg.partition("::")
-        if head and os.path.isabs(head) and not head.startswith("-"):
+        if head and os.path.isabs(head):
             candidate = Path(head).resolve()
             if candidate.is_relative_to(original):
                 rel = candidate.relative_to(original)

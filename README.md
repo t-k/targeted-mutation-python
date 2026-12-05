@@ -155,7 +155,7 @@ Each result carries an `evidence` tag (`[...]` in text):
 | Exit code | Meaning |
 | ---: | --- |
 | **`0`** | Complete run with zero unsuppressed gaps (also `--help`, `version`, and `--list`) |
-| **`1`** | Invalid CLI arguments, missing/broken `--baseline` or mismatched `--checkpoint`, or failing/inconsistent pytest baseline |
+| **`1`** | Invalid CLI arguments, `--id` matching no candidate, missing/broken `--baseline` or mismatched `--checkpoint`, or failing/inconsistent pytest baseline |
 | **`2`** | Complete run (`incomplete == 0`) with at least one unsuppressed gap (`input-gap`, `assertion-gap`, `source-survivor`, `untested-change`, `weakened-test`) |
 | **`3`** | Incomplete run (`incomplete > 0`); `--write-baseline` does not overwrite the baseline file |
 | **`130`** | Interrupted by `SIGINT` or `SIGTERM` (worker process groups are terminated and reaped; completed verdicts plus remaining `not-evaluated` entries are written with `"incomplete": true` and `"interrupted": true` in JSON/JSONL, and `--write-baseline` is skipped). Note: when running under a version-manager shim or wrapper (`pyenv`, `asdf`, `mise`, `uv run`, `poetry run`) with `timeout -s TERM`, the wrapper may exit before the underlying Python process finishes flushing partial output—invoke the virtualenv binary directly (e.g. `.venv/bin/tmtpy` or `.venv/bin/python -m targeted_mutation_python`) when callers inspect `--output` immediately on exit |
@@ -225,6 +225,7 @@ tmtpy analyze --deterministic --verify-witnesses
 tmtpy analyze src/cart.py --lines src/cart.py:10-40 --test tests/test_cart.py -- -k "discount or shipping"
 
 # Minimal CI setup: record a baseline once, then gate PRs with a compact Markdown summary and fail-on-empty guard
+# (the recording run still exits 2 when it finds gaps; the baseline file is written either way)
 tmtpy analyze --deterministic --write-baseline .tmt-baseline.json
 tmtpy analyze --deterministic --baseline .tmt-baseline.json --fail-on-empty --format markdown --markdown-summary --output tmt-summary.md
 
@@ -274,7 +275,7 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 | `--undo-changes` | `false` | Also revert diff blocks in selected modified tracked Python files back to `--since` (requires `--since`; newly added or deleted files are not reverted) |
 | `--no-weakened-tests` | `false` | Skip replaying current gaps against test files restored from `--since` |
 | `--exclude <GLOB>` | — | Exclude matching repository-relative source paths from discovery (repeatable) |
-| `--copy-exclude <GLOB>` | — | Exclude matching files or directories when snapshotting the project workspace (repeatable) |
+| `--copy-exclude <GLOB>` | — | Exclude matching files or directories when snapshotting the project workspace (repeatable). Symlink loops, FIFOs, sockets, device files, and unreadable files or directories are skipped automatically and listed in `snapshot_excluded` |
 | `--copy-include <GLOB>` | — | Override automatic Cargo `target/` and `.hypothesis` snapshot exclusions for matching repository-relative paths or globs (repeatable; does not override `--copy-exclude` or other default omits) |
 
 #### Profiles & Filtering
@@ -284,7 +285,7 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 | `--mutators <PROFILE>` | `targeted` | Select `targeted`, `conventional`, `full`, or `source-only` |
 | `--full` / `--source-only` / `--conventional` | — | Shorthand flags for `--mutators` (mutually exclusive) |
 | `--exclude-rule <RULE>` | — | Exclude a specific rule name from evaluation (repeatable; validated against known rules at startup; also accepts `string-literal:messages` to skip `str`/`bytes` literals inside `raise`, `assert` messages, `warnings.warn`, logger messages, and `extra={...}` structured log keys) |
-| `--id <ID>` | — | Evaluate only the specified mutation ID(s) (repeatable; useful for re-checking a single finding from JSON output) |
+| `--id <ID>` | — | Evaluate only the specified mutation ID(s) (repeatable; useful for re-checking a single finding from JSON output). Exits with code `1` when no candidate matches, so a stale or mistyped ID cannot pass as a clean re-check |
 | `--list` | `false` | List static mutation candidates without running pytest (observation-synthesized thresholds/margins require a live run) |
 | `--fail-on-empty` | `false` | Exit with code `1` when no sites, candidates, or reached mutations are evaluated (recommended for strict CI gates) |
 
@@ -319,12 +320,12 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 | `--show-unreached` | `false` | Include `UNREACHED` edits in `text` output |
 | `--baseline <FILE>` | — | Suppress known finding IDs recorded in `<FILE>` (accepts both legacy string IDs and structured entries with optional `"reason"`) |
 | `--skip-killed-from <FILE>` | — | Skip mutation IDs already marked `killed` in a prior `--format json` or `--format jsonl` report whose `file_digests` match the current snapshot (repeatable; stale or legacy reports without `file_digests` are safely re-evaluated with a stderr warning; bypassed by `--audit`) |
-| `--sample-prior-killed <N>` | `0` | Deterministically select up to `<N>` mutations skipped by `--skip-killed-from` and force live re-execution (bypassing prior skip, checkpoint reuse, and `--deterministic` pruning) |
+| `--sample-prior-killed <N>` | `0` | Deterministically select up to `<N>` mutations skipped by `--skip-killed-from` and force live re-execution (bypassing prior skip, checkpoint reuse, and `--deterministic` pruning). Passing it on the command line without `--skip-killed-from` is a usage error |
 | `--ignore-likely-equivalent` | `false` | Do not fail with exit code `2` solely for gaps annotated as `likely_equivalent` (gate only; findings remain reported and `weakened-test` is never ignored) |
 | `--write-baseline <FILE>` | — | Atomically write current gap entries (with `id`, location, rule, expression, mutation, and preserved `"reason"` fields; excluding inline `# tmt:ignore`) to `<FILE>` when `exit_code != 3`. Preserves existing non-empty baselines when 0 candidates are evaluated and merges out-of-scope entries during partial runs unless `--replace-baseline` is passed |
 | `--replace-baseline` | `false` | Replace the entire `--write-baseline` file instead of preserving out-of-scope entries or guarding empty runs |
 | `--shard <INDEX/COUNT>` | `0/1` | Partition candidate IDs deterministically (`int(id, 16) % COUNT == INDEX`, `0 <= INDEX < COUNT`) |
-| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan (reusable across `-j/--jobs` changes). Incomplete verdicts (`error`, `timeout`, or interrupted `not-evaluated` items) are never cached, so re-running with the same `--checkpoint` reuses completed results and re-evaluates only remaining or incomplete mutations |
+| `--checkpoint <FILE>` | — | Lock and resume completed verdicts from an append-only JSONL journal bound to the exact snapshot, interpreter, environment, baseline signature, observations, and edit plan (reusable across `-j/--jobs` changes). The environment fingerprint covers every variable the tests can see, so a change to any of them (including `SSH_AUTH_SOCK` after a new login, or CI variables such as `GITHUB_RUN_ATTEMPT`) invalidates the journal; only a few shell/terminal session variables (`SHLVL`, `OLDPWD`, `TERM_SESSION_ID`, `TMUX`, `SSH_CONNECTION`, …) are ignored, and those are also removed from the test environment. Use `--checkpoint-reset-on-mismatch` to start over automatically, or `env -i` / a fixed environment to resume across sessions. Malformed records are rejected before any mutation runs, and a header cut off by a crash is rewritten. Incomplete verdicts (`error`, `timeout`, or interrupted `not-evaluated` items) are never cached, so re-running with the same `--checkpoint` reuses completed results and re-evaluates only remaining or incomplete mutations |
 | `--checkpoint-reset-on-mismatch` | `false` | Warn and reset `--checkpoint` instead of exiting with code `1` when its campaign identity no longer matches |
 | `-q, --quiet` | `false` | Suppress progress updates and advisory warnings on `stderr` |
 | `--no-config` | `false` | Ignore `[tool.tmt]` defaults in `pyproject.toml` |
@@ -394,10 +395,9 @@ python -m pip install -e . ruff
 python -m pytest
 ruff check .
 
-# Combinatorial PICT seed checks (5 models under verification/pict/)
-for model in campaign copy-paths fast-paths forkserver probe-paths; do
-  pict "verification/pict/${model}.pict" "/e:verification/pict/${model}.seed.tsv" > "/tmp/${model}.tsv"
-  python3 scripts/pict-check "/tmp/${model}.tsv" "verification/pict/${model}.seed.tsv"
+# Combinatorial PICT seed checks (every model under verification/pict/)
+for seed in verification/pict/*.seed.tsv; do
+  python3 scripts/pict-check "${seed%.seed.tsv}.tsv" "$seed"
 done
 
 # TLA+ / TLC protocol verification (baseline gating, worker waits, and forkserver ownership)

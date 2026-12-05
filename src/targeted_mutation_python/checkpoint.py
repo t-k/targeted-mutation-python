@@ -10,6 +10,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -39,6 +40,10 @@ EDITABLE_DOT_OMIT = frozenset(
     }
 )
 
+# Variables left out of the campaign identity. The runner removes exactly the
+# same names from every worker's environment, so a test can never observe a
+# value the identity ignores. Do not add a name here that tests may rely on
+# (for example SSH_AUTH_SOCK or CI variables): it would vanish from the tests.
 VOLATILE_ENV = frozenset(
     {
         "SHLVL",
@@ -112,7 +117,8 @@ def identity(root, configuration, edits):
     text(sys.executable)
     file(Path(sys.executable).resolve())
     distributions = sorted(
-        (dist.name, dist.version) for dist in importlib.metadata.distributions()
+        (dist.name or "", dist.version or "")
+        for dist in importlib.metadata.distributions()
     )
     text(json.dumps(distributions))
     for editable in _editable_roots(root):
@@ -161,6 +167,19 @@ def identity(root, configuration, edits):
     return digest.hexdigest()
 
 
+_HEADER_LEAD = b'{"schema":1,"identity":"'
+_HEADER_REST = re.compile(rb'[0-9a-f]*"?')
+
+
+def _is_torn_header(line: bytes) -> bool:
+    """Return whether an unterminated line is a cut-off checkpoint header."""
+    if _HEADER_LEAD.startswith(line):
+        return True
+    return line.startswith(_HEADER_LEAD) and bool(
+        _HEADER_REST.fullmatch(line[len(_HEADER_LEAD) :])
+    )
+
+
 class Checkpoint:
     def __init__(
         self,
@@ -168,10 +187,12 @@ class Checkpoint:
         campaign_identity: str,
         *,
         reset_on_mismatch: bool = False,
+        validate=None,
     ):
         self.path = path
         self.identity = campaign_identity
         self.reset_on_mismatch = reset_on_mismatch
+        self.validate = validate
         self.reset = False
         self.records = {}
         self.handle = None
@@ -203,7 +224,15 @@ class Checkpoint:
             self._append(header)
             return
         if not first.endswith(b"\n"):
-            raise ValueError(f"corrupt checkpoint: {self.path}")
+            # A crash while writing the header leaves an unterminated prefix of
+            # it and no record, so nothing is lost by starting over. Anything
+            # else is some other file and must not be overwritten.
+            if not _is_torn_header(first):
+                raise ValueError(f"corrupt checkpoint: {self.path}")
+            handle.seek(0)
+            handle.truncate(0)
+            self._append(header)
+            return
         decoded = self._decode(first)
         if decoded != header:
             is_valid_header = (
@@ -238,6 +267,7 @@ class Checkpoint:
                 or not isinstance(row["id"], str)
                 or not isinstance(row["result"], dict)
                 or row["id"] in self.records
+                or (self.validate is not None and not self.validate(row["result"]))
             ):
                 raise ValueError(f"corrupt checkpoint record: {self.path}")
             self.records[row["id"]] = row["result"]

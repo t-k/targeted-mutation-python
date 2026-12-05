@@ -70,7 +70,9 @@ class Taps:
         self.active_fixture_scope = None
         self.phase = contextvars.ContextVar("phase", default=None)
         self.context = contextvars.ContextVar("test", default=None)
-        self.lock = threading.Lock()
+        # Reentrant: a finalizer that runs instrumented code while a tap holds
+        # the lock must not deadlock the test (which would look like a kill).
+        self.lock = threading.RLock()
 
     def constant_rhs(self, site, value, literal):
         with self.lock:
@@ -1042,14 +1044,18 @@ def _is_benign_non_python_popen(audit_args, project_root: Path) -> bool:
     if not isinstance(first, str):
         return False
     exe_str = executable if isinstance(executable, str) else first
-    if os.path.sep in exe_str:
-        resolved_exe = Path(exe_str).resolve()
-    else:
-        found = __import__("shutil").which(exe_str)
-        if not found:
+    try:
+        if os.path.sep in exe_str:
+            resolved_exe = Path(exe_str).resolve()
+        else:
+            found = __import__("shutil").which(exe_str)
+            if not found:
+                return False
+            resolved_exe = Path(found).resolve()
+        if resolved_exe.is_relative_to(project_root.resolve()):
             return False
-        resolved_exe = Path(found).resolve()
-    if resolved_exe.is_relative_to(project_root.resolve()):
+    except (OSError, RuntimeError, ValueError):
+        # An audit hook must never raise into the test's own Popen call.
         return False
     cmd = resolved_exe.name
     if cmd not in SAFE_NON_PYTHON_BINARIES:
@@ -1688,7 +1694,7 @@ def main():
                 if not found:
                     return False
                 resolved_exe = Path(found).resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             return False
         if resolved_exe != worker_python:
             return False

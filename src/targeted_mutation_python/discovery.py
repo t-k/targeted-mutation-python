@@ -1127,6 +1127,18 @@ def _local_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[
     return frozenset(names)
 
 
+_UNMUTATED_NODES = (
+    ast.JoinedStr,
+    ast.FormattedValue,
+    ast.pattern,
+    *(
+        getattr(ast, name)
+        for name in ("TemplateStr", "Interpolation")
+        if hasattr(ast, name)
+    ),
+)
+
+
 def discover(source: Source, profile: str) -> list[Site]:
     tree = ast.parse(source.text, filename=source.path)
     log_aliases, warning_aliases, warn_names = _collect_message_imports(tree)
@@ -1258,7 +1270,7 @@ def discover(source: Source, profile: str) -> list[Site]:
             scope = (*scope, node.name)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 shadowed = shadowed | _local_bound_names(node)
-        if isinstance(node, (ast.JoinedStr, ast.FormattedValue, ast.pattern)):
+        if isinstance(node, _UNMUTATED_NODES):
             return
         probe = (
             isinstance(node, ast.Compare)
@@ -1627,14 +1639,32 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
             edits.extend(targeted_proposals(site, op, observation))
     if site.full:
         edits.extend(source_proposals(site))
-    unique = {}
+    return _merge_same_replacement(edits)
+
+
+def _merge_same_replacement(edits: list[Edit]) -> list[Edit]:
+    """Keep one edit per replacement text without leaking ignores across rules.
+
+    A suppression is inherited only between candidates of the same rule (for
+    example duplicate boolean operands). When candidates of different rules
+    produce the same mutant, the mutant stays live unless every one of those
+    rules is suppressed.
+    """
+    groups: dict[str, dict[str, Edit]] = {}
     for edit in edits:
-        existing = unique.get(edit.replacement)
+        by_rule = groups.setdefault(edit.replacement, {})
+        existing = by_rule.get(edit.rule)
         if existing is None:
-            unique[edit.replacement] = edit
+            by_rule[edit.rule] = edit
         elif existing.ignore is None and edit.ignore is not None:
-            unique[edit.replacement] = replace(existing, ignore=edit.ignore)
-    return list(unique.values())
+            by_rule[edit.rule] = replace(existing, ignore=edit.ignore)
+    merged = []
+    for by_rule in groups.values():
+        candidates = list(by_rule.values())
+        merged.append(
+            next((edit for edit in candidates if edit.ignore is None), candidates[0])
+        )
+    return merged
 
 
 def targeted_proposals(site: Site, op: str, observation: Observation) -> list[Edit]:

@@ -1,0 +1,708 @@
+"""Regression and PICT matrix tests for the v0.8.6 full-project review fixes."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from targeted_mutation_python import cli
+from targeted_mutation_python.campaign import (
+    Report,
+    Result,
+    validate_checkpoint_result,
+)
+from targeted_mutation_python.checkpoint import VOLATILE_ENV, Checkpoint, identity
+from targeted_mutation_python.discovery import discover, load_source, proposals
+from targeted_mutation_python.model import Edit
+from targeted_mutation_python.report import render
+from targeted_mutation_python.runner import _remap_test_args
+from targeted_mutation_python.scope import changed
+from targeted_mutation_python.worker import Taps, _is_benign_non_python_popen
+from targeted_mutation_python.workspace import Workspace
+
+REPO = Path(__file__).resolve().parents[1]
+PICT_TSV = REPO / "verification" / "pict" / "full-review-v086.tsv"
+
+
+def _load_pict_rows() -> list[dict[str, str]]:
+    with PICT_TSV.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    )
+
+
+def _init_repo(root: Path, files: dict[str, str]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "baseline")
+
+
+# --- R-1: tmt:ignore must not leak across rules when candidates are merged ---
+
+IGNORE_SOURCES = {
+    "none": "def f(a):\n    return a and None\n",
+    "same_rule_duplicate": (
+        "def f(a):\n"
+        "    return (\n"
+        "        a\n"
+        "        and a  # tmt:ignore[boolean-operand] dup\n"
+        "    )\n"
+    ),
+    "other_rule_ignored": (
+        "def f(a):\n    return a and None  # tmt:ignore[return-value] why\n"
+    ),
+    "first_rule_ignored": (
+        "def f(a):\n    return a and None  # tmt:ignore[boolean-operand] why\n"
+    ),
+    "all_rules_ignored": (
+        "def f(a):\n"
+        "    return a and None  # tmt:ignore[boolean-operand, return-value] why\n"
+    ),
+}
+
+
+def _edits(root: Path, body: str) -> list[Edit]:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "m.py"
+    path.write_text(body, encoding="utf-8")
+    source = load_source(path, root)
+    return [edit for site in discover(source, "full") for edit in proposals(site)]
+
+
+def check_ignore_dedupe(case: str, tmp: Path) -> None:
+    edits = _edits(tmp, IGNORE_SOURCES[case])
+    replacements = [edit.replacement for edit in edits]
+    assert len(replacements) == len(set(replacements))
+    by_replacement = {edit.replacement: edit for edit in edits}
+    if case == "same_rule_duplicate":
+        dropped = by_replacement["(a)"]
+        assert dropped.rule == "boolean-operand"
+        assert dropped.ignore == "dup"
+        return
+    shared = by_replacement["(None)"]
+    if case == "none":
+        assert shared.ignore is None
+        assert shared.rule == "boolean-operand"
+    elif case == "other_rule_ignored":
+        assert shared.ignore is None
+        assert shared.rule == "boolean-operand"
+        assert by_replacement["(True)"].ignore == "why"
+    elif case == "first_rule_ignored":
+        assert shared.ignore is None
+        assert shared.rule == "return-value"
+        assert by_replacement["(a)"].ignore == "why"
+    else:
+        assert case == "all_rules_ignored"
+        assert shared.ignore == "why"
+        assert shared.rule == "boolean-operand"
+
+
+@pytest.mark.parametrize("case", sorted(IGNORE_SOURCES))
+def test_ignore_is_scoped_to_its_own_rule_when_candidates_merge(tmp_path, case):
+    check_ignore_dedupe(case, tmp_path)
+
+
+# --- R-2: --since scopes a renamed file to its changed lines only ---
+
+BODY = "".join(f"def f{n}(x):\n    return x >= {n}\n" for n in range(20))
+
+
+def check_since_change(case: str, tmp: Path) -> None:
+    root = tmp / "repo"
+    _init_repo(root, {"a.py": BODY})
+    edited = BODY.replace("return x >= 10\n", "return x >= 1000\n")
+    edited_line = BODY[: BODY.index("return x >= 10\n")].count("\n") + 1
+    if case == "modified":
+        (root / "a.py").write_text(edited, encoding="utf-8")
+        lines, _ = changed(root, "HEAD")
+        assert lines == {"a.py": [(edited_line, edited_line)]}
+    elif case == "renamed_with_edit":
+        _git(root, "mv", "a.py", "b.py")
+        (root / "b.py").write_text(edited, encoding="utf-8")
+        lines, _ = changed(root, "HEAD")
+        assert lines == {"b.py": [(edited_line, edited_line)]}
+    elif case == "renamed_only":
+        _git(root, "mv", "a.py", "b.py")
+        lines, _ = changed(root, "HEAD")
+        assert lines == {"b.py": []}
+    else:
+        assert case == "added"
+        (root / "new.py").write_text("def g(x):\n    return x > 1\n", encoding="utf-8")
+        _git(root, "add", "new.py")
+        lines, _ = changed(root, "HEAD")
+        assert lines == {"new.py": [(1, 2)]}
+
+
+@pytest.mark.parametrize(
+    "case", ["modified", "renamed_with_edit", "renamed_only", "added"]
+)
+def test_since_scopes_renamed_file_to_changed_lines(tmp_path, case):
+    check_since_change(case, tmp_path)
+
+
+def test_since_keeps_committed_rename_scoped_to_changed_lines(tmp_path):
+    root = tmp_path / "repo"
+    _init_repo(root, {"a.py": BODY})
+    _git(root, "mv", "a.py", "b.py")
+    (root / "b.py").write_text(
+        BODY.replace("return x >= 3\n", "return x >= 300\n"), encoding="utf-8"
+    )
+    _git(root, "commit", "-q", "-am", "rename")
+    lines, _ = changed(root, "HEAD~1")
+    assert lines == {"b.py": [(8, 8)]}
+
+
+# --- R-3 / R-4: checkpoint recovery and record validation ---
+
+GOOD_RESULT = {
+    "status": "killed",
+    "evidence": "source-replay",
+    "detail": "",
+    "witness": None,
+    "has_sample": False,
+    "test": None,
+}
+
+
+def check_checkpoint_file(case: str, tmp: Path) -> None:
+    tmp.mkdir(parents=True, exist_ok=True)
+    path = tmp / "journal.jsonl"
+    header = json.dumps({"schema": 1, "identity": "abc"}, separators=(",", ":"))
+    good = json.dumps({"id": "m1", "result": GOOD_RESULT}, separators=(",", ":"))
+
+    def opened():
+        return Checkpoint(path, "abc", validate=validate_checkpoint_result)
+
+    if case == "absent":
+        with opened() as journal:
+            assert journal.records == {}
+            journal.store("m1", GOOD_RESULT)
+    elif case == "valid":
+        path.write_text(f"{header}\n{good}\n", encoding="utf-8")
+        with opened() as journal:
+            assert journal.records == {"m1": GOOD_RESULT}
+        return
+    elif case == "torn_header":
+        path.write_text(header[:9], encoding="utf-8")
+        with opened() as journal:
+            assert journal.records == {}
+            assert journal.reset is False
+            journal.store("m1", GOOD_RESULT)
+    elif case == "torn_tail":
+        path.write_text(f"{header}\n{good}\n{good[:11]}", encoding="utf-8")
+        with opened() as journal:
+            assert journal.records == {"m1": GOOD_RESULT}
+        assert path.read_text(encoding="utf-8") == f"{header}\n{good}\n"
+        return
+    else:
+        broken = dict(GOOD_RESULT)
+        if case == "bad_status":
+            broken["status"] = "bogus"
+        else:
+            assert case == "missing_evidence"
+            del broken["evidence"]
+        row = json.dumps({"id": "m1", "result": broken}, separators=(",", ":"))
+        path.write_text(f"{header}\n{row}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="corrupt checkpoint record"):
+            with opened():
+                pass
+        return
+    with opened() as journal:
+        assert journal.records == {"m1": GOOD_RESULT}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["absent", "valid", "torn_header", "torn_tail", "bad_status", "missing_evidence"],
+)
+def test_checkpoint_recovers_torn_header_and_rejects_bad_records(tmp_path, case):
+    check_checkpoint_file(case, tmp_path)
+
+
+def test_checkpoint_complete_garbage_header_is_still_corrupt(tmp_path):
+    path = tmp_path / "journal.jsonl"
+    path.write_text("not json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupt checkpoint"):
+        with Checkpoint(path, "abc"):
+            pass
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {**GOOD_RESULT, "status": "not-evaluated"},
+        {**GOOD_RESULT, "status": 1},
+        {**GOOD_RESULT, "evidence": None},
+        {**GOOD_RESULT, "detail": 3},
+        {**GOOD_RESULT, "has_sample": "yes"},
+        {**GOOD_RESULT, "test": 5},
+        {**GOOD_RESULT, "witness": "text"},
+    ],
+)
+def test_validate_checkpoint_result_rejects_malformed_fields(result):
+    assert validate_checkpoint_result(GOOD_RESULT)
+    assert validate_checkpoint_result({"status": "unreached", "evidence": "static"})
+    assert validate_checkpoint_result({**GOOD_RESULT, "witness": {"assertion": "x"}})
+    assert validate_checkpoint_result({**GOOD_RESULT, "test": "tests/t.py::test_x"})
+    assert not validate_checkpoint_result(result)
+
+
+# --- R-5: identity ignores per-session environment variables only ---
+
+
+def check_env_change(case: str, tmp: Path, monkeypatch) -> None:
+    project = tmp / "identity-project"
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "m.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("TERM_SESSION_ID", "session-1")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.1")
+    before = identity(project, {"mode": "test"}, [])
+    if case == "volatile_var":
+        monkeypatch.setenv("TERM_SESSION_ID", "session-2")
+    elif case == "stable_var":
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.2")
+    after = identity(project, {"mode": "test"}, [])
+    assert (before == after) is (case != "stable_var")
+
+
+@pytest.mark.parametrize("case", ["none", "volatile_var", "stable_var"])
+def test_identity_ignores_only_session_environment(tmp_path, monkeypatch, case):
+    check_env_change(case, tmp_path, monkeypatch)
+
+
+def test_identity_ignores_exactly_what_workers_do_not_receive():
+    """A name may be left out of the identity only if workers never see it."""
+    source = (REPO / "src" / "targeted_mutation_python" / "runner.py").read_text(
+        encoding="utf-8"
+    )
+    assert source.count("if k not in VOLATILE_ENV") == 2
+    for name in ("SSH_AUTH_SOCK", "COLUMNS", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        assert name not in VOLATILE_ENV
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"",
+        b"{",
+        b'{"schema":1,"identity":"',
+        b'{"schema":1,"identity":"0a1f',
+        b'{"schema":1,"identity":"0a1f"',
+    ],
+)
+def test_torn_header_prefixes_are_recovered(tmp_path, line):
+    path = tmp_path / "journal.jsonl"
+    path.write_bytes(line)
+    with Checkpoint(path, "0a1f") as journal:
+        assert journal.records == {}
+    assert path.read_bytes() == b'{"schema":1,"identity":"0a1f"}\n'
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"my notes",
+        b'{"schema": 1, "identity": "0a1f"}',
+        b'{"schema":1,"identity":"0a1f"} trailing',
+        b'{"schema":2',
+        b'{"name": "package"',
+    ],
+)
+def test_unterminated_foreign_file_is_never_overwritten(tmp_path, line):
+    path = tmp_path / "other.txt"
+    path.write_bytes(line)
+    with pytest.raises(ValueError, match="corrupt checkpoint"):
+        with Checkpoint(path, "0a1f", reset_on_mismatch=True):
+            pass
+    assert path.read_bytes() == line
+
+
+# --- R-6: reports are strict JSON without terminal escapes ---
+
+ESC_LITERAL = "x == '\x1b]0;evil\x07\x1b[31mred'"
+
+
+def _reject_constant(token):
+    raise AssertionError(f"non-strict JSON token: {token}")
+
+
+def _strict_loads(text: str):
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def check_report(value: str, fmt: str, tmp: Path) -> None:
+    expression = ESC_LITERAL if value == "esc_in_literal" else "x >= 5000"
+    replacement = (
+        "(x != '\x1b]0;evil\x07')" if value == "esc_in_literal" else "(x > 5000)"
+    )
+    edit = Edit(
+        "id1", "src/m.py", 2, 5, 2, 15, 0, 10, expression, replacement,
+        "comparison-operator",
+    )
+    operands = {
+        "plain": (1.5, 2.0, "tests/t.py::test_x"),
+        "esc_in_literal": (1.5, 2.0, "tests/t.py::test_x"),
+        "nan_operand": (float("nan"), 2.0, "tests/t.py::test_x"),
+        "inf_operand": (float("inf"), float("-inf"), "tests/t.py::test_x"),
+    }[value]
+    report = Report(
+        results=[Result(
+                edit, "source-survivor", "source-replay", observed_operands=operands
+            )],
+        sites=1,
+        tests=1,
+    )
+    text = render(report, fmt, tmp)
+    assert "\x1b" not in text and "\x07" not in text
+    if fmt == "jsonl":
+        rows = [_strict_loads(line) for line in text.splitlines()]
+        record = rows[0]
+    elif fmt == "json":
+        record = _strict_loads(text)["results"][0]
+    else:
+        sarif_result = _strict_loads(text)["runs"][0]["results"][0]
+        message = sarif_result["message"]["text"]
+        assert not any(ord(char) < 0x20 or ord(char) == 0x7F for char in message)
+        if value == "esc_in_literal":
+            assert "evil" not in message
+            assert "red" in message
+        else:
+            assert "x >= 5000 → (x > 5000)" in message
+        return
+    if value == "nan_operand":
+        assert record["operands"] == [["float", "nan"], ["float", 2.0]]
+    elif value == "inf_operand":
+        assert record["operands"] == [["float", "inf"], ["float", "-inf"]]
+    else:
+        assert record["operands"] == [["float", 1.5], ["float", 2.0]]
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl", "sarif"])
+@pytest.mark.parametrize(
+    "value", ["plain", "esc_in_literal", "nan_operand", "inf_operand"]
+)
+def test_reports_are_strict_json_without_escapes(tmp_path, value, fmt):
+    check_report(value, fmt, tmp_path)
+
+
+# --- R-7: absolute paths in pytest arguments ---
+
+
+def check_pytest_arg(case: str, tmp: Path) -> None:
+    root = tmp / "real"
+    snap = tmp / "snap"
+    outside = tmp / "elsewhere"
+    for directory in (root / "tests", snap, outside):
+        directory.mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "test_a.py").write_text("", encoding="utf-8")
+    (outside / "test_b.py").write_text("", encoding="utf-8")
+    real = root.resolve()
+
+    def remap(*args: str) -> list[str]:
+        return _remap_test_args(args, root, snap)
+
+    if case == "relative":
+        assert remap("tests/test_a.py", "-x") == ["tests/test_a.py", "-x"]
+    elif case == "eq_inside_root":
+        assert remap(f"--junitxml={real}/out.xml", f"--ignore={real}/tests") == [
+            f"--junitxml={snap}/out.xml",
+            f"--ignore={snap}/tests",
+        ]
+    elif case == "eq_outside_root":
+        assert remap("--junitxml=/dev/null", f"--rootdir={outside}") == [
+            "--junitxml=/dev/null",
+            f"--rootdir={outside}",
+        ]
+    elif case == "value_outside_root":
+        assert remap("--junitxml", "/dev/null", "-c", "/etc/hosts") == [
+            "--junitxml",
+            "/dev/null",
+            "-c",
+            "/etc/hosts",
+        ]
+        assert remap("--junitxml", f"{real}/out.xml") == [
+            "--junitxml",
+            f"{snap}/out.xml",
+        ]
+    elif case == "selector_inside_root":
+        assert remap(f"{real}/tests/test_a.py::test_x") == [
+            f"{snap}/tests/test_a.py::test_x"
+        ]
+    else:
+        assert case == "selector_outside_root"
+        with pytest.raises(ValueError, match="outside project"):
+            remap(f"{outside}/test_b.py")
+        with pytest.raises(ValueError, match="outside project"):
+            remap("-x", f"{outside}/test_b.py")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "relative",
+        "eq_inside_root",
+        "eq_outside_root",
+        "value_outside_root",
+        "selector_inside_root",
+        "selector_outside_root",
+    ],
+)
+def test_remap_handles_absolute_option_values(tmp_path, case):
+    check_pytest_arg(case, tmp_path)
+
+
+def test_remap_leaves_non_path_option_values_alone(tmp_path):
+    root = tmp_path / "real"
+    root.mkdir()
+    args = ("-k", "a=/b", "--opt=value", "-o", "cache_dir=/x", "--tb=short")
+    assert _remap_test_args(args, root, tmp_path / "snap") == list(args)
+
+
+# --- R-8: special entries are skipped instead of aborting the snapshot ---
+
+
+def check_tree_entry(case: str, tmp: Path) -> None:
+    root = tmp / "tree"
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    special = root / "src" / "special"
+    if case == "self_symlink":
+        special.symlink_to("special")
+    elif case == "fifo":
+        os.mkfifo(special)
+    elif case == "unreadable_file":
+        if os.geteuid() == 0:
+            return
+        special.write_text("secret\n", encoding="utf-8")
+        special.chmod(0)
+    storage = tmp / "storage"
+    storage.mkdir(parents=True, exist_ok=True)
+    workspace = Workspace(root, storage)
+    try:
+        workspace.prepare()
+    finally:
+        if case == "unreadable_file":
+            special.chmod(0o600)
+    assert (workspace.seed / "src" / "m.py").read_text(encoding="utf-8") == "x = 1\n"
+    if case == "regular":
+        assert workspace.auto_excluded == []
+    else:
+        assert not os.path.lexists(workspace.seed / "src" / "special")
+        assert workspace.auto_excluded == ["src/special"]
+
+
+@pytest.mark.parametrize(
+    "case", ["regular", "self_symlink", "fifo", "unreadable_file"]
+)
+def test_snapshot_skips_special_entries(tmp_path, case):
+    check_tree_entry(case, tmp_path)
+
+
+def test_snapshot_skips_unix_socket_and_unreadable_directory(tmp_path):
+    import socket
+
+    root = tmp_path / "t"
+    (root / "locked").mkdir(parents=True)
+    (root / "m.py").write_text("x = 1\n", encoding="utf-8")
+    server = socket.socket(socket.AF_UNIX)
+    previous = os.getcwd()
+    os.chdir(root)
+    try:
+        server.bind("s.sock")
+    finally:
+        os.chdir(previous)
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    workspace = Workspace(root, storage)
+    unreadable = os.geteuid() != 0
+    if unreadable:
+        (root / "locked").chmod(0)
+    try:
+        workspace.prepare()
+    finally:
+        server.close()
+        (root / "locked").chmod(0o700)
+    expected = ["locked", "s.sock"] if unreadable else ["s.sock"]
+    assert workspace.auto_excluded == expected
+    assert (workspace.seed / "m.py").is_file()
+
+
+# --- PICT matrix: every generated row runs all eight factors ---
+
+
+@pytest.mark.parametrize("row", _load_pict_rows())
+def test_pict_matrix_full_review(tmp_path, monkeypatch, row):
+    check_ignore_dedupe(row["IgnoreDedupe"], tmp_path / "ignore")
+    check_since_change(row["SinceChange"], tmp_path / "since")
+    check_checkpoint_file(row["CheckpointFile"], tmp_path / "checkpoint")
+    check_env_change(row["EnvChange"], tmp_path, monkeypatch)
+    check_report(row["ReportValue"], row["ReportFormat"], tmp_path)
+    check_pytest_arg(row["PytestArg"], tmp_path / "args")
+    check_tree_entry(row["TreeEntry"], tmp_path / "entries")
+
+
+# --- R-9: CLI contract ---
+
+PROJECT = {
+    "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+    "src/calc.py": "def ok(x: int) -> bool:\n    return x >= 10\n",
+    "tests/test_calc.py": (
+        "from calc import ok\n\n"
+        "def test_ok():\n"
+        "    assert ok(10)\n"
+        "    assert not ok(9)\n"
+    ),
+}
+
+
+def _write_project(root: Path) -> None:
+    for rel, content in PROJECT.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+@pytest.mark.parametrize("extra", [[], ["--list"]])
+def test_unmatched_id_exits_one(tmp_path, capsys, extra):
+    _write_project(tmp_path)
+    code = cli.main(
+        ["analyze", "--root", str(tmp_path), "--id", "deadbeef", "--format", "json"]
+        + extra
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "no mutation candidates matched --id" in captured.err
+    assert json.loads(captured.out)["results"] == []
+
+
+def test_matched_id_keeps_normal_exit_code(tmp_path, capsys):
+    _write_project(tmp_path)
+    assert cli.main(
+        ["analyze", "--root", str(tmp_path), "--list", "--format", "json"]
+    ) == 0
+    listed = json.loads(capsys.readouterr().out)["results"]
+    code = cli.main(
+        [
+            "analyze", "--root", str(tmp_path), "--list", "--format", "json",
+            "--id", listed[0]["id"],
+        ]
+    )
+    assert code == 0
+    assert len(json.loads(capsys.readouterr().out)["results"]) == 1
+
+
+def test_sample_prior_killed_requires_skip_killed_from(tmp_path, capsys):
+    _write_project(tmp_path)
+    code = cli.main(
+        ["analyze", "--root", str(tmp_path), "--sample-prior-killed", "2"]
+    )
+    assert code == 1
+    assert "--sample-prior-killed requires --skip-killed-from" in capsys.readouterr().err
+
+
+# --- R-10: worker instrumentation robustness ---
+
+
+def test_taps_lock_is_reentrant():
+    taps = Taps()
+    finished = []
+
+    def reenter():
+        with taps.lock:
+            taps.constant_rhs("site", 1, 1)
+        finished.append(True)
+
+    thread = threading.Thread(target=reenter, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert finished == [True]
+    assert taps.observations["site"].hits == 1
+
+
+def test_benign_popen_check_survives_symlink_loop(tmp_path):
+    loop = tmp_path / "loop"
+    loop.symlink_to("loop")
+    assert _is_benign_non_python_popen((str(loop), [str(loop)], None, None), tmp_path) is False
+    assert _is_benign_non_python_popen((None, ["bad\0name/x"], None, None), tmp_path) is False
+
+
+def test_popen_of_symlink_loop_behaves_like_plain_pytest(tmp_path):
+    _write_project(tmp_path)
+    (tmp_path / "tests" / "test_spawn.py").write_text(
+        "import subprocess\n"
+        "import pytest\n\n"
+        "def test_loop(tmp_path):\n"
+        "    loop = tmp_path / 'loop'\n"
+        "    loop.symlink_to('loop')\n"
+        "    with pytest.raises(OSError):\n"
+        "        subprocess.Popen([str(loop)])\n",
+        encoding="utf-8",
+    )
+    code = cli.main(
+        ["analyze", "--root", str(tmp_path), "--format", "json", "--quiet"]
+    )
+    assert code in (0, 2)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="t-strings need Python 3.14")
+def test_template_strings_are_not_mutation_sites(tmp_path):
+    edits = _edits(tmp_path, "def f(x):\n    return t'{x >= 10} and {x + 1}'\n")
+    assert all(edit.rule == "return-value" for edit in edits)
+
+
+# --- R-11 / R-12: release hygiene ---
+
+
+def test_version_fallback_matches_pyproject(monkeypatch):
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+
+    def missing(name):
+        raise cli.PackageNotFoundError(name)
+
+    monkeypatch.setattr(cli, "version", missing)
+    assert cli._version() == project["project"]["version"]
+
+
+def test_readme_does_not_hard_code_the_pict_model_count():
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert not re.search(r"\d+ (PICT )?models? under verification/pict", readme)
+    assert "verification/pict/*.seed.tsv" in readme
+
+
+def test_uv_lock_is_ignored():
+    ignored = (REPO / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "uv.lock" in ignored
+
+
+def test_publish_workflow_checks_tag_and_isolates_oidc():
+    text = (REPO / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+    build, publish = text.split("\n  publish:\n")
+    assert "\n  build:\n" in build
+    assert "id-token: write" not in build
+    assert "id-token: write" in publish
+    assert "python -m build" in build
+    assert "python -m build" not in publish
+    assert "pip install" not in publish
+    assert "twine check" in build
+    assert "GITHUB_REF_NAME" in build and "refs/tags/v" in build
+    assert "needs: [verify, build]" in publish
