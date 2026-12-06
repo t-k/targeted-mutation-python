@@ -1127,6 +1127,35 @@ def _local_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[
     return frozenset(names)
 
 
+def _is_dunder_name(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id == "__name__"
+
+
+def _is_dunder_main_str(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value == "__main__"
+
+
+def _is_main_guard(node: ast.AST, parent: ast.AST | None) -> bool:
+    """Return True for a top-level `if __name__ == "__main__":` guard statement."""
+    return (
+        isinstance(node, ast.If)
+        and isinstance(parent, ast.Module)
+        and isinstance(node.test, ast.Compare)
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Eq)
+        and (
+            (
+                _is_dunder_name(node.test.left)
+                and _is_dunder_main_str(node.test.comparators[0])
+            )
+            or (
+                _is_dunder_main_str(node.test.left)
+                and _is_dunder_name(node.test.comparators[0])
+            )
+        )
+    )
+
+
 _UNMUTATED_NODES = (
     ast.JoinedStr,
     ast.FormattedValue,
@@ -1265,6 +1294,7 @@ def discover(source: Source, profile: str) -> list[Site]:
         message_context: bool = False,
         dict_key_message: bool = False,
         shadowed: frozenset[str] = frozenset(),
+        in_main_guard: bool = False,
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
@@ -1326,13 +1356,14 @@ def discover(source: Source, profile: str) -> list[Site]:
         if isinstance(node, ast.Constant) and isinstance(parent, ast.Expr):
             selectable = False
         if selectable:
+            key = (".".join(scope), safe_ast_dump(node))
+            instance = occurrences[key]
+            occurrences[key] += 1
+        if selectable and not in_main_guard:
             if isinstance(parent, ast.Return) and parent.value is node:
                 node._tmt_return = True
             start, column = source.location(node.lineno, node.col_offset)
             end, end_column = source.location(node.end_lineno, node.end_col_offset)
-            key = (".".join(scope), safe_ast_dump(node))
-            instance = occurrences[key]
-            occurrences[key] += 1
             site_id = stable_id(source.path, *key, str(instance))
             ignore_start_line = node.lineno
             if (
@@ -1431,9 +1462,13 @@ def discover(source: Source, profile: str) -> list[Site]:
                     ),
                 )
             )
+        skip_main_guard_test = _is_main_guard(node, parent)
         for name, value in ast.iter_fields(node):
             if name in {"annotation", "returns", "type_params"}:
                 continue
+            child_main_guard = in_main_guard or (
+                skip_main_guard_test and name == "test"
+            )
             if isinstance(node, (ast.If, ast.IfExp, ast.While)) and name == "test":
                 child_bool = True
             elif (
@@ -1536,11 +1571,27 @@ def discover(source: Source, profile: str) -> list[Site]:
             else:
                 child_msg = False
             if isinstance(value, ast.AST):
-                visit(value, scope, node, child_bool, child_msg, shadowed=shadowed)
+                visit(
+                    value,
+                    scope,
+                    node,
+                    child_bool,
+                    child_msg,
+                    shadowed=shadowed,
+                    in_main_guard=child_main_guard,
+                )
             elif isinstance(value, list):
                 for child in value:
                     if isinstance(child, ast.AST):
-                        visit(child, scope, node, child_bool, child_msg, shadowed=shadowed)
+                        visit(
+                            child,
+                            scope,
+                            node,
+                            child_bool,
+                            child_msg,
+                            shadowed=shadowed,
+                            in_main_guard=child_main_guard,
+                        )
 
     visit(tree, ())
     return sites

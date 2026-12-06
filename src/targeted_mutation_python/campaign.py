@@ -1406,6 +1406,9 @@ class Campaign:
                 if not sites and (
                     not self.options.undo_changes or not self.selection.paths
                 ):
+                    report.ignore_warnings = self._ignore_warnings(
+                        workspace.seed, sites, []
+                    )
                     report.empty_reason = (
                         "no Python (.py) source files matched the selected scope"
                         if not self.selection.paths

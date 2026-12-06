@@ -1,0 +1,5 @@
+Profile: targeted, conventional, full, source-only
+Position: module_top, in_function, in_class, in_nested_if, elif_branch
+Form: name_eq_main, main_eq_name, name_neq_main, name_eq_other_str, name_eq_bytes, chained_eq, bool_and_guard
+GuardBody: simple_call, has_comparison, with_else
+LineScope: all_lines, guard_line_only

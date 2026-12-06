@@ -192,7 +192,7 @@ Execution work is tracked separately in `counts.mutation_replays` (overlay runs)
 
 | Rule name | Profile | Generated mutations |
 | --- | --- | --- |
-| `comparison-operator` | all | Standalone `<` ↔ `<=`, `>` ↔ `>=`, and negation (`<` ↔ `>=`, `<=` ↔ `>`, `==` ↔ `!=`). `full` and `source-only` add all remaining ordered replacements, `in` ↔ `not in`, `is` ↔ `is not`, and per-operator edits inside chained comparisons (`a < x <= b`). |
+| `comparison-operator` | all | Standalone `<` ↔ `<=`, `>` ↔ `>=`, and negation (`<` ↔ `>=`, `<=` ↔ `>`, `==` ↔ `!=`). Top-level `if __name__ == "__main__":` (and `"__main__" == __name__`) guard conditions are automatically skipped across all profiles while their bodies and `else` blocks remain mutated. `full` and `source-only` add all remaining ordered replacements, `in` ↔ `not in`, `is` ↔ `is not`, and per-operator edits inside chained comparisons (`a < x <= b`). |
 | `comparison-threshold` | `targeted`, `full` | Nearest undistinguished constant-RHS threshold: `n - 1` / `n + 1` for `int`, or adjacent IEEE-754 finite float via `math.nextafter` for `float`. |
 | `comparison-margin` | `targeted`, `full` | Nearest undistinguished variable-RHS integer margin: `a >= (b - 1)` / `a >= (b + 1)` when observed exact integers leave unit slack. |
 | `arithmetic-operator` | `full`, `source-only` | `+` ↔ `-`; `*` → `/`, `//`; `/` → `*`, `//`; `//` → `/`, `*`; `%` → `*`; `**` → `*`; `@` → `*`; `&` / `\|` / `^` swaps; `<<` ↔ `>>`. |

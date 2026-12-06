@@ -1,0 +1,11 @@
+Profile	Position	Form	GuardBody	LineScope
+targeted	module_top	name_eq_main	simple_call	all_lines
+full	module_top	name_eq_main	simple_call	all_lines
+source-only	module_top	main_eq_name	with_else	all_lines
+conventional	module_top	name_eq_main	has_comparison	guard_line_only
+targeted	in_function	name_eq_main	simple_call	all_lines
+targeted	elif_branch	name_eq_main	simple_call	all_lines
+full	module_top	name_neq_main	simple_call	all_lines
+full	module_top	name_eq_bytes	simple_call	all_lines
+full	module_top	chained_eq	simple_call	all_lines
+full	module_top	bool_and_guard	simple_call	all_lines
