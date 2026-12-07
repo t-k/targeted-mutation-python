@@ -1611,6 +1611,21 @@ class Overlay(importlib.abc.MetaPathFinder):
         )
         return spec
 
+    def find_distributions(self, *args, **kwargs):
+        if any(
+            "importlib_metadata" in (getattr(finder, "__module__", None) or "").split(".")
+            and hasattr(finder, "find_distributions")
+            for finder in sys.meta_path
+        ):
+            return ()
+        finder = getattr(importlib.machinery.PathFinder, "find_distributions", None)
+        if finder is None:
+            return ()
+        return finder(*args, **kwargs)
+
+    def invalidate_caches(self):
+        importlib.machinery.PathFinder.invalidate_caches()
+
 
 def remap_paths(root, original):
     updated = []

@@ -1,0 +1,8 @@
+Operation: version_installed, distributions_all, distributions_custom_path, version_missing, invalidate_caches_dynamic
+OverlayMode: unit_meta_path, baseline_observation, overlay_mutation
+CallSite: test_body, module_import
+ArgStyle: default, positional_context, keyword_context
+
+IF [Operation] = "invalidate_caches_dynamic" THEN [ArgStyle] = "default";
+IF [OverlayMode] <> "unit_meta_path" THEN [ArgStyle] = "default";
+IF [OverlayMode] = "unit_meta_path" THEN [CallSite] = "test_body";
