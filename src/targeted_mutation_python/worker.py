@@ -1639,6 +1639,27 @@ def remap_paths(root, original):
     sys.path[:] = [str(root), str(root / "src"), *updated]
 
 
+def _exception_lines(longrepr):
+    # pytest marks the raised exception with "E   " lines. The message is cut
+    # at 4000 characters, and long tracebacks (subprocess, deep helpers)
+    # lose exactly those lines, so keep the last block separately.
+    lines = longrepr.splitlines()
+    end = None
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].startswith("E "):
+            end = index
+            break
+    if end is None:
+        return []
+    start = end
+    while start > 0 and lines[start - 1].startswith("E "):
+        start -= 1
+    block = lines[start : end + 1]
+    if len(block) > 20:
+        block = [*block[:19], "E   ..."]
+    return [line[:500] for line in block]
+
+
 def main():
     os.environ.pop("TMT_IN_WORKER", None)
     startup_hooks = bool({"sitecustomize", "usercustomize"} & sys.modules.keys())
@@ -1880,26 +1901,6 @@ def main():
         taps.on_activate = lambda: _emit_progress_event(
             {"e": "activated", "mono": orig_monotonic()}
         )
-
-    def _exception_lines(longrepr):
-        # pytest marks the raised exception with "E   " lines. The message is cut
-        # at 4000 characters, and long tracebacks (subprocess, deep helpers)
-        # lose exactly those lines, so keep the last block separately.
-        lines = longrepr.splitlines()
-        end = None
-        for index in range(len(lines) - 1, -1, -1):
-            if lines[index].startswith("E "):
-                end = index
-                break
-        if end is None:
-            return []
-        start = end
-        while start > 0 and lines[start - 1].startswith("E "):
-            start -= 1
-        block = lines[start : end + 1]
-        if len(block) > 20:
-            block = [*block[:19], "E   ..."]
-        return [line[:500] for line in block]
 
     class Plugin:
         def __init__(self):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -298,3 +299,216 @@ def test_exception_lines_survive_a_truncated_longrepr(tmp_path):
     assert first["truncated"] is True
     assert any("FileNotFoundError" in line for line in first["exception"])
     assert "FileNotFoundError" not in first["message"]
+
+
+def test_exception_lines_takes_the_last_block_capped_and_clipped():
+    from targeted_mutation_python.worker import _exception_lines
+
+    assert _exception_lines("") == []
+    assert _exception_lines("def f():\n    pass") == []
+    text = "E   first\nsrc\nE   second\nE   third\ntrailer"
+    assert _exception_lines(text) == ["E   second", "E   third"]
+    # A block at the very start keeps its first line.
+    assert _exception_lines("E   a\nE   b") == ["E   a", "E   b"]
+    long = "\n".join(f"E   line{i}" for i in range(25))
+    capped = _exception_lines(long)
+    assert len(capped) == 20
+    assert capped[0] == "E   line0"
+    assert capped[18] == "E   line18"
+    assert capped[19] == "E   ..."
+    exact = "\n".join(f"E   line{i}" for i in range(20))
+    assert _exception_lines(exact) == exact.splitlines()
+    wide = "E   " + "x" * 600
+    assert _exception_lines(wide) == [wide[:500]]
+    # "E" must be followed by a space: other lines starting with E are source.
+    assert _exception_lines("Error: x\nEOF") == []
+
+
+def _baseline_error(exception, message="src line"):
+    trial = _trial(message)
+    trial.first_failure["exception"] = exception
+    return BaselineError("ordinary", "ordinary pytest baseline did not pass", trial)
+
+
+def test_baseline_error_lists_exception_before_traceback():
+    error = _baseline_error(["E   FileNotFoundError: x"], "def test_x():\n    boom()")
+    lines = error.format_lines()
+    index = lines.index("  E   FileNotFoundError: x")
+    assert lines[index - 1] == "first failure: t.py::test_x (call)"
+    assert lines[index + 1] == "  traceback:"
+    assert lines[index + 2] == "  def test_x():"
+    first = error.to_dict()["error"]["first_failure"]
+    assert first["exception"] == ["E   FileNotFoundError: x"]
+    assert first["message"] == "def test_x():\n    boom()"
+
+    plain = _baseline_error([], "def test_x():")
+    assert "  traceback:" not in plain.format_lines()
+    assert plain.to_dict()["error"]["first_failure"]["exception"] == []
+    legacy = _trial("m")
+    del legacy.first_failure["exception"]
+    legacy_error = BaselineError("ordinary", "s", legacy)
+    assert legacy_error.to_dict()["error"]["first_failure"]["exception"] == []
+    assert "  traceback:" not in legacy_error.format_lines()
+
+
+def _build_workspace(tmp_path: Path, **kwargs) -> tuple[Path, Workspace]:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+    (root / "build").mkdir()
+    (root / "build" / "tool").write_text("t", encoding="utf-8")
+    for index in range(7):
+        (root / "build" / f"f{index}").write_text("x", encoding="utf-8")
+    (root / "secrets").write_text("s", encoding="utf-8")
+    (tmp_path / "st").mkdir()
+    ws = Workspace(root, tmp_path / "st", **kwargs)
+    ws.prepare()
+    return root, ws
+
+
+def _missing(ws: Workspace, *texts: str, exception=()) -> tuple[dict, ...]:
+    from targeted_mutation_python.campaign import snapshot_missing_paths
+
+    trial = _trial("\n".join(texts))
+    trial.first_failure["exception"] = list(exception)
+    return snapshot_missing_paths(trial, ws)
+
+
+def test_snapshot_missing_paths_edge_cases(tmp_path):
+    root, ws = _build_workspace(tmp_path, patterns=("secrets",))
+    base = f"{tmp_path}/st/trial-q1/project"
+    build_tool = {"path": "build/tool", "excluded_by": "build", "copy_include": True}
+    # Repeated mentions are reported once; trailing slashes and sentence dots are dropped.
+    assert _missing(ws, f"'{base}/build/tool'", f"{base}/build/tool/", f"{base}/build/tool.") == (
+        build_tool,
+    )
+    # Paths only in the exception block are found too.
+    assert _missing(ws, "nothing here", exception=[f"E   FileNotFoundError: '{base}/build/tool'"]) == (
+        build_tool,
+    )
+    # Excluded but absent from the original tree: no hint.
+    assert _missing(ws, f"'{base}/build/missing'") == ()
+    # Parent traversal is never followed.
+    assert _missing(ws, f"'{base}/build/../build/tool'") == ()
+    # At most five paths are reported.
+    many = _missing(ws, *(f"'{base}/build/f{i}'" for i in range(7)))
+    assert [item["path"] for item in many] == [f"build/f{i}" for i in range(5)]
+    # A file excluded by itself is named as "it".
+    (secret,) = _missing(ws, f"'{base}/secrets'")
+    assert secret == {"path": "secrets", "excluded_by": "secrets", "copy_include": False}
+    error = BaselineError("ordinary", "s", _trial("m"), snapshot_missing=(secret,))
+    assert "(it is excluded and --copy-include cannot restore it)" in error.hint
+    build_error = BaselineError("ordinary", "s", _trial("m"), snapshot_missing=(build_tool,))
+    assert build_error.hint == (
+        "build/tool exists in the project but not in the snapshot (build/ is excluded "
+        "by default); pass --copy-include build/tool"
+    )
+
+
+def test_snapshot_missing_paths_ignores_paths_present_in_the_snapshot(tmp_path):
+    _, ws = _build_workspace(tmp_path, include_patterns=("build/tool",))
+    base = f"{tmp_path}/st/trial-q1/project"
+    assert _missing(ws, f"'{base}/build/tool'") == ()
+    assert _missing(ws, f"'{base}/build/f1'") == (
+        {"path": "build/f1", "excluded_by": "build", "copy_include": True},
+    )
+
+
+def test_snapshot_omission_covers_every_rule(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+    (root / "rust" / "target").mkdir(parents=True)
+    (root / "rust" / "Cargo.toml").write_text("", encoding="utf-8")
+    (root / "plain" / "build").mkdir(parents=True)
+    out = root / "out.json"
+    ws = Workspace(root, tmp_path / "st", excluded=(out,))
+    assert ws.snapshot_omission("./build//tool") == ("build", True)
+    assert ws.snapshot_omission(".hypothesis/examples/x") == (".hypothesis", True)
+    assert ws.snapshot_omission("rust/target/debug/x.so") == ("rust/target", True)
+    assert ws.snapshot_omission("plain/build/x") is None
+    assert ws.snapshot_omission("plain/dist/x") is None
+    assert ws.snapshot_omission("out.json") == ("out.json", False)
+    assert ws.snapshot_omission(".claude/worktrees/a/b") == (".claude/worktrees", False)
+    assert ws.snapshot_omission(".claude/settings.json") is None
+    assert ws.snapshot_omission("pkg/m.pyo") == ("pkg/m.pyo", False)
+    assert ws.snapshot_omission("docs.local/x") == ("docs.local", False)
+    assert ws.snapshot_omission("pkg/docs.local/x") is None
+
+
+def test_snapshot_missing_paths_reads_detail_and_tolerates_sparse_failures(tmp_path):
+    from targeted_mutation_python.campaign import snapshot_missing_paths
+
+    _, ws = _build_workspace(tmp_path)
+    base = f"{tmp_path}/st/trial-q1/project"
+    build_tool = ({"path": "build/tool", "excluded_by": "build", "copy_include": True},)
+    no_failure = _trial("m")
+    no_failure.first_failure = None
+    no_failure.detail = f"FileNotFoundError: '{base}/build/tool'"
+    assert snapshot_missing_paths(no_failure, ws) == build_tool
+    legacy = _trial(f"'{base}/build/tool'")
+    del legacy.first_failure["exception"]
+    assert snapshot_missing_paths(legacy, ws) == build_tool
+    # A sentence dot after an unquoted path is not part of it.
+    assert _missing(ws, f"No such file: {base}/build/tool.") == build_tool
+    # The project root itself is never reported.
+    assert _missing(ws, f"'{base}/'", f"'{base}/.'") == ()
+
+
+def test_snapshot_missing_paths_keeps_existing_dotted_names(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+    (root / "build").mkdir()
+    (root / "build" / "v1.").write_text("x", encoding="utf-8")
+    (root / "build" / "v1").write_text("y", encoding="utf-8")
+    (tmp_path / "st").mkdir()
+    ws = Workspace(root, tmp_path / "st")
+    ws.prepare()
+    base = f"{tmp_path}/st/trial-q1/project"
+    assert [item["path"] for item in _missing(ws, f"'{base}/build/v1.'")] == ["build/v1."]
+
+
+def test_snapshot_missing_paths_skips_paths_no_rule_excludes(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+    (root / "link").symlink_to(outside)
+    (tmp_path / "st").mkdir()
+    ws = Workspace(root, tmp_path / "st")
+    ws.prepare()
+    assert not os.path.lexists(ws.seed / "link")
+    base = f"{tmp_path}/st/trial-q1/project"
+    assert _missing(ws, f"'{base}/link'") == ()
+
+
+def test_baseline_error_json_omits_snapshot_missing_when_empty():
+    error = BaselineError("ordinary", "s", _trial("m"))
+    assert "snapshot_missing" not in error.to_dict()["error"]
+    assert error.hint is None
+
+
+def test_exception_lines_caps_a_block_of_twenty_one():
+    from targeted_mutation_python.worker import _exception_lines
+
+    block = "\n".join(f"E   line{i}" for i in range(21))
+    capped = _exception_lines(block)
+    assert len(capped) == 20
+    assert capped[-1] == "E   ..."
+
+
+def test_witness_failure_summary_prefers_exception_lines():
+    from targeted_mutation_python.witness import _first_failure_summary
+
+    trial = _trial("def test_x():\n    boom()")
+    trial.first_failure["exception"] = ["E   ValueError: first", "E       detail", "E   " + "z" * 200]
+    assert _first_failure_summary(trial) == "z" * 160
+    trial.first_failure["exception"] = ["E   ValueError: bad", "not an E line"]
+    assert _first_failure_summary(trial) == "ValueError: bad"
+    trial.first_failure["exception"] = []
+    trial.first_failure["message"] = "src\nE   KeyError: k\nmore"
+    assert _first_failure_summary(trial) == "KeyError: k"
+    del trial.first_failure["exception"]
+    assert _first_failure_summary(trial) == "KeyError: k"

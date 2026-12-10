@@ -220,7 +220,7 @@ def snapshot_missing_paths(trial: Trial, workspace) -> tuple[dict, ...]:
     Only paths that exist in the original tree, are absent from the snapshot
     and fall under a snapshot exclusion are reported.
     """
-    texts = [trial.detail or ""]
+    texts = [trial.detail]
     if isinstance(trial.first_failure, dict):
         texts.append(trial.first_failure.get("message") or "")
         texts.extend(trial.first_failure.get("exception") or ())
@@ -232,10 +232,11 @@ def snapshot_missing_paths(trial: Trial, workspace) -> tuple[dict, ...]:
             parts = rel.split("/")
             if ".." in parts:
                 continue
-            if rel.endswith(".") and not os.path.lexists(workspace.root / rel):
+            if not os.path.lexists(workspace.root / rel):
                 # Sentence punctuation after an unquoted path.
                 rel = rel.rstrip(".")
-            if not rel or rel in seen or len(found) >= 5:
+            # An empty rel names the project root, which the snapshot always has.
+            if rel in seen or len(found) >= 5:
                 continue
             seen.add(rel)
             if not os.path.lexists(workspace.root / rel) or os.path.lexists(
@@ -329,7 +330,7 @@ class BaselineError(RuntimeError):
                     clean_lines(self.first_failure.get("message", ""))
                 ),
                 "exception": [
-                    "".join(clean_lines(line))
+                    clean(line)
                     for line in self.first_failure.get("exception") or ()
                 ],
                 "truncated": bool(self.first_failure.get("truncated")),
@@ -476,7 +477,7 @@ class BaselineError(RuntimeError):
             label = f"{nodeid} ({when})" if nodeid else when
             lines.append(f"first failure: {label}")
             exception = [
-                "".join(clean_lines(line))
+                clean(line)
                 for line in self.first_failure.get("exception") or ()
             ]
             for line in exception:
