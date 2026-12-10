@@ -1881,6 +1881,26 @@ def main():
             {"e": "activated", "mono": orig_monotonic()}
         )
 
+    def _exception_lines(longrepr):
+        # pytest marks the raised exception with "E   " lines. The message is cut
+        # at 4000 characters, and long tracebacks (subprocess, deep helpers)
+        # lose exactly those lines, so keep the last block separately.
+        lines = longrepr.splitlines()
+        end = None
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index].startswith("E "):
+                end = index
+                break
+        if end is None:
+            return []
+        start = end
+        while start > 0 and lines[start - 1].startswith("E "):
+            start -= 1
+        block = lines[start : end + 1]
+        if len(block) > 20:
+            block = [*block[:19], "E   ..."]
+        return [line[:500] for line in block]
+
     class Plugin:
         def __init__(self):
             self.collected = ()
@@ -1900,6 +1920,7 @@ def main():
                 "nodeid": getattr(report, "nodeid", "") or "",
                 "when": getattr(report, "when", default_when) or default_when,
                 "message": longrepr[:limit],
+                "exception": _exception_lines(longrepr),
                 "truncated": len(longrepr) > limit,
             }
 

@@ -20,6 +20,10 @@ def literal(value):
 
 def _first_failure_summary(trial) -> str:
     if trial.first_failure:
+        for line in reversed(trial.first_failure.get("exception") or ()):
+            stripped = line.strip()
+            if stripped.startswith("E "):
+                return stripped[2:].strip()[:160]
         message = (trial.first_failure.get("message") or "").strip()
         for line in reversed(message.splitlines()):
             stripped = line.strip()

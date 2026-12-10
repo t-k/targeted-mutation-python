@@ -13,7 +13,13 @@ from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
-from .scope import compile_exclude_matcher, is_cargo_target_dir, is_omitted_dir
+from .scope import (
+    PACKAGE_BUILD_DIRS,
+    compile_exclude_matcher,
+    is_cargo_target_dir,
+    is_omitted_dir,
+    is_package_root,
+)
 
 
 @cache
@@ -192,6 +198,16 @@ class Workspace:
                         continue
                     ignored.add(name)
                     continue
+                if name in PACKAGE_BUILD_DIRS and is_package_root(parent, self.root):
+                    # Package build output stays out by default, but tests that run a
+                    # built CLI or read built data can bring back just what they need.
+                    if self._matches_include_directly(rel, effective_includes):
+                        continue
+                    if self._could_match_include_descendant(rel, effective_includes):
+                        partial_include_roots.add(rel)
+                        continue
+                    ignored.add(name)
+                    continue
                 if (
                     is_omitted_dir(self.root, parent, name)
                     or rel == ".claude/worktrees"
@@ -227,6 +243,38 @@ class Workspace:
                     relative = Path(link).resolve().relative_to(self.root)
                     path.unlink()
                     path.symlink_to(os.path.relpath(self.seed / relative, path.parent))
+
+    def snapshot_omission(self, rel: str) -> tuple[str, bool] | None:
+        """Return why a project-relative path is left out of the snapshot.
+
+        The result is the excluded ancestor (or the path itself) and whether
+        ``--copy-include`` can bring it back. ``None`` means no snapshot rule
+        excludes the path.
+        """
+        matches_exclude = compile_exclude_matcher(self.root, self.patterns)
+        parts = [part for part in rel.split("/") if part and part != "."]
+        parent = self.root
+        overridable: str | None = None
+        for index, name in enumerate(parts):
+            current = "/".join(parts[: index + 1])
+            child = parent / name
+            # Fixed omits still apply below an included build/ or target/, so
+            # keep walking: only report a restorable path when no fixed rule
+            # removes it again.
+            if matches_exclude(current) or child in self.excluded:
+                return current, False
+            if name == ".hypothesis" or (
+                name in PACKAGE_BUILD_DIRS and is_package_root(parent, self.root)
+            ) or is_cargo_target_dir(parent, name):
+                overridable = overridable or current
+                parent = child
+                continue
+            if is_omitted_dir(self.root, parent, name):
+                return current, False
+            if current == ".claude/worktrees" or name.endswith((".pyc", ".pyo")):
+                return current, False
+            parent = child
+        return None if overridable is None else (overridable, True)
 
     @contextmanager
     def trial(self):

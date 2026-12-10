@@ -1,0 +1,4 @@
+DirName: build, dist
+Location: root, nested_package, nested_plain
+CopyInclude: none, exact_dir, subpath_file, glob
+CopyExclude: none, dir

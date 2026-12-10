@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -210,6 +211,65 @@ _PYTEST_NO_TESTS_COLLECTED = 5
 _PYTEST_DESELECTED = re.compile(r"\b\d+ deselected\b")
 
 
+_TRIAL_PROJECT_PATH = re.compile(r"trial-[^/\s'\"]+/project/([^\s'\",:;)\]]+)")
+
+
+def snapshot_missing_paths(trial: Trial, workspace) -> tuple[dict, ...]:
+    """Find paths a failing baseline looked for that the snapshot left out.
+
+    Only paths that exist in the original tree, are absent from the snapshot
+    and fall under a snapshot exclusion are reported.
+    """
+    texts = [trial.detail or ""]
+    if isinstance(trial.first_failure, dict):
+        texts.append(trial.first_failure.get("message") or "")
+        texts.extend(trial.first_failure.get("exception") or ())
+    found: list[dict] = []
+    seen: set[str] = set()
+    for text in texts:
+        for match in _TRIAL_PROJECT_PATH.finditer(text):
+            rel = match.group(1).rstrip("/")
+            parts = rel.split("/")
+            if ".." in parts:
+                continue
+            if rel.endswith(".") and not os.path.lexists(workspace.root / rel):
+                # Sentence punctuation after an unquoted path.
+                rel = rel.rstrip(".")
+            if not rel or rel in seen or len(found) >= 5:
+                continue
+            seen.add(rel)
+            if not os.path.lexists(workspace.root / rel) or os.path.lexists(
+                workspace.seed / rel
+            ):
+                continue
+            omission = workspace.snapshot_omission(rel)
+            if omission is None:
+                continue
+            excluded_by, overridable = omission
+            found.append(
+                {"path": rel, "excluded_by": excluded_by, "copy_include": overridable}
+            )
+    return tuple(found)
+
+
+def _snapshot_missing_hint(item: dict) -> str:
+    path, excluded_by = item["path"], item["excluded_by"]
+    where = "it" if excluded_by == path else f"{excluded_by}/"
+    if item["copy_include"]:
+        # --copy-include takes globs: escape metacharacters so the suggestion
+        # matches exactly this path, and quote it for the shell.
+        pattern = shlex.quote(re.sub(r"([*?[])", r"[\1]", path))
+        return (
+            f"{path} exists in the project but not in the snapshot ({where} is excluded "
+            f"by default); pass --copy-include {pattern}"
+        )
+    return (
+        f"{path} exists in the project but not in the snapshot ({where} is excluded and "
+        "--copy-include cannot restore it); have the tests read it from the original tree, "
+        "e.g. through an environment variable"
+    )
+
+
 class BaselineError(RuntimeError):
     """Structured diagnostic for a failing or mismatched pytest baseline."""
 
@@ -227,8 +287,10 @@ class BaselineError(RuntimeError):
         elapsed_seconds: float | None = None,
         timeout_seconds: float | None = None,
         ordinary_elapsed_seconds: float | None = None,
+        snapshot_missing: tuple[dict, ...] = (),
     ):
         self.kind = kind
+        self.snapshot_missing = tuple(snapshot_missing)
         self.summary = summary
         self.first_failure = trial.first_failure
         self.detail = trial.detail
@@ -247,12 +309,12 @@ class BaselineError(RuntimeError):
         self.elapsed_seconds = elapsed_seconds
         self.timeout_seconds = timeout_seconds
         self.ordinary_elapsed_seconds = ordinary_elapsed_seconds
-        self.hint = (
-            NO_TESTS_COLLECTED_HINT
-            if trial.code == _PYTEST_NO_TESTS_COLLECTED
-            and not _PYTEST_DESELECTED.search(trial.detail)
-            else None
-        )
+        hints = [_snapshot_missing_hint(item) for item in self.snapshot_missing]
+        if trial.code == _PYTEST_NO_TESTS_COLLECTED and not _PYTEST_DESELECTED.search(
+            trial.detail
+        ):
+            hints.append(NO_TESTS_COLLECTED_HINT)
+        self.hint = "; ".join(hints) if hints else None
         super().__init__("\n".join(self.format_lines()))
 
     def to_dict(self) -> dict:
@@ -266,6 +328,10 @@ class BaselineError(RuntimeError):
                 "message": "\n".join(
                     clean_lines(self.first_failure.get("message", ""))
                 ),
+                "exception": [
+                    "".join(clean_lines(line))
+                    for line in self.first_failure.get("exception") or ()
+                ],
                 "truncated": bool(self.first_failure.get("truncated")),
             }
         error = {
@@ -278,6 +344,8 @@ class BaselineError(RuntimeError):
         }
         if self.hint is not None:
             error["hint"] = self.hint
+        if self.snapshot_missing:
+            error["snapshot_missing"] = [dict(item) for item in self.snapshot_missing]
         if self.elapsed_seconds is not None:
             error["elapsed_seconds"] = round(self.elapsed_seconds, 3)
         if self.timeout_seconds is not None:
@@ -407,6 +475,14 @@ class BaselineError(RuntimeError):
             when = self.first_failure.get("when", "call")
             label = f"{nodeid} ({when})" if nodeid else when
             lines.append(f"first failure: {label}")
+            exception = [
+                "".join(clean_lines(line))
+                for line in self.first_failure.get("exception") or ()
+            ]
+            for line in exception:
+                lines.append(f"  {line}")
+            if exception:
+                lines.append("  traceback:")
             for line in clean_lines(self.first_failure.get("message", "")):
                 if line:
                     lines.append(f"  {line}")
@@ -1491,6 +1567,7 @@ class Campaign:
                         forced_kills=runner.forced_kills,
                         elapsed_seconds=baseline_elapsed,
                         timeout_seconds=initial_timeout,
+                        snapshot_missing=snapshot_missing_paths(baseline, workspace),
                     )
                 if baseline.log_save_error is not None:
                     raise OSError(
@@ -1673,6 +1750,7 @@ class Campaign:
                         elapsed_seconds=probe_elapsed,
                         timeout_seconds=probe_timeout,
                         ordinary_elapsed_seconds=baseline_elapsed,
+                        snapshot_missing=snapshot_missing_paths(probe, workspace),
                     )
                 if probe.log_save_error is not None:
                     raise OSError(

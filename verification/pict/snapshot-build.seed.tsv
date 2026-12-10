@@ -1,0 +1,5 @@
+DirName	Location	CopyInclude	CopyExclude
+build	root	none	none
+build	root	subpath_file	none
+build	root	exact_dir	dir
+dist	nested_package	glob	none
