@@ -126,13 +126,15 @@ def test_verify_functions_collected_by_pytest_options_keep_targeted_findings(tmp
 def test_verify_functions_with_arguments_run_through_a_pytest_wrapper(tmp_path):
     root = _project(tmp_path)
     (root / "tools" / "oracle.py").write_text(
-        ORACLE.replace("def verify_clamp():", "def verify_clamp(hi):").replace(
+        ORACLE.replace("def verify_clamp():", "def verify_clamp(hi, step=1, *, lo=0, label='clamp'):").replace(
             "clamp(5, 0, 10)", "clamp(5, 0, hi)"
         ),
         encoding="utf-8",
     )
     (root / "tests").mkdir()
     (root / "tests" / "test_oracle.py").write_text(
+        "import inspect\n"
+        "\n"
         "import pytest\n"
         "\n"
         "import oracle\n"
@@ -146,9 +148,9 @@ def test_verify_functions_with_arguments_run_through_a_pytest_wrapper(tmp_path):
         "@pytest.mark.parametrize('name', ['verify_qualifies', 'verify_clamp'])\n"
         "def test_oracle(name, request):\n"
         "    function = getattr(oracle, name)\n"
-        "    kwargs = {arg: request.getfixturevalue(arg)\n"
-        "              for arg in function.__code__.co_varnames[: function.__code__.co_argcount]}\n"
-        "    function(**kwargs)\n",
+        "    parameters = inspect.signature(function).parameters.values()\n"
+        "    function(**{p.name: request.getfixturevalue(p.name)\n"
+        "                for p in parameters if p.default is inspect.Parameter.empty})\n",
         encoding="utf-8",
     )
     (root / "tests" / "conftest.py").write_text(
@@ -177,7 +179,20 @@ def test_no_collected_tests_end_to_end_points_at_script_style_recipe(tmp_path):
     assert "python_functions=" in payload["error"]["hint"]
 
 
-def _trial(code: int, *, collected=(), outcomes=()) -> Trial:
+def test_deselecting_every_test_does_not_point_at_script_style_recipe(tmp_path):
+    root = _project(tmp_path)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_pkg.py").write_text(
+        "from pkg import qualifies\n\n\ndef test_qualifies():\n    assert qualifies(5000)\n",
+        encoding="utf-8",
+    )
+    code, payload = _analyze(root, "pkg", "--test", "tests/test_pkg.py", "--", "-k", "nomatch")
+    assert code == 1
+    assert payload["error"]["pytest_exit_code"] == 5
+    assert "hint" not in payload["error"]
+
+
+def _trial(code: int, *, collected=(), outcomes=(), detail=None) -> Trial:
     return Trial(
         code=code,
         collected=tuple(collected),
@@ -186,8 +201,24 @@ def _trial(code: int, *, collected=(), outcomes=()) -> Trial:
         active=False,
         failure_after_activation=False,
         observations={},
-        detail="no tests ran in 0.01s" if code == 5 else "",
+        detail=(
+            detail
+            if detail is not None
+            else ("no tests ran in 0.01s" if code == 5 else "")
+        ),
     )
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["1 deselected in 0.01s", "=== 12 deselected in 0.20s ===", "3 skipped, 2 deselected in 0.1s"],
+)
+def test_baseline_error_hint_suppressed_when_tests_were_deselected(detail):
+    err = BaselineError(
+        "ordinary", "ordinary pytest baseline did not pass", _trial(5, detail=detail)
+    )
+    assert err.hint is None
+    assert "hint" not in err.to_dict()["error"]
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "instrumented"])

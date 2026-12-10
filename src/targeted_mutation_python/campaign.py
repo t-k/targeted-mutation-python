@@ -8,6 +8,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -204,6 +205,9 @@ NO_TESTS_COLLECTED_HINT = (
 
 # pytest.ExitCode.NO_TESTS_COLLECTED
 _PYTEST_NO_TESTS_COLLECTED = 5
+# pytest also exits 5 when -k/-m/--deselect filtered out every collected test; its summary
+# line then reports "N deselected", and the project does have tests, so no recipe hint.
+_PYTEST_DESELECTED = re.compile(r"\b\d+ deselected\b")
 
 
 class BaselineError(RuntimeError):
@@ -246,6 +250,7 @@ class BaselineError(RuntimeError):
         self.hint = (
             NO_TESTS_COLLECTED_HINT
             if trial.code == _PYTEST_NO_TESTS_COLLECTED
+            and not _PYTEST_DESELECTED.search(trial.detail)
             else None
         )
         super().__init__("\n".join(self.format_lines()))

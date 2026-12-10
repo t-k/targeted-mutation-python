@@ -264,7 +264,7 @@ tmtpy analyze --format json | tmtpy explain a1b2c3d4
 
 ### Script-style tests (no pytest test files)
 
-`tmtpy` runs pytest inside each trial, because comparison operands, activation, and per-test attribution are recorded in-process. Suites written as plain functions called from a script (for example a differential oracle whose `verify_*` functions raise `AssertionError`) do not need a separate test command: let pytest collect those functions directly, and each one becomes a node ID with full threshold synthesis and `INPUT GAP` / `ASSERTION GAP` classification. When the baseline collects no tests at all (pytest exit code `5`), `tmtpy` prints a `hint:` line (`error.hint` in JSON) pointing here.
+`tmtpy` runs pytest inside each trial, because comparison operands, activation, and per-test attribution are recorded in-process. Suites written as plain functions called from a script (for example a differential oracle whose `verify_*` functions raise `AssertionError`) do not need a separate test command: let pytest collect those functions directly, and each one becomes a node ID with full threshold synthesis and `INPUT GAP` / `ASSERTION GAP` classification. When the baseline runs no tests at all (pytest exit code `5` without any `deselected` tests), `tmtpy` prints a `hint:` line (`error.hint` in JSON) pointing here.
 
 ```sh
 # Argument-free verify_* functions in tools/oracle.py: collect them with pytest ini overrides
@@ -281,6 +281,8 @@ Functions that take arguments (shared fixtures such as a prebuilt vocabulary map
 
 ```python
 # tests/test_oracle.py (tests/conftest.py puts tools/ on sys.path)
+import inspect
+
 import pytest
 
 import oracle
@@ -294,8 +296,9 @@ def ptok_map():
 @pytest.mark.parametrize("name", ["verify_encoding_all", "verify_hf_models", "verify_ascii_pretok"])
 def test_oracle(name, request):
     function = getattr(oracle, name)
-    code = function.__code__
-    function(**{arg: request.getfixturevalue(arg) for arg in code.co_varnames[: code.co_argcount]})
+    parameters = inspect.signature(function).parameters.values()
+    # Every parameter without a default needs a fixture of the same name; defaulted ones keep their defaults.
+    function(**{p.name: request.getfixturevalue(p.name) for p in parameters if p.default is inspect.Parameter.empty})
 ```
 
 Run it with `tmtpy analyze src/pkg --test tests/test_oracle.py`. A black-box `--test-cmd` mode is intentionally not offered: a command that starts its own interpreter cannot report comparison operands or per-test activation back to `tmtpy`, so every survivor would degrade to an unclassified source replay.
