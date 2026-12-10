@@ -262,6 +262,44 @@ tmtpy explain src/shipping.py:2:12 --from report.json
 tmtpy analyze --format json | tmtpy explain a1b2c3d4
 ```
 
+### Script-style tests (no pytest test files)
+
+`tmtpy` runs pytest inside each trial, because comparison operands, activation, and per-test attribution are recorded in-process. Suites written as plain functions called from a script (for example a differential oracle whose `verify_*` functions raise `AssertionError`) do not need a separate test command: let pytest collect those functions directly, and each one becomes a node ID with full threshold synthesis and `INPUT GAP` / `ASSERTION GAP` classification. When the baseline collects no tests at all (pytest exit code `5`), `tmtpy` prints a `hint:` line (`error.hint` in JSON) pointing here.
+
+```sh
+# Argument-free verify_* functions in tools/oracle.py: collect them with pytest ini overrides
+# (the script's `if __name__ == "__main__":` block does not run on import; returned counts only raise a pytest warning)
+tmtpy analyze src/pkg --test tools/oracle.py -- -o python_files=oracle.py -o 'python_functions=verify_*'
+
+# Script dependencies that live outside the project environment (e.g. `uv run --with ... python3 tools/oracle.py`):
+# run tmtpy in that same environment so the oracle's imports resolve inside every trial
+uv run --no-project --with tiktoken==0.14.0 --with targeted-mutation \
+  tmtpy analyze src/pkg --test tools/oracle.py -- -o python_files=oracle.py -o 'python_functions=verify_*'
+```
+
+Functions that take arguments (shared fixtures such as a prebuilt vocabulary map) need a thin wrapper so pytest can supply them; parametrizing over the function names keeps one node ID per oracle function:
+
+```python
+# tests/test_oracle.py (tests/conftest.py puts tools/ on sys.path)
+import pytest
+
+import oracle
+
+
+@pytest.fixture(scope="session")
+def ptok_map():
+    return oracle.ensure_vocab_images()
+
+
+@pytest.mark.parametrize("name", ["verify_encoding_all", "verify_hf_models", "verify_ascii_pretok"])
+def test_oracle(name, request):
+    function = getattr(oracle, name)
+    code = function.__code__
+    function(**{arg: request.getfixturevalue(arg) for arg in code.co_varnames[: code.co_argcount]})
+```
+
+Run it with `tmtpy analyze src/pkg --test tests/test_oracle.py`. A black-box `--test-cmd` mode is intentionally not offered: a command that starts its own interpreter cannot report comparison operands or per-test activation back to `tmtpy`, so every survivor would degrade to an unclassified source replay.
+
 ### Option reference (`tmtpy analyze [options] [paths...] [-- pytest_args...]`)
 
 #### Target & Scope

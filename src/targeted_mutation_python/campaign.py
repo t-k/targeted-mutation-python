@@ -195,6 +195,17 @@ class Report:
         return 0
 
 
+NO_TESTS_COLLECTED_HINT = (
+    "pytest ran no tests; if the checks are plain functions in a script "
+    "(e.g. verify_* in tools/oracle.py), expose them to pytest with "
+    "--test tools/oracle.py -- -o python_files=oracle.py -o 'python_functions=verify_*' "
+    "or a thin pytest wrapper (see 'Script-style tests' in the README)"
+)
+
+# pytest.ExitCode.NO_TESTS_COLLECTED
+_PYTEST_NO_TESTS_COLLECTED = 5
+
+
 class BaselineError(RuntimeError):
     """Structured diagnostic for a failing or mismatched pytest baseline."""
 
@@ -232,6 +243,11 @@ class BaselineError(RuntimeError):
         self.elapsed_seconds = elapsed_seconds
         self.timeout_seconds = timeout_seconds
         self.ordinary_elapsed_seconds = ordinary_elapsed_seconds
+        self.hint = (
+            NO_TESTS_COLLECTED_HINT
+            if trial.code == _PYTEST_NO_TESTS_COLLECTED
+            else None
+        )
         super().__init__("\n".join(self.format_lines()))
 
     def to_dict(self) -> dict:
@@ -255,6 +271,8 @@ class BaselineError(RuntimeError):
             "detail": "\n".join(clean_lines(self.detail)) if self.detail else "",
             "truncated": self.truncated,
         }
+        if self.hint is not None:
+            error["hint"] = self.hint
         if self.elapsed_seconds is not None:
             error["elapsed_seconds"] = round(self.elapsed_seconds, 3)
         if self.timeout_seconds is not None:
@@ -329,6 +347,8 @@ class BaselineError(RuntimeError):
         if self.exit_code is not None:
             header = f"{header} (pytest exit code {self.exit_code})"
         lines = [header]
+        if self.hint is not None:
+            lines.append(f"hint: {self.hint}")
         if self.signature_diff is not None:
             lines.append(f"test difference: {clean(self.signature_diff['summary'])}")
             if self.signature_diff.get("hint"):
