@@ -48,7 +48,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.9.2"
+        return "0.10.0"
 
 
 def _silence_broken_stdout() -> None:
