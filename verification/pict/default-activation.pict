@@ -1,0 +1,8 @@
+DefaultKind: positional_const, positional_mixed, kwonly_const, lambda_const
+DefSite: module_top, class_method, nested_executed, nested_unexecuted
+ImportTiming: collection, first_test_lazy
+CallPattern: uses_default_fails, uses_default_passes, explicit_arg_passes, never_called_passes
+
+IF [DefSite] = "nested_unexecuted" THEN [CallPattern] = "never_called_passes";
+IF [DefSite] IN {"nested_executed", "nested_unexecuted"} THEN [ImportTiming] = "collection";
+IF [DefaultKind] = "lambda_const" THEN [DefSite] <> "class_method";

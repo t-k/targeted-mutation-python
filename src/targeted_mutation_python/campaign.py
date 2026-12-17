@@ -166,6 +166,8 @@ class Report:
     exit_code_override: int | None = None
     runner: str = "spawn"
     profile: str = "targeted"
+    selected_files: tuple[str, ...] = ()
+    file_candidates: dict[str, int] | None = None
     weakened_checked: int = 0
     weakened_found: int = 0
     weakened_incomplete: int = 0
@@ -716,7 +718,19 @@ def error_reason(
     if trial.transport_error:
         reason = "trial worker transport failed"
     elif trial.code not in (0, 1):
-        reason = f"pytest exited with code {trial.code}"
+        failure_msg = (
+            trial.first_failure.get("message", "")
+            if isinstance(trial.first_failure, dict)
+            else ""
+        )
+        combined = f"{failure_msg}\n{trial.detail}"
+        if trial.code == 2 and "__slots__ must be identifiers" in combined:
+            reason = (
+                "mutation produced an invalid __slots__ name during pytest "
+                "collection (non-viable mutant)"
+            )
+        else:
+            reason = f"pytest exited with code {trial.code}"
     elif trial.collected != baseline.collected:
         sig_diff = describe_signature_diff(trial, baseline, limit=3)
         diff = sig_diff["summary"] if sig_diff is not None else ""
@@ -783,10 +797,16 @@ def error_reason(
         reason = "mutation activation could not be verified (tracer lost or bytecode position unavailable)"
     elif not trial.active and (baseline.spawned or trial.spawned):
         if trace_subprocesses:
-            reason = (
-                "mutation was not activated in the main process or any traced Python "
-                "subprocess (an untraced subprocess was spawned)"
-            )
+            if _covered_in_baseline(edit, baseline) is False:
+                reason = (
+                    "mutation was not reached in the main process or any traced Python "
+                    "subprocess (0 main-process baseline hits; an untraced subprocess was spawned)"
+                )
+            else:
+                reason = (
+                    "mutation was not activated in the main process or any traced Python "
+                    "subprocess (an untraced subprocess was spawned)"
+                )
         elif _covered_in_baseline(edit, baseline) is False:
             reason = (
                 "mutation was not reached in the main process "
@@ -804,6 +824,8 @@ def error_reason(
         reason = "mutation was not activated"
     else:
         reason = f"trial ended with {run}"
+    if trial.code == 0 and not trial.active:
+        return reason
     return f"{reason}: {trial.detail}" if trial.detail else reason
 
 
@@ -950,6 +972,16 @@ def sha256_project_file(root: Path, rel_path: str) -> str | None:
             return hashlib.file_digest(handle, "sha256").hexdigest()
     except OSError:
         return None
+
+
+def _count_file_candidates(
+    selected_paths: tuple[str, ...] | list[str], edits
+) -> dict[str, int]:
+    counts = {path: 0 for path in selected_paths}
+    for edit in edits:
+        if edit.path in counts:
+            counts[edit.path] += 1
+    return counts
 
 
 def compute_file_digests(root: Path, paths) -> dict[str, str]:
@@ -1304,6 +1336,20 @@ class Campaign:
             entries.update(loaded)
         return frozenset(entries), self.options.skip_killed_ids, warnings
 
+    def _profile_file_candidates(self, all_edits) -> dict[str, int]:
+        exclude_messages = "string-literal:messages" in self.options.excluded_rules
+        active_edits = [
+            edit
+            for edit in all_edits
+            if edit.rule not in self.options.excluded_rules
+            and not (
+                exclude_messages
+                and edit.rule == "string-literal"
+                and edit.message_literal
+            )
+        ]
+        return _count_file_candidates(self.selection.paths, active_edits)
+
     def _edits_with_skipped(
         self,
         sites,
@@ -1456,6 +1502,8 @@ class Campaign:
             prior_warnings=prior_warnings,
             runner=self.options.runner,
             profile=self.options.profile,
+            selected_files=tuple(self.selection.paths),
+            file_candidates=self._profile_file_candidates(all_edits),
         )
 
     def run(self) -> Report:
@@ -1463,6 +1511,7 @@ class Campaign:
             ignore_likely_equivalent=self.options.ignore_likely_equivalent,
             runner=self.options.runner,
             profile=self.options.profile,
+            selected_files=tuple(self.selection.paths),
         )
         runner: Runner | None = None
         mutants: list[Edit] | None = None
@@ -1504,6 +1553,7 @@ class Campaign:
                     prior_warnings=prior_warnings,
                     runner=self.options.runner,
                     profile=self.options.profile,
+                    selected_files=tuple(self.selection.paths),
                 )
                 if not sites and (
                     not self.options.undo_changes or not self.selection.paths
@@ -1515,6 +1565,9 @@ class Campaign:
                         "no Python (.py) source files matched the selected scope"
                         if not self.selection.paths
                         else "no mutation sites in the selected scope"
+                    )
+                    report.file_candidates = _count_file_candidates(
+                        self.selection.paths, ()
                     )
                     return report
                 initial_timeout = (
@@ -1794,6 +1847,7 @@ class Campaign:
                 report.file_digests = compute_file_digests(
                     workspace.seed, (edit.path for edit in mutants)
                 )
+                report.file_candidates = self._profile_file_candidates(all_edits)
                 if not mutants:
                     if skipped_killed:
                         report.empty_reason = (
@@ -2776,6 +2830,16 @@ class Campaign:
                         f"killed by {nodeid}: {last_line}"
                         if nodeid and last_line
                         else (f"killed by {nodeid}" if nodeid else last_line)
+                    )
+                elif status in GAPS and trial.activation_kind == "default-defined-not-called":
+                    detail = (
+                        "default value was bound at definition time, "
+                        "but the function was not called during tests"
+                    )
+                elif status in GAPS and trial.activation_kind == "default-defined-and-called":
+                    detail = (
+                        "default value was bound at definition time and the function was called, "
+                        "but tests passed (calls may have passed explicit arguments)"
                     )
                 else:
                     detail = ""

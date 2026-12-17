@@ -1,0 +1,6 @@
+DefaultKind	DefSite	ImportTiming	CallPattern
+positional_const	module_top	collection	uses_default_fails
+positional_const	class_method	collection	explicit_arg_passes
+kwonly_const	module_top	first_test_lazy	uses_default_fails
+positional_const	nested_unexecuted	collection	never_called_passes
+positional_const	module_top	collection	never_called_passes

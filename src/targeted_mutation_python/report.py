@@ -854,6 +854,25 @@ def render_baseline_error_markdown(error) -> str:
     return "\n".join(lines)
 
 
+def _selected_files_summary(report) -> list[dict]:
+    selected = tuple(getattr(report, "selected_files", ()) or ())
+    if not selected:
+        return []
+    file_candidates = getattr(report, "file_candidates", None)
+    if file_candidates is not None:
+        return [
+            {"path": path, "candidates": int(file_candidates.get(path, 0))}
+            for path in selected
+        ]
+    if not report.results:
+        return []
+    counts_by_path = Counter(result.edit.path for result in report.results)
+    return [
+        {"path": path, "candidates": counts_by_path.get(path, 0)}
+        for path in selected
+    ]
+
+
 def render(
     report,
     format,
@@ -877,6 +896,9 @@ def render(
         digests = _file_digests(report, root)
         if digests:
             payload["file_digests"] = digests
+        selected_files = _selected_files_summary(report)
+        if selected_files:
+            payload["selected_files"] = selected_files
         if report.interrupted:
             payload["incomplete"] = True
             payload["interrupted"] = True
@@ -902,6 +924,9 @@ def render(
         digests = _file_digests(report, root)
         if digests:
             summary_row["file_digests"] = digests
+        selected_files = _selected_files_summary(report)
+        if selected_files:
+            summary_row["selected_files"] = selected_files
         if report.interrupted:
             summary_row["incomplete"] = True
             summary_row["interrupted"] = True
@@ -990,6 +1015,14 @@ def render(
                 f"All mutations unreached: {clean(path)} "
                 f"({count} unreached edits; consider --exclude)"
             )
+    selected_files = _selected_files_summary(report)
+    zero_files = [entry["path"] for entry in selected_files if entry["candidates"] == 0]
+    if zero_files:
+        profile = getattr(report, "profile", "targeted") or "targeted"
+        shown_zero = ", ".join(clean(p) for p in zero_files[:5])
+        if len(zero_files) > 5:
+            shown_zero += f", +{len(zero_files) - 5} more"
+        lines.append(f"0 candidates in {clean(profile)} profile: {shown_zero}")
     if report.empty_reason:
         lines.append(f"skipped: {clean(report.empty_reason)}")
     summary = counts(report)

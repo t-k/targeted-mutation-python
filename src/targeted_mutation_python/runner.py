@@ -91,6 +91,7 @@ class Trial:
     first_activated_failure: dict | None = None
     cancelled: bool = False
     launched: bool = False
+    activation_kind: str | None = None
 
     @property
     def signature(self):
@@ -1137,8 +1138,6 @@ def _tmt_chain_sitecustomize():
             mod = importlib.util.module_from_spec(spec)
             sys.modules["sitecustomize"] = mod
             spec.loader.exec_module(mod)
-    else:
-        sys.modules.pop("sitecustomize", None)
 
 _tmt_chain_sitecustomize()
 """
@@ -1371,12 +1370,15 @@ class Runner:
                         self._thread_local.launched = True
                         self.forkserver_runs += 1
                     try:
-                        return server.wait(self.timeout), False
+                        status = server.wait(self.timeout)
+                        return status, bool(getattr(server, "last_timed_out", False))
                     except TimeoutError:
                         self._thread_local.timeout_wall = wall_time()
                         self._thread_local.timeout_mono = monotonic()
                         server.timeout()
                         status = server.wait(self.kill_grace + 2.0)
+                        if not getattr(server, "last_timed_out", True):
+                            return status, False
                         grace_expired = self.kill_grace <= 0 or status == -int(
                             signal.SIGKILL
                         )
@@ -1875,6 +1877,7 @@ class Runner:
                     extra_obs,
                     chain_hits,
                     first_activated_failure=result.get("first_activated_failure"),
+                    activation_kind=result.get("activation_kind"),
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             if self.cancelled:

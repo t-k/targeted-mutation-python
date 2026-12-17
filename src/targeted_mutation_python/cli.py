@@ -10,6 +10,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None
 import ast
+import contextvars
 import json
 import math
 import os
@@ -48,7 +49,7 @@ def _version():
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.11.0"
+        return "0.12.0"
 
 
 def _silence_broken_stdout() -> None:
@@ -63,7 +64,48 @@ def _silence_broken_stdout() -> None:
         pass
 
 
+_DEFAULT_PROG = "targeted-mutation-python"
+_CURRENT_PROG: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tmt_cli_prog", default=_DEFAULT_PROG
+)
+_KNOWN_CLI_PROGS = frozenset(
+    {"tmtpy", "targeted-mutation", "targeted-mutation-python"}
+)
+_ANALYZE_POSITIONAL_FLAG_HINTS = {
+    flag: "pass target files or directories as positional arguments [paths ...]"
+    for flag in (
+        "--target",
+        "--targets",
+        "--source",
+        "--sources",
+        "--src",
+        "--file",
+        "--files",
+        "--path",
+        "--paths",
+    )
+}
+
+
+def _resolve_prog(prog: str | None = None, *, argv_supplied: bool = False) -> str:
+    if prog:
+        return prog
+    if argv_supplied:
+        return _DEFAULT_PROG
+    raw = sys.argv[0] if sys.argv else ""
+    name = os.path.basename(raw)
+    if name.lower().endswith(".exe"):
+        name = name[:-4]
+    if name in _KNOWN_CLI_PROGS:
+        return name
+    return _DEFAULT_PROG
+
+
 class _TmtArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, positional_flag_hints: dict[str, str] | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._positional_flag_hints = dict(positional_flag_hints or {})
+
     def error(self, message: str):
         if message.startswith("unrecognized arguments:"):
             unknown_tokens = message.split(":", 1)[1].strip().split()
@@ -74,9 +116,16 @@ class _TmtArgumentParser(argparse.ArgumentParser):
                 if opt.startswith("--")
             )
             hints: list[str] = []
+            seen_flags: set[str] = set()
             for tok in unknown_tokens:
                 flag = tok.split("=", 1)[0]
-                if flag.startswith("-"):
+                if flag.startswith("-") and flag not in seen_flags:
+                    seen_flags.add(flag)
+                    if flag in self._positional_flag_hints:
+                        hints.append(
+                            f"{self._positional_flag_hints[flag]} instead of {flag!r}"
+                        )
+                        continue
                     match = difflib.get_close_matches(flag, option_names, n=1, cutoff=0.6)
                     if match:
                         hints.append(f"Did you mean {match[0]!r} for {flag!r}?")
@@ -85,9 +134,13 @@ class _TmtArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
-def analysis_parser():
+def analysis_parser(prog: str | None = None):
+    base_prog = prog or _CURRENT_PROG.get()
+    sub_prog = base_prog if base_prog.endswith(" analyze") else f"{base_prog} analyze"
     parser = _TmtArgumentParser(
-        prog="targeted-mutation-python analyze", allow_abbrev=False
+        prog=sub_prog,
+        allow_abbrev=False,
+        positional_flag_hints=_ANALYZE_POSITIONAL_FLAG_HINTS,
     )
     parser.add_argument(
         "paths", nargs="*", help="Python files or directories relative to the project"
@@ -1336,9 +1389,11 @@ def _terminate(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def explain_parser():
+def explain_parser(prog: str | None = None):
+    base_prog = prog or _CURRENT_PROG.get()
+    sub_prog = base_prog if base_prog.endswith(" explain") else f"{base_prog} explain"
     parser = _TmtArgumentParser(
-        prog="targeted-mutation-python explain", allow_abbrev=False
+        prog=sub_prog, allow_abbrev=False
     )
     parser.add_argument(
         "id",
@@ -1510,7 +1565,9 @@ def console_main():
     return main(keep_sigterm_ignored=True)
 
 
-def main(argv=None, *, keep_sigterm_ignored=False):
+def main(argv=None, *, keep_sigterm_ignored=False, prog: str | None = None):
+    argv_supplied = argv is not None
+    cli_prog = _resolve_prog(prog, argv_supplied=argv_supplied)
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         if arguments in (["version"], ["--version"]):
@@ -1518,9 +1575,9 @@ def main(argv=None, *, keep_sigterm_ignored=False):
             return 0
         if not arguments or arguments in (["--help"], ["-h"]):
             print(
-                "Usage: targeted-mutation-python {analyze,explain,version}\n"
-                "Run targeted-mutation-python analyze --help for analysis options.\n"
-                "Run targeted-mutation-python explain --help for explain options.",
+                f"Usage: {cli_prog} {{analyze,explain,version}}\n"
+                f"Run {cli_prog} analyze --help for analysis options.\n"
+                f"Run {cli_prog} explain --help for explain options.",
                 flush=True,
             )
             return 0
@@ -1528,9 +1585,45 @@ def main(argv=None, *, keep_sigterm_ignored=False):
         _silence_broken_stdout()
         return 1
     command = arguments.pop(0)
-    if command == "explain":
+    prog_token = _CURRENT_PROG.set(cli_prog)
+    try:
+        if command == "explain":
+            try:
+                return run_explain(arguments)
+            except SystemExit as exit:
+                if not exit.code:
+                    try:
+                        sys.stdout.flush()
+                    except BrokenPipeError:
+                        _silence_broken_stdout()
+                        return 1
+                return 1 if exit.code else 0
+            except BrokenPipeError:
+                _silence_broken_stdout()
+                return 1
+            except (ValueError, OSError) as error:
+                print(f"{cli_prog}: {clean(str(error))}", file=sys.stderr)
+                return 1
+        if command != "analyze":
+            print(
+                f"{cli_prog}: expected analyze, explain, or version",
+                file=sys.stderr,
+            )
+            return 1
+        if os.name != "posix":
+            print(
+                f"{cli_prog} requires a POSIX process runner", file=sys.stderr
+            )
+            return 1
+        previous_signal = None
         try:
-            return run_explain(arguments)
+            if (
+                __import__("threading").current_thread()
+                is __import__("threading").main_thread()
+            ):
+                _sigterm["received"] = False
+                previous_signal = signal.signal(signal.SIGTERM, _terminate)
+            return run_analyze(arguments)
         except SystemExit as exit:
             if not exit.code:
                 try:
@@ -1542,48 +1635,16 @@ def main(argv=None, *, keep_sigterm_ignored=False):
         except BrokenPipeError:
             _silence_broken_stdout()
             return 1
-        except (ValueError, OSError) as error:
-            print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print(f"{cli_prog}: analysis interrupted", file=sys.stderr)
+            return 130
+        except (RuntimeError, ValueError, OSError, SyntaxError) as error:
+            print(f"{cli_prog}: {clean(str(error))}", file=sys.stderr)
             return 1
-    if command != "analyze":
-        print(
-            "targeted-mutation-python: expected analyze, explain, or version",
-            file=sys.stderr,
-        )
-        return 1
-    if os.name != "posix":
-        print(
-            "targeted-mutation-python requires a POSIX process runner", file=sys.stderr
-        )
-        return 1
-    previous_signal = None
-    try:
-        if (
-            __import__("threading").current_thread()
-            is __import__("threading").main_thread()
-        ):
-            _sigterm["received"] = False
-            previous_signal = signal.signal(signal.SIGTERM, _terminate)
-        return run_analyze(arguments)
-    except SystemExit as exit:
-        if not exit.code:
-            try:
-                sys.stdout.flush()
-            except BrokenPipeError:
-                _silence_broken_stdout()
-                return 1
-        return 1 if exit.code else 0
-    except BrokenPipeError:
-        _silence_broken_stdout()
-        return 1
-    except KeyboardInterrupt:
-        print("targeted-mutation-python: analysis interrupted", file=sys.stderr)
-        return 130
-    except (RuntimeError, ValueError, OSError, SyntaxError) as error:
-        print(f"targeted-mutation-python: {clean(str(error))}", file=sys.stderr)
-        return 1
+        finally:
+            if previous_signal is not None and not (
+                keep_sigterm_ignored and _sigterm["received"]
+            ):
+                signal.signal(signal.SIGTERM, previous_signal)
     finally:
-        if previous_signal is not None and not (
-            keep_sigterm_ignored and _sigterm["received"]
-        ):
-            signal.signal(signal.SIGTERM, previous_signal)
+        _CURRENT_PROG.reset(prog_token)

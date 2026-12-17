@@ -61,6 +61,7 @@ class Taps:
         self.arith_pending = {}
         self.arith_pending_by_site = {}
         self.active = False
+        self.activation_kind = None
         self.on_activate = None
         self.instrumented_codes = weakref.WeakValueDictionary()
         self.activated_tests = set()
@@ -1333,6 +1334,95 @@ def _folded_boolop_prev_span(
     return None
 
 
+def _default_argument_context(
+    source_text: str, target: tuple[int, int, int, int]
+) -> tuple[
+    tuple[int, int, int, int],
+    str,
+    frozenset[int],
+    bool,
+    tuple[int, int, int, int] | None,
+] | None:
+    """Return ``(def_span, func_name, firstlinenos, is_folded_positional, lambda_body_span)`` for a default-arg target.
+
+    Only matches targets directly evaluated as part of a function's default
+    expression (stopping at any nested scope or control-flow boundary such as
+    ``lambda``, ``IfExp``, ``BoolOp``, or ``Call``). ``is_folded_positional`` is
+    True only when ``target`` is inside ``args.defaults`` (positional defaults
+    that CPython may fold into a tuple ``LOAD_CONST`` spanning the ``def``).
+    """
+    foldable = (
+        ast.Tuple,
+        ast.List,
+        ast.Set,
+        ast.Dict,
+        ast.UnaryOp,
+        ast.BinOp,
+        ast.Subscript,
+    )
+
+    def _in_default_expr(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.expr) and project_location(expr) == target:
+            return True
+        if isinstance(expr, foldable):
+            return any(_in_default_expr(child) for child in ast.iter_child_nodes(expr))
+        return False
+
+    tree = ast.parse(source_text)
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        for is_pos, default_list in (
+            (True, node.args.defaults),
+            (False, [d for d in node.args.kw_defaults if d is not None]),
+        ):
+            for default_expr in default_list:
+                if _in_default_expr(default_expr):
+                    def_span = project_location(node)
+                    if def_span is None:
+                        continue
+                    is_lambda = isinstance(node, ast.Lambda)
+                    func_name = "<lambda>" if is_lambda else node.name
+                    linenos = {node.lineno}
+                    if not is_lambda and node.decorator_list:
+                        linenos.add(node.decorator_list[0].lineno)
+                    lambda_body_span = project_location(node.body) if is_lambda else None
+                    return (
+                        def_span,
+                        func_name,
+                        frozenset(linenos),
+                        is_pos,
+                        lambda_body_span,
+                    )
+    return None
+
+
+def _code_matches_def(
+    code: types.CodeType,
+    def_span: tuple[int, int, int, int],
+    func_name: str,
+    firstlinenos: frozenset[int],
+    lambda_body_span: tuple[int, int, int, int] | None = None,
+) -> bool:
+    if code.co_name != func_name or code.co_firstlineno not in firstlinenos:
+        return False
+    if func_name != "<lambda>":
+        return True
+    # Disambiguate sibling and nested lambdas on the same line via body span.
+    span = lambda_body_span or def_span
+    d_first, d_last = span[:2], span[2:]
+    for ins in dis.get_instructions(code):
+        if ins.opname in {"RESUME", "COPY_FREE_VARS"}:
+            continue
+        pos = ins.positions
+        if pos.lineno is not None and pos.col_offset is not None:
+            return (
+                d_first <= (pos.lineno, pos.col_offset)
+                and (pos.end_lineno, pos.end_col_offset) <= d_last
+            )
+    return True
+
+
 def physical_tracer(root, edit, taps):
     path = (root / edit["path"]).resolve()
     filename = str(path)
@@ -1350,8 +1440,23 @@ def physical_tracer(root, edit, taps):
     boolop_prev = (
         _folded_boolop_prev_span(source.text, target) if target is not None else None
     )
+    default_ctx = (
+        _default_argument_context(source.text, target) if target is not None else None
+    )
+    default_state = {"defined": False, "called": False}
     cache = {}
     filename_cache = {}
+
+    def _hit_default_def():
+        default_state["defined"] = True
+        if taps.activation_kind is None:
+            taps.activation_kind = "default-defined-not-called"
+        taps.hit()
+
+    def _is_default_func_code(code) -> bool:
+        return default_ctx is not None and _code_matches_def(
+            code, default_ctx[0], default_ctx[1], default_ctx[2], default_ctx[4]
+        )
 
     def matches_file(co_filename):
         matched = filename_cache.get(co_filename)
@@ -1439,6 +1544,25 @@ def physical_tracer(root, edit, taps):
                     )
                     == boolop_prev
                 }
+            if not matched and default_ctx is not None and default_ctx[3]:
+                # CPython folds constant positional defaults into a tuple LOAD_CONST
+                # carrying the enclosing def/lambda span.
+                def_span = default_ctx[0]
+                matched = {
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname == "LOAD_CONST"
+                    and isinstance(ins.argval, tuple)
+                    and ins.positions.lineno is not None
+                    and ins.positions.col_offset is not None
+                    and (
+                        ins.positions.lineno,
+                        ins.positions.col_offset,
+                        ins.positions.end_lineno,
+                        ins.positions.end_col_offset,
+                    )
+                    == def_span
+                }
             cache[code] = matched
         return cache[code]
 
@@ -1449,6 +1573,10 @@ def physical_tracer(root, edit, taps):
             if is_deletion:
                 taps.hit()
                 return None
+            if _is_default_func_code(frame.f_code) and default_state["defined"]:
+                default_state["called"] = True
+                taps.activation_kind = "default-defined-and-called"
+                taps.hit()
             if target is not None:
                 if not offsets(frame.f_code):
                     return None
@@ -1458,7 +1586,10 @@ def physical_tracer(root, edit, taps):
         if target is None and event == "line" and start <= frame.f_lineno <= end:
             taps.hit()
         elif event == "opcode" and frame.f_lasti in cache[frame.f_code]:
-            taps.hit()
+            if default_ctx is not None:
+                _hit_default_def()
+            else:
+                taps.hit()
         return trace
 
     def has_position():
@@ -1493,17 +1624,25 @@ def physical_tracer(root, edit, taps):
             if is_deletion:
                 taps.hit()
                 return None
+            is_def_func = _is_default_func_code(code)
+            if is_def_func and default_state["defined"]:
+                default_state["called"] = True
+                taps.activation_kind = "default-defined-and-called"
+                taps.hit()
             if target is not None:
                 if not offsets(code):
-                    return monitoring.DISABLE
+                    return None if is_def_func else monitoring.DISABLE
                 monitoring.set_local_events(tool_id, code, events.INSTRUCTION)
-                return monitoring.DISABLE
+                return None if is_def_func else monitoring.DISABLE
             monitoring.set_local_events(tool_id, code, events.LINE)
             return monitoring.DISABLE
 
         def on_instruction(code, offset):
             if offset in cache.get(code, ()):
-                taps.hit()
+                if default_ctx is not None:
+                    _hit_default_def()
+                else:
+                    taps.hit()
 
         def on_line(_code, lineno):
             if start <= lineno <= end:
@@ -2070,6 +2209,7 @@ def main():
         "started": plugin.started,
         "outcomes": plugin.outcomes,
         "active": taps.active,
+        "activation_kind": taps.activation_kind,
         "failure_after_activation": plugin.failure_after_activation,
         "first_failure": plugin.first_failure,
         "first_activated_failure": plugin.first_activated_failure,

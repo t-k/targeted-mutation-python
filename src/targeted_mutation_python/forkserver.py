@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import importlib.machinery
 import json
@@ -24,6 +25,40 @@ FRAME_SIZE = 65_536
 
 def supported():
     return sys.platform.startswith("linux") and hasattr(os, "waitid")
+
+
+def _set_pdeathsig_sigkill(broker_pid: int) -> bool:
+    """Bind worker lifetime to its broker on Linux via PR_SET_PDEATHSIG."""
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.restype = ctypes.c_int
+        if libc.prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0:
+            return False
+    except OSError:
+        return False
+    return os.getppid() == broker_pid
+
+
+def _worker_owned_by_broker(worker_pid: int, broker_pid: int) -> bool:
+    """Verify via /proc that worker_pid is still a direct child session of broker_pid."""
+    try:
+        stat = Path(f"/proc/{worker_pid}/stat").read_bytes()
+    except OSError:
+        return False
+    rparen = stat.rfind(b")")
+    if rparen == -1:
+        return False
+    fields = stat[rparen + 2 :].split()
+    if len(fields) < 4:
+        return False
+    try:
+        ppid = int(fields[1])
+        pgid = int(fields[2])
+    except ValueError:
+        return False
+    return ppid == broker_pid and pgid == worker_pid
 
 
 def _send(connection, data):
@@ -96,6 +131,8 @@ class ForkServer:
         self.startup_timeout = deadline
         self.active = False
         self.closed = False
+        self.worker_pid = None
+        self.last_timed_out = False
         try:
             with remote:
                 inherited = dict(environment)
@@ -146,6 +183,8 @@ class ForkServer:
         if kind != "pid" or type(value) is not int or value <= 1:
             raise OSError(f"forkserver failed to prepare trial: {value}")
         self.active = True
+        self.worker_pid = value
+        self.last_timed_out = False
         return value
 
     def go(self):
@@ -162,21 +201,36 @@ class ForkServer:
     def wait(self, timeout):
         kind, value = self._reply(timeout)
         self.active = False
-        if kind != "exit" or type(value) is not int:
+        self.worker_pid = None
+        if kind not in {"exit", "timeout"} or type(value) is not int:
             raise OSError(f"forkserver failed to finish trial: {value}")
+        self.last_timed_out = kind == "timeout"
         return value
 
     def close(self):
         if self.closed:
             return
         self.closed = True
+        worker_pid = self.worker_pid
+        self.worker_pid = None
         self.connection.close()
         if self.process is not None:
+            broker_pid = self.process.pid
             try:
                 self.process.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+                try:
+                    if worker_pid is not None:
+                        # Pause broker before inspecting /proc so it cannot reap
+                        # worker_pid and allow PID reuse before killpg runs.
+                        with suppress(ProcessLookupError, PermissionError, OSError):
+                            os.kill(broker_pid, signal.SIGSTOP)
+                        if _worker_owned_by_broker(worker_pid, broker_pid):
+                            with suppress(ProcessLookupError, PermissionError, OSError):
+                                os.killpg(worker_pid, signal.SIGKILL)
+                finally:
+                    self.process.kill()
+                    self.process.wait()
 
 
 class ForkServers:
@@ -263,6 +317,7 @@ def _wait_or_disconnect(connection, pid, kill_grace: float = 2.0):
     watch.register(connection, select.POLLIN | select.POLLHUP | select.POLLERR)
     pidfd = None
     deadline = None
+    timed_out = False
     try:
         if hasattr(os, "pidfd_open"):
             try:
@@ -283,13 +338,16 @@ def _wait_or_disconnect(connection, pid, kill_grace: float = 2.0):
             events = watch.poll(interval)
             if any(fd == connection.fileno() for fd, _ in events):
                 if _receive(connection) != "timeout" or deadline is not None:
-                    return False
+                    return False, timed_out
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    return True, False
+                timed_out = True
                 if kill_grace <= 0:
                     break
                 with suppress(ProcessLookupError):
                     os.killpg(pid, signal.SIGTERM)
                 deadline = monotonic() + kill_grace
-        return True
+        return True, timed_out
     finally:
         if pidfd is not None:
             os.close(pidfd)
@@ -306,9 +364,11 @@ def _kill_and_reap(pid):
     return os.waitstatus_to_exitcode(status)
 
 
-def _child(gate, pythonpath, paths, args, main):
+def _child(gate, pythonpath, paths, args, main, broker_pid):
     project, request, response, log = map(Path, args)
     with gate:
+        if not _set_pdeathsig_sigkill(broker_pid):
+            return 1
         os.setsid()
         gate.sendall(b"r")
         if gate.recv(1) != b"g":
@@ -351,6 +411,7 @@ def serve():
             if not isinstance(request, list) or len(request) != 4:
                 return 1
             gate, child_gate = socket.socketpair()
+            broker_pid = os.getpid()
             try:
                 pid = os.fork()
             except OSError as error:
@@ -362,9 +423,10 @@ def serve():
             if pid == 0:
                 gate.close()
                 connection.close()
-                return _child(child_gate, pythonpath, paths, request, main)
+                return _child(child_gate, pythonpath, paths, request, main, broker_pid)
             child_gate.close()
             finished = False
+            timed_out = False
             try:
                 with gate:
                     if gate.recv(1) != b"r":
@@ -376,10 +438,10 @@ def serve():
                     if _receive(connection) != "go":
                         return 1
                     gate.sendall(b"g")
-                finished = _wait_or_disconnect(connection, pid, kill_grace)
+                finished, timed_out = _wait_or_disconnect(connection, pid, kill_grace)
             finally:
                 status = _kill_and_reap(pid)
             if not finished:
                 return 1
-            _send(connection, ["exit", status])
+            _send(connection, ["timeout" if timed_out else "exit", status])
     return 0

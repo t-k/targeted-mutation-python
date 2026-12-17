@@ -1135,6 +1135,20 @@ def _is_dunder_main_str(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value == "__main__"
 
 
+def _is_slots_assignment(node: ast.AST, in_class_body: bool) -> bool:
+    """Return True for a ``__slots__ = ...`` assignment inside a class body."""
+    if not in_class_body:
+        return False
+    if isinstance(node, ast.Assign):
+        return any(
+            isinstance(target, ast.Name) and target.id == "__slots__"
+            for target in node.targets
+        )
+    if isinstance(node, ast.AnnAssign):
+        return isinstance(node.target, ast.Name) and node.target.id == "__slots__"
+    return False
+
+
 def _is_main_guard(node: ast.AST, parent: ast.AST | None) -> bool:
     """Return True for a top-level `if __name__ == "__main__":` guard statement."""
     return (
@@ -1295,6 +1309,8 @@ def discover(source: Source, profile: str) -> list[Site]:
         dict_key_message: bool = False,
         shadowed: frozenset[str] = frozenset(),
         in_main_guard: bool = False,
+        in_class_body: bool = False,
+        in_slots: bool = False,
     ) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scope = (*scope, node.name)
@@ -1352,8 +1368,11 @@ def discover(source: Source, profile: str) -> list[Site]:
                 )
             )
         )
-        # Docstrings, annotations and f-string internals are not runtime mutation targets.
-        if isinstance(node, ast.Constant) and isinstance(parent, ast.Expr):
+        # Docstrings, annotations, __slots__ names and f-string internals are not runtime mutation targets.
+        if isinstance(node, ast.Constant) and (
+            isinstance(parent, ast.Expr)
+            or (in_slots and isinstance(node.value, str))
+        ):
             selectable = False
         if selectable:
             key = (".".join(scope), safe_ast_dump(node))
@@ -1463,12 +1482,30 @@ def discover(source: Source, profile: str) -> list[Site]:
                 )
             )
         skip_main_guard_test = _is_main_guard(node, parent)
+        is_slots_assign = _is_slots_assignment(node, in_class_body)
         for name, value in ast.iter_fields(node):
             if name in {"annotation", "returns", "type_params"}:
                 continue
             child_main_guard = in_main_guard or (
                 skip_main_guard_test and name == "test"
             )
+            if isinstance(node, ast.ClassDef):
+                child_class_body = name == "body"
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                child_class_body = False
+            else:
+                child_class_body = in_class_body
+            if is_slots_assign and name == "value":
+                child_slots = True
+            elif in_slots and (
+                isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Starred))
+                or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add))
+                or (isinstance(node, ast.Dict) and name == "keys")
+                or (isinstance(node, ast.IfExp) and name in {"body", "orelse"})
+            ):
+                child_slots = True
+            else:
+                child_slots = False
             if isinstance(node, (ast.If, ast.IfExp, ast.While)) and name == "test":
                 child_bool = True
             elif (
@@ -1579,6 +1616,8 @@ def discover(source: Source, profile: str) -> list[Site]:
                     child_msg,
                     shadowed=shadowed,
                     in_main_guard=child_main_guard,
+                    in_class_body=child_class_body,
+                    in_slots=child_slots,
                 )
             elif isinstance(value, list):
                 for child in value:
@@ -1591,6 +1630,8 @@ def discover(source: Source, profile: str) -> list[Site]:
                             child_msg,
                             shadowed=shadowed,
                             in_main_guard=child_main_guard,
+                            in_class_body=child_class_body,
+                            in_slots=child_slots,
                         )
 
     visit(tree, ())
