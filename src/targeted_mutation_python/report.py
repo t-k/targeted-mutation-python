@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata
 import json
 import math
 import re
@@ -12,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
+from ._version import tool_version
 from .campaign import GAPS, INCOMPLETE
 from .discovery import format_ignore_hint, load_source
 from .model import number_text
@@ -148,13 +148,6 @@ def _format_weakened_checks_summary(wc: dict[str, object]) -> str:
     return f"{wc['evaluated']} evaluated ({', '.join(parts)})"
 
 
-def _tool_version() -> str:
-    try:
-        return importlib.metadata.version("targeted-mutation")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.0.0+unknown"
-
-
 def _capabilities(report) -> dict:
     configured_runner = getattr(report, "runner", "spawn") or "spawn"
     ran_without_forkserver = (
@@ -169,7 +162,7 @@ def _capabilities(report) -> dict:
     )
     profile = getattr(report, "profile", "targeted") or "targeted"
     caps = {
-        "tool_version": _tool_version(),
+        "tool_version": tool_version(),
         "runner": effective_runner,
         "profile": profile,
         "operand_recording": profile != "source-only",

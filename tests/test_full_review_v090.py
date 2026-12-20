@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import importlib.metadata
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import threading
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -915,14 +917,23 @@ def test_template_strings_are_not_mutation_sites(tmp_path):
 # --- R-11 / R-12: release hygiene ---
 
 
-def test_version_fallback_matches_pyproject(monkeypatch):
+@pytest.mark.parametrize("installed", [None, "99.1.2"])
+def test_version_matches_cli_and_reports(monkeypatch, capsys, installed):
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    expected = installed or project["project"]["version"]
 
-    def missing(name):
-        raise cli.PackageNotFoundError(name)
+    def distribution(name):
+        assert name == project["project"]["name"]
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return SimpleNamespace(version=installed)
 
-    monkeypatch.setattr(cli, "version", missing)
-    assert cli._version() == project["project"]["version"]
+    monkeypatch.setattr(importlib.metadata, "distribution", distribution)
+    assert cli.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == expected
+    for fmt in ("json", "jsonl"):
+        payload = json.loads(render(Report(), fmt, REPO))
+        assert payload["capabilities"]["tool_version"] == expected
 
 
 def test_readme_does_not_hard_code_the_pict_model_count():

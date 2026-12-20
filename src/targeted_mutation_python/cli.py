@@ -20,9 +20,9 @@ import sys
 import tempfile
 import tomllib
 from dataclasses import replace
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from ._version import tool_version as _version
 from .campaign import (
     GAPS,
     NO_ID_MATCH,
@@ -43,13 +43,6 @@ from .report import (
     render_todo_tests,
 )
 from .scope import select
-
-
-def _version():
-    try:
-        return version("targeted-mutation")
-    except PackageNotFoundError:
-        return "0.12.0"
 
 
 def _silence_broken_stdout() -> None:
