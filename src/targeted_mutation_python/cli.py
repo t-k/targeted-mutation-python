@@ -25,6 +25,7 @@ from pathlib import Path
 from ._version import tool_version as _version
 from .campaign import (
     GAPS,
+    INCOMPLETE,
     NO_ID_MATCH,
     BaselineError,
     Campaign,
@@ -1126,16 +1127,6 @@ def run_analyze(arguments):
             "(override with --copy-include)",
             file=sys.stderr,
         )
-    if report.forkserver_warning and not options.quiet:
-        print(
-            f"targeted-mutation-python: using fresh subprocesses ({clean(report.forkserver_warning)})",
-            file=sys.stderr,
-        )
-    if report.pruning_warning and not options.quiet:
-        print(
-            f"targeted-mutation-python: observation-based pruning disabled ({clean(report.pruning_warning)})",
-            file=sys.stderr,
-        )
     if report.checkpoint_reset and not options.quiet:
         print(
             f"targeted-mutation-python: checkpoint identity changed; reset {clean(str(options.checkpoint))}",
@@ -1319,6 +1310,19 @@ def run_analyze(arguments):
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_handle, fcntl.LOCK_UN)
+    elif options.write_baseline and not options.quiet:
+        if report.exit_code == 130:
+            reason = "the analysis was interrupted"
+        elif report.exit_code == 3:
+            incomplete = sum(r.status in INCOMPLETE for r in report.results)
+            reason = f"{incomplete} finding(s) are incomplete"
+        else:
+            reason = report.empty_reason or f"exit code {report.exit_code}"
+        print(
+            f"targeted-mutation-python: did not write baseline "
+            f"{clean(str(options.write_baseline))}: {clean(reason)}",
+            file=sys.stderr,
+        )
     if options.emit_todos and report.exit_code not in {1, 3, 130}:
         todo_content, gap_count = render_todo_tests(report)
         if gap_count == 0:
@@ -1520,6 +1524,16 @@ def resolve_explain_entry(entries: list[dict], query: str) -> dict:
         if len(located) == 1:
             return located[0]
         if len(located) > 1:
+            gaps = [
+                entry
+                for entry in located
+                if entry.get("status") in GAPS and not entry.get("suppression")
+            ]
+            preferred = gaps or [
+                entry for entry in located if entry.get("status") != "killed"
+            ]
+            if len(preferred) == 1:
+                return preferred[0]
             sample = ", ".join(_format_explain_candidate(e) for e in located[:5])
             suffix = f", +{len(located) - 5} more" if len(located) > 5 else ""
             raise ValueError(

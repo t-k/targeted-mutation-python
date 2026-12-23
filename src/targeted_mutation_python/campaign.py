@@ -155,6 +155,7 @@ class Report:
     hook_warnings: tuple[str, ...] = ()
     forkserver_warning: str | None = None
     pruning_warning: str | None = None
+    observation_warning: str | None = None
     auto_excluded: tuple[str, ...] = ()
     checkpoint_reset: bool = False
     empty_reason: str | None = None
@@ -703,6 +704,97 @@ def _statement_lines(edit: Edit, root: Path) -> range | None:
     return innermost
 
 
+def _covering_tests(edit: Edit, baseline: Trial, lines) -> set[str]:
+    """Return tests that ran ``lines`` or share a fixture that ran the edited file."""
+    file_lines = baseline.coverage.get("lines", {}).get(edit.path, {})
+    hits: set[str] = set()
+    for lineno in lines:
+        hits.update(file_lines.get(str(lineno), ()))
+    for scope_kind, scope_id in baseline.coverage.get("shared_scopes", {}).get(
+        edit.path, ()
+    ):
+        for nodeid in baseline.collected:
+            if scope_kind == "session":
+                hits.add(nodeid)
+            elif scope_kind in {"module", "class"} and nodeid.startswith(
+                scope_id + "::"
+            ):
+                hits.add(nodeid)
+            elif scope_kind == "package" and (
+                not scope_id or nodeid.startswith(scope_id + "/")
+            ):
+                hits.add(nodeid)
+    return hits
+
+
+def _spawns_unrelated(edit: Edit, baseline: Trial, root: Path) -> bool:
+    """Whether the baseline's subprocesses provably cannot involve ``edit``.
+
+    Requires that every subprocess was started inside a known test, that none of
+    them can run project code, and that no such test reaches the edited statement.
+    Main-process observations are then complete for this edit.
+    """
+    coverage = baseline.coverage
+    if (
+        not baseline.spawned_tests
+        or not baseline.spawns_inert
+        or baseline.spawned_globally
+        or baseline.bypassed
+        or baseline.startup_hooks
+        or not coverage
+        or edit.rule == "git-revert"
+    ):
+        return False
+    statement = _statement_lines(edit, root)
+    if statement is None:
+        return False
+    lines = set(statement) | set(range(edit.line, edit.end_line + 1))
+    if not lines.isdisjoint(coverage.get("module_lines", {}).get(edit.path, ())):
+        return False
+    return _covering_tests(edit, baseline, lines).isdisjoint(baseline.spawned_tests)
+
+
+def _inert_trial_spawns(trial: Trial, baseline: Trial) -> bool:
+    """Whether a trial started only the kind of subprocesses its baseline did."""
+    return (
+        trial.spawns_inert
+        and not trial.spawned_globally
+        and set(trial.spawned_tests) <= set(baseline.spawned_tests)
+    )
+
+
+def observation_warnings(
+    edits: list[Edit], baseline: Trial, root: Path, *, deterministic: bool
+) -> tuple[str | None, str | None]:
+    """Return (reason, message) when recorded values cannot be used for some edits."""
+    if not (baseline.spawned or baseline.bypassed):
+        return None, None
+    edits = [edit for edit in edits if edit.rule != "git-revert"]
+    affected = sum(not _spawns_unrelated(edit, baseline, root) for edit in edits)
+    if not affected:
+        return None, None
+    reasons = []
+    if baseline.spawned:
+        reason = "subprocess spawned during baseline"
+        shown = [
+            f"{command} in {test}" if test else f"{command} outside any test"
+            for command, test in baseline.spawned_commands[:3]
+        ]
+        if len(baseline.spawned_commands) > 3:
+            shown.append("...")
+        reasons.append(f"{reason}: {', '.join(shown)}" if shown else reason)
+    if baseline.bypassed:
+        reasons.append("observed file executed outside import hook")
+    reason = "; ".join(reasons)
+    feature = "pruning" if deterministic else "INPUT/ASSERTION GAP classification"
+    scope = (
+        "disabled"
+        if affected == len(edits)
+        else f"limited, unavailable for {affected} of {len(edits)} candidates"
+    )
+    return reason, f"observation-based {feature} {scope} ({reason})"
+
+
 def _affected_tests(
     edit: Edit, baseline: Trial, runner: Runner
 ) -> tuple[str, ...] | None:
@@ -727,22 +819,8 @@ def _affected_tests(
     )
     if statement is None or not mod_lines.isdisjoint(statement):
         return None
-    hits: set[str] = set()
-    for lineno in range(edit.line, edit.end_line + 1):
-        hits.update(file_lines.get(str(lineno), ()))
-    for scope_kind, scope_id in coverage.get("shared_scopes", {}).get(edit.path, ()):
-        for nodeid in baseline.collected:
-            if scope_kind == "session":
-                hits.add(nodeid)
-            elif scope_kind in {"module", "class"} and nodeid.startswith(
-                scope_id + "::"
-            ):
-                hits.add(nodeid)
-            elif scope_kind == "package" and (
-                not scope_id or nodeid.startswith(scope_id + "/")
-            ):
-                hits.add(nodeid)
-    if baseline.spawned:
+    hits = _covering_tests(edit, baseline, range(edit.line, edit.end_line + 1))
+    if baseline.spawned and not _spawns_unrelated(edit, baseline, runner.workspace.seed):
         if not baseline.spawned_tests:
             return None
         hits.update(baseline.spawned_tests)
@@ -1895,14 +1973,13 @@ class Campaign:
                         sorted(set(baseline.spawned_tests) | set(probe.spawned_tests))
                     ),
                     bypassed=baseline.bypassed or probe.bypassed,
+                    spawns_inert=all(
+                        run.spawns_inert for run in (baseline, probe) if run.spawned
+                    ),
+                    spawned_commands=tuple(
+                        dict.fromkeys(baseline.spawned_commands + probe.spawned_commands)
+                    ),
                 )
-                if self.options.deterministic and (baseline.spawned or baseline.bypassed):
-                    reasons = []
-                    if baseline.spawned:
-                        reasons.append("subprocess spawned during baseline")
-                    if baseline.bypassed:
-                        reasons.append("observed file executed outside import hook")
-                    report.pruning_warning = "; ".join(reasons)
                 all_edits = self._unfiltered_edits(
                     sites, probe.observations, workspace.seed, previous
                 )
@@ -1964,6 +2041,16 @@ class Campaign:
                             else "no mutation candidates matched after filtering"
                         )
                         return report
+                reason, report.observation_warning = observation_warnings(
+                    mutants,
+                    baseline,
+                    workspace.seed,
+                    deterministic=self.options.deterministic,
+                )
+                if self.options.deterministic:
+                    report.pruning_warning = reason
+                if report.observation_warning is not None:
+                    self._notify(report.observation_warning)
                 checkpoint_path = self.options.checkpoint
                 if checkpoint_path:
                     configuration = {
@@ -1990,6 +2077,9 @@ class Campaign:
                         baseline.signature,
                         baseline.spawned,
                         baseline.bypassed,
+                        baseline.spawned_globally,
+                        baseline.spawned_tests,
+                        baseline.spawns_inert,
                     )
                     configuration["observations"] = probe.observation_digest
                     configuration["sampled_prior_ids"] = sorted(sampled_prior_ids)
@@ -2013,6 +2103,10 @@ class Campaign:
                         report.forkserver_warning = runner.enable_forkserver(
                             probe, observe, extra_observe
                         )
+                        if report.forkserver_warning is not None:
+                            self._notify(
+                                f"using fresh subprocesses ({report.forkserver_warning})"
+                            )
                     if (
                         unchanged_edit_ids
                         and self.notice is not None
@@ -2107,6 +2201,10 @@ class Campaign:
                 report.forced_kills += runner.forced_kills
                 report.forkserver_runs = runner.forkserver_runs
                 report.hook_warnings = (*report.hook_warnings, *runner.hook_warnings)
+
+    def _notify(self, message: str) -> None:
+        if self.notice is not None and not self.options.quiet:
+            self.notice(message)
 
     def _dispatch(
         self,
@@ -2659,11 +2757,21 @@ class Campaign:
             if observations is not None
             else ({edit.site_id: obs} if edit.site_id and obs is not None else {})
         )
-        can_use_obs = (
-            has_obs
-            and not baseline.spawned
-            and not baseline.bypassed
+        spawns_clear = not baseline.spawned or _spawns_unrelated(
+            edit, baseline, runner.workspace.seed
         )
+        can_use_obs = has_obs and spawns_clear and not baseline.bypassed
+
+        def observation_lost(trial: Trial) -> bool:
+            return trial.bypassed or (
+                trial.spawned
+                and not (
+                    baseline.spawned
+                    and spawns_clear
+                    and _inert_trial_spawns(trial, baseline)
+                )
+            )
+
         obs_verdict = "unknown"
         if can_use_obs:
             obs_verdict, sample, obs_test = _evaluate_observation(
@@ -2796,7 +2904,7 @@ class Campaign:
                         False,
                         False,
                     )
-            if trial.spawned or trial.bypassed:
+            if observation_lost(trial):
                 observation = "unknown"
                 sample = None
                 obs_test = None
@@ -2829,7 +2937,7 @@ class Campaign:
                         False,
                     )
                 expected_baseline = baseline
-                if trial.spawned or trial.bypassed:
+                if observation_lost(trial):
                     observation = "unknown"
                     sample = None
                     obs_test = None

@@ -93,6 +93,9 @@ class Trial:
     launched: bool = False
     activation_kind: str | None = None
     collection_failed_after_activation: bool = False
+    # True only if every recorded subprocess provably cannot run project code.
+    spawns_inert: bool = False
+    spawned_commands: tuple[tuple[str, str | None], ...] = ()
 
     @property
     def signature(self):
@@ -563,6 +566,27 @@ def warm_mismatch_reason(cold: Trial, warm: Trial) -> str:
     if not reasons:
         return "warm baseline did not match the fresh baseline"
     return f"warm baseline did not match the fresh baseline ({'; '.join(reasons)})"
+
+
+_PROGRESS_LINE = re.compile(
+    r"(?:\S+\.py\s+)?[.FEsxX]*\s*(?:\[\s*\d+%\])?"
+    r"|\.\.\. \[truncated \d+ bytes of \d+ total\] \.\.\."
+)
+_PROGRESS_PREFIX = re.compile(r"\.[.FEsxX]*(?=\s|[A-Z][a-z])\s*")
+
+
+def warm_failure_reason(warm: Trial, timeout: float) -> str:
+    """Explain a warm run without a result, leaving out pytest's progress output."""
+    if warm.timed_out:
+        return f"warm run timed out after {timeout:g}s"
+    lines = [
+        _PROGRESS_PREFIX.sub("", line, count=1) if line.startswith(".") else line
+        for line in map(str.strip, warm.detail.splitlines())
+        if not _PROGRESS_LINE.fullmatch(line)
+    ]
+    if len(lines) > 2:
+        lines = [lines[0], lines[-1]]
+    return "; ".join(lines)[:500] or "warm run did not complete"
 
 
 def _is_finite_number(value: object) -> bool:
@@ -1348,7 +1372,7 @@ class Runner:
         if not warm_matches(baseline, warm):
             self.close()
             return (
-                warm.detail
+                warm_failure_reason(warm, self.timeout)
                 if warm.code is None
                 else warm_mismatch_reason(baseline, warm)
             )
@@ -1881,6 +1905,11 @@ class Runner:
                     activation_kind=result.get("activation_kind"),
                     collection_failed_after_activation=bool(
                         result.get("collection_failed_after_activation", False)
+                    ),
+                    spawns_inert=bool(result.get("spawns_inert", False)),
+                    spawned_commands=tuple(
+                        (command, test)
+                        for command, test in result.get("spawned_commands", ())
                     ),
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:

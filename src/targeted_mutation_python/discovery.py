@@ -166,7 +166,8 @@ BINARY_SYMBOLS = {
     ast.MatMult: "@",
 }
 SUPPRESSION = re.compile(
-    r"^#\s*(?:(tmt:ignore)(?:\[([^\]]*)\])?|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
+    # A directive may follow other comments: `# pragma: no cover  # tmt:ignore reason`.
+    r"(?:^|(?<=\s))#\s*(?:(tmt:ignore)(?:\[([^\]]*)\])?|(pragma:\s*no\s+mutate))(?:\s+(.*))?$"
 )
 LOG_METHODS = frozenset(
     {
@@ -476,7 +477,7 @@ class Site:
         )
 
 
-def format_ignore_hint(edit: Edit, reason: str = "equivalent") -> str:
+def format_ignore_hint(edit: Edit, reason: str = "<reason>") -> str:
     """Return a copy-pasteable `# tmt:ignore[...]` directive targeting a single edit."""
     form = edit.ignore_form
     has_col = type(edit.column) is int and edit.column >= 1
@@ -620,7 +621,7 @@ def suppressions_detailed(
     all_directives: list[IgnoreDirective] = []
     for token in tokenize.generate_tokens(io.StringIO(source.text).readline):
         if token.type != tokenize.COMMENT or not (
-            match := SUPPRESSION.fullmatch(token.string)
+            match := SUPPRESSION.search(token.string)
         ):
             continue
         source_line, column = token.start

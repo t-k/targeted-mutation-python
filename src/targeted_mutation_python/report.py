@@ -183,6 +183,19 @@ def _format_location(path: str, line: int, column: int | None) -> str:
     return f"{path}:{line}"
 
 
+def _operand_label(edit) -> str:
+    """Name the operand whose value ``edit.missing`` describes."""
+    if edit.rule == "comparison-margin":
+        return "operand margin"
+    # A threshold on a constant left side is distinguished by the right operand.
+    return "right operand" if edit.shift_left else "left operand"
+
+
+def _ignore_hint(edit) -> str:
+    known = edit.likely_equivalent or {}
+    return known.get("ignore_hint") or format_ignore_hint(edit)
+
+
 def record(result):
     edit = result.edit
     result_json = {
@@ -226,7 +239,7 @@ def record(result):
     if edit.added_only:
         result_json["added_only"] = True
     if result.status in GAPS:
-        result_json["ignore_hint"] = format_ignore_hint(edit)
+        result_json["ignore_hint"] = _ignore_hint(edit)
     return result_json
 
 
@@ -331,10 +344,7 @@ def sarif(report, root):
             f"{result.status}: {clean(edit.expression)} → {clean(replacement_text)}"
         ]
         if edit.missing is not None:
-            operand = (
-                "operand margin" if edit.rule == "comparison-margin" else "left operand"
-            )
-            msg_parts.append(f"distinguishing {operand}: {number_text(edit.missing)}")
+            msg_parts.append(f"distinguishing {_operand_label(edit)}: {number_text(edit.missing)}")
         if edit.bounds is not None:
             low = number_text(edit.bounds.lower) or "unbounded"
             high = number_text(edit.bounds.upper) or "unbounded"
@@ -373,7 +383,7 @@ def sarif(report, root):
         if edit.likely_equivalent is not None:
             properties["likely_equivalent"] = edit.likely_equivalent
         if result.status in GAPS:
-            properties["ignore_hint"] = format_ignore_hint(edit)
+            properties["ignore_hint"] = _ignore_hint(edit)
         entries.append(
             {
                 "ruleId": edit.rule,
@@ -594,13 +604,8 @@ def _render_markdown(
                 f"  - {_md_code(edit.expression)} → {_md_code(replacement_text)} [{clean(result.evidence)}]"
             )
             if edit.missing is not None:
-                operand = (
-                    "operand margin"
-                    if edit.rule == "comparison-margin"
-                    else "left operand"
-                )
                 lines.append(
-                    f"  - distinguishing {operand}: {_md_code(str(number_text(edit.missing)))}"
+                    f"  - distinguishing {_operand_label(edit)}: {_md_code(str(number_text(edit.missing)))}"
                 )
             if edit.bounds:
                 low = number_text(edit.bounds.lower) or "unbounded"
@@ -897,6 +902,8 @@ def render(
             payload["interrupted"] = True
         if report.auto_excluded:
             payload["snapshot_excluded"] = list(report.auto_excluded)
+        if report.observation_warning:
+            payload["observation_warning"] = report.observation_warning
         if report.empty_reason:
             payload["empty_reason"] = report.empty_reason
         if is_list and report.dynamic_edits_possible:
@@ -923,6 +930,8 @@ def render(
         if report.interrupted:
             summary_row["incomplete"] = True
             summary_row["interrupted"] = True
+        if report.observation_warning:
+            summary_row["observation_warning"] = report.observation_warning
         if report.empty_reason:
             summary_row["empty_reason"] = report.empty_reason
         if is_list and report.dynamic_edits_possible:
@@ -977,10 +986,9 @@ def render(
             ]
         )
         if edit.missing is not None:
-            operand = (
-                "operand margin" if edit.rule == "comparison-margin" else "left operand"
+            lines.append(
+                f"  distinguishing {_operand_label(edit)}: {number_text(edit.missing)}"
             )
-            lines.append(f"  distinguishing {operand}: {number_text(edit.missing)}")
         if edit.bounds:
             low = number_text(edit.bounds.lower) or "unbounded"
             high = number_text(edit.bounds.upper) or "unbounded"
@@ -1044,6 +1052,8 @@ def render(
         f"{survived_text}, {report.avoided} replays avoided, "
         f"{incomplete_text}"
     )
+    if suppressed := summary["survivor_breakdown"]["suppressed"]:
+        summary_line += f", {suppressed} suppressed"
     if summary.get("resumed"):
         summary_line += f", {summary['resumed']} resumed from checkpoint"
     if summary.get("skipped_killed"):

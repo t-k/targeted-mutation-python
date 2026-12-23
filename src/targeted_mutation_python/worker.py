@@ -9,6 +9,7 @@ import importlib.abc
 import importlib.machinery
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -1092,6 +1093,121 @@ def _is_benign_non_python_popen(audit_args, project_root: Path) -> bool:
     return True
 
 
+# Native tools that never load project code. Unlike SAFE_NON_PYTHON_BINARIES they still
+# count as spawned subprocesses; they only stop candidates unrelated to the spawning
+# test from losing their observations.
+INERT_BINARIES = frozenset(
+    {"file", "hostname", "ldconfig", "less", "more", "sleep", "stty", "tput", "uname"}
+)
+_INERT_PYTHON_FLAGS = re.compile(r"-[bBdEIOqsSuvx]+")
+_INERT_PYTHON_NAMES = frozenset({"SystemExit", "int", "len", "print", "range", "str"})
+_INERT_PYTHON_ATTRS = frozenset(
+    {"argv", "executable", "exit", "flush", "read", "sleep", "stderr", "stdin"}
+    | {"stdout", "version", "version_info", "write"}
+)
+_INERT_PYTHON_NODES = (
+    ast.Module,
+    ast.alias,
+    ast.Expr,
+    ast.Pass,
+    ast.Raise,
+    ast.Constant,
+    ast.Call,
+    ast.keyword,
+    ast.BinOp,
+    ast.operator,
+    ast.UnaryOp,
+    ast.unaryop,
+    ast.Load,
+)
+
+
+def _is_inert_python_code(code: object) -> bool:
+    """Whether ``python -c`` code provably cannot import or run project code."""
+    if not isinstance(code, str) or len(code) > 4096:
+        return False
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    # Built-in modules take precedence over any file on sys.path.
+    modules = {"sys", "time"} & set(sys.builtin_module_names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(item.name not in modules or item.asname for item in node.names):
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id not in _INERT_PYTHON_NAMES | modules:
+                return False
+        elif isinstance(node, ast.Attribute):
+            if node.attr not in _INERT_PYTHON_ATTRS:
+                return False
+        elif not isinstance(node, _INERT_PYTHON_NODES):
+            return False
+    return True
+
+
+def _is_inert_popen(audit_args, project_root: Path) -> bool:
+    """Whether a child process provably cannot execute project code.
+
+    Anything not recognized, including shells, scripts and ``python -m``, may
+    import a mutated file and is therefore not inert.
+    """
+    try:
+        executable, argv, _cwd, env = audit_args
+        first = argv[0]
+        exe = executable if isinstance(executable, str) else first
+        if not isinstance(exe, str) or not all(isinstance(a, str) for a in argv):
+            return False
+        child_env = os.environ if env is None else env
+        if child_env.get("PYTHONPATH") != os.environ.get("PYTHONPATH"):
+            return False
+        if os.path.sep not in exe:
+            search = child_env.get("PATH", os.defpath)
+            if not all(os.path.isabs(entry) for entry in search.split(os.pathsep)):
+                return False
+            found = __import__("shutil").which(exe, path=search)
+            if found is None:
+                # Nothing to execute: the Popen call itself fails.
+                return True
+            exe = found
+        resolved = Path(exe).resolve()
+        if resolved == Path(sys.executable).resolve():
+            index = 1
+            while index < len(argv) and _INERT_PYTHON_FLAGS.fullmatch(argv[index]):
+                index += 1
+            return (
+                index + 1 < len(argv)
+                and argv[index] == "-c"
+                and _is_inert_python_code(argv[index + 1])
+            )
+        return resolved.name in INERT_BINARIES and not any(
+            resolved.is_relative_to(base)
+            for base in (project_root.resolve(), Path(sys.prefix).resolve())
+        )
+    except Exception:
+        # An audit hook must never raise into the test's own Popen call.
+        return False
+
+
+def _describe_popen(audit_args) -> str:
+    """Name a spawned command without arguments that could carry secrets."""
+    try:
+        executable, argv = audit_args[0], audit_args[1]
+        first = os.path.basename(os.fsdecode(argv[0] or executable))
+        if re.fullmatch(r"python[\d.]*", first) and len(argv) > 1:
+            flag = os.fsdecode(argv[1])
+            if flag == "-m" and len(argv) > 2:
+                return f"{first} -m {os.fsdecode(argv[2])}"[:80]
+            if flag == "-c":
+                return f"{first} -c"
+            if not flag.startswith("-"):
+                return f"{first} {os.path.basename(flag)}"[:80]
+        return first[:80] or "subprocess"
+    except Exception:
+        return "subprocess"
+
+
 def coverage_tracker(root: Path, target_paths: list[str], taps: Taps):
     resolved_map = {str((root / rel).resolve()): rel for rel in target_paths}
     if not resolved_map:
@@ -1932,6 +2048,8 @@ def main():
     spawned = False
     spawned_globally = False
     spawned_tests = set()
+    spawns_inert = True
+    spawned_commands: dict[tuple[str, str | None], None] = {}
     spawn_count = 0
     all_spawns_direct_python = True
     traced_child_inits = set()
@@ -1982,9 +2100,13 @@ def main():
                 return False
         return True
 
-    def record_spawn(*, direct_python: bool = False):
+    def record_spawn(
+        command: str, *, direct_python: bool = False, inert: bool = False
+    ):
         nonlocal spawned, spawned_globally, spawn_count, all_spawns_direct_python
+        nonlocal spawns_inert
         spawned = True
+        spawns_inert = spawns_inert and inert
         spawn_count += 1
         if not direct_python:
             all_spawns_direct_python = False
@@ -1993,6 +2115,8 @@ def main():
             spawned_globally = True
         else:
             spawned_tests.add(node)
+        if len(spawned_commands) < 10:
+            spawned_commands.setdefault((command, node))
 
     def _from_subprocess_popen() -> bool:
         try:
@@ -2027,17 +2151,21 @@ def main():
                 bypassed = True
         if event == "subprocess.Popen":
             if not _is_benign_non_python_popen(args, root):
-                record_spawn(direct_python=_is_direct_traced_python_popen(args))
+                record_spawn(
+                    _describe_popen(args),
+                    direct_python=_is_direct_traced_python_popen(args),
+                    inert=_is_inert_popen(args, root),
+                )
         elif event == "os.posix_spawn":
             if not _from_subprocess_popen():
-                record_spawn(direct_python=False)
+                record_spawn(event)
         elif event in {
             "os.fork",
             "os.forkpty",
             "os.system",
             "os.exec",
         }:
-            record_spawn(direct_python=False)
+            record_spawn(event)
 
     sys.addaudithook(audit)
 
@@ -2326,6 +2454,8 @@ def main():
         "spawned": spawned,
         "spawned_globally": spawned_globally,
         "spawned_tests": sorted(spawned_tests),
+        "spawns_inert": spawned and spawns_inert,
+        "spawned_commands": [list(item) for item in spawned_commands],
         "all_subprocesses_traced": (
             subproc_hits_path is not None
             and spawn_count > 0

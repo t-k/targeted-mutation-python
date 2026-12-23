@@ -270,6 +270,37 @@ def _origin_in_project(module, root, prefix):
     return path.is_relative_to(root) and not path.is_relative_to(prefix)
 
 
+def _shadowing_entry(root, paths, test_paths, names):
+    """Return a project entry that hides a preloaded top-level module, if any."""
+    search = {root, root / "src", *map(Path, paths)}
+    # pytest puts the first directory without __init__.py on sys.path, so files in a
+    # package directory are submodules and cannot hide a top-level module.
+    search.update(
+        path for path in map(Path, test_paths) if not (path / "__init__.py").is_file()
+    )
+    suffixes = tuple(importlib.machinery.all_suffixes())
+    for directory in sorted(search):
+        if directory.is_file():
+            raise ValueError(
+                f"forkserver does not preload with archive import paths: {directory}"
+            )
+        if not directory.is_dir():
+            continue
+        for found in directory.iterdir():
+            if found.is_dir():
+                # A namespace directory never wins over a regular module.
+                shadows = found.name in names and any(
+                    (found / f"__init__{suffix}").is_file() for suffix in suffixes
+                )
+            else:
+                shadows = found.name.partition(".")[
+                    0
+                ] in names and found.name.endswith(suffixes)
+            if shadows:
+                return found
+    return None
+
+
 def _preload(root, paths, test_paths):
     from .worker import main
 
@@ -293,22 +324,11 @@ def _preload(root, paths, test_paths):
     if len(os.listdir("/proc/self/task")) != 1:
         raise ValueError("preloading pytest created native threads")
 
-    search = {root, root / "src", *(Path(path) for path in (*paths, *test_paths))}
     names = {name.partition(".")[0] for name in sys.modules}
-    suffixes = tuple(importlib.machinery.all_suffixes())
-    for directory in search:
-        if directory.is_file():
-            raise ValueError(
-                f"forkserver does not preload with archive import paths: {directory}"
-            )
-        if not directory.is_dir():
-            continue
-        for found in directory.iterdir():
-            name = found.name if found.is_dir() else found.name.partition(".")[0]
-            if name in names and (found.is_dir() or found.name.endswith(suffixes)):
-                raise ValueError(
-                    f"project or PYTHONPATH entry can shadow a preloaded module: {found}"
-                )
+    if found := _shadowing_entry(root, paths, test_paths, names):
+        raise ValueError(
+            f"project or PYTHONPATH entry can shadow a preloaded module: {found}"
+        )
     return main
 
 
