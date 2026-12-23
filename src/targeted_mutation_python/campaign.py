@@ -2910,8 +2910,16 @@ class Campaign:
                 obs_test = None
             run = trial_status(trial, expected_baseline)
             # If a narrowed subset run survived, confirm on the full suite so
-            # cross-test shared-state assertions cannot be missed.
-            if use_subset and run == "passed":
+            # cross-test shared-state assertions cannot be missed. A collection
+            # failure is confirmed too: modules left out of the subset may set up
+            # state that the selected ones need at import time. Its exit code is not
+            # checked, as pytest exits with 4 when a selected node ID is not found.
+            if use_subset and (
+                run == "passed"
+                or run != "timeout"
+                and not trial.transport_error
+                and trial.collection_failed_after_activation
+            ):
                 full_args = _with_failfast(self.options.test_args)
                 full_kwargs = {"edit": edit}
                 if full_args != self.options.test_args:

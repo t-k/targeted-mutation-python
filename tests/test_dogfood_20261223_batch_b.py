@@ -59,7 +59,13 @@ def _project(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
-def _run(root: Path, mode: str, notices: list[str] | None = None, **options):
+def _run(
+    root: Path,
+    mode: str,
+    notices: list[str] | None = None,
+    target: str = "app.py",
+    **options,
+):
     events = notices if notices is not None else []
 
     class Recorded(Campaign):
@@ -69,16 +75,17 @@ def _run(root: Path, mode: str, notices: list[str] | None = None, **options):
 
     return Recorded(
         root,
-        select(root, ["app.py"], []),
+        select(root, [target], []),
         Options(jobs=2, **MODES[mode], **options),
         notice=events.append,
     ).run()
 
 
-def _spawner(code: str) -> str:
+def _spawner(code: str, *flags: str) -> str:
+    argv = ", ".join(map(repr, (*flags, "-c", code)))
     return (
         "def test_child():\n"
-        f"    subprocess.run([sys.executable, '-c', {code!r}], check=True)\n"
+        f"    subprocess.run([sys.executable, {argv}], check=True)\n"
     )
 
 
@@ -95,7 +102,7 @@ def _gap(report) -> Result:
 @modes
 def test_unrelated_inert_subprocess_keeps_observations(tmp_path: Path, mode: str):
     root = _project(
-        tmp_path, {"app.py": APP, "test_app.py": APP_TESTS + _spawner("pass")}
+        tmp_path, {"app.py": APP, "test_app.py": APP_TESTS + _spawner("pass", "-S")}
     )
     notices: list[str] = []
     report = _run(root, mode, notices, audit=mode == "deterministic")
@@ -114,7 +121,7 @@ def test_unrelated_inert_subprocess_keeps_observations(tmp_path: Path, mode: str
     [
         pytest.param(
             "covers",
-            APP_TESTS + _spawner("pass") + "    qualifies(4000)\n",
+            APP_TESTS + _spawner("pass", "-S") + "    qualifies(4000)\n",
             "test_app.py::test_child",
             id="spawning-test-reaches-comparison",
         ),
@@ -126,15 +133,15 @@ def test_unrelated_inert_subprocess_keeps_observations(tmp_path: Path, mode: str
         ),
         pytest.param(
             "global",
-            APP_TESTS + "subprocess.run([sys.executable, '-c', 'pass'], check=True)\n",
+            APP_TESTS + "subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n",
             "outside any test",
             id="spawned-at-import",
         ),
         pytest.param(
             "global-and-test",
             APP_TESTS
-            + "subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
-            + _spawner("pass"),
+            + "subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n"
+            + _spawner("pass", "-S"),
             "outside any test",
             id="spawned-at-import-and-in-test",
         ),
@@ -143,7 +150,7 @@ def test_unrelated_inert_subprocess_keeps_observations(tmp_path: Path, mode: str
             "import pytest\n"
             + APP_TESTS
             + "@pytest.fixture(scope='module')\n"
-            + "def child(): subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+            + "def child(): subprocess.run([sys.executable, '-S', '-c', 'pass'], check=True)\n"
             + "def test_child(child): pass\n",
             None,
             id="spawned-in-module-fixture",
@@ -161,7 +168,7 @@ def test_related_or_unknown_subprocess_stays_conservative(
     warnings = [line for line in notices if "observation-based" in line]
     assert warnings == [report.observation_warning]
     assert "disabled" in warnings[0]
-    assert "python" in warnings[0] and "-c" in warnings[0]
+    assert Path(sys.executable).name in warnings[0]
     if where is not None:
         assert where in warnings[0]
     # Reported before the first mutation is evaluated.
@@ -188,6 +195,28 @@ def test_child_that_would_kill_the_mutant_is_not_pruned(tmp_path: Path, mode: st
 
 
 @modes
+def test_child_startup_hook_that_kills_the_mutant_is_not_pruned(
+    tmp_path: Path, mode: str
+):
+    """`python -c pass` still imports the snapshot's sitecustomize."""
+    root = _project(
+        tmp_path,
+        {
+            "src/app.py": APP,
+            "src/sitecustomize.py": "from app import qualifies\n"
+            "if qualifies(4999):\n    raise SystemExit(1)\n",
+            "test_app.py": APP_TESTS + _spawner("pass"),
+        },
+    )
+    report = _run(root, mode, target="src/app.py")
+    # Inconclusive without tracing, but never a proven gap.
+    assert _gap(report).status == "error"
+    assert report.avoided == 0
+    traced = _run(root, mode, target="src/app.py", trace_subprocesses=True)
+    assert _gap(traced).status == "killed"
+
+
+@modes
 def test_only_candidates_reached_by_the_spawning_test_are_degraded(
     tmp_path: Path, mode: str
 ):
@@ -197,7 +226,7 @@ def test_only_candidates_reached_by_the_spawning_test_are_degraded(
             "app.py": APP + "def adult(age):\n    return age >= 20\n"
             "def unused(n):\n    return n >= 7\n",
             "test_app.py": APP_TESTS.replace("qualifies\n", "qualifies, adult\n", 1)
-            + _spawner("pass")
+            + _spawner("pass", "-S")
             + "    assert adult(20) and not adult(10)\n",
         },
     )
@@ -295,14 +324,20 @@ def test_inert_popen_requires_proof(tmp_path: Path):
         )
 
     python = sys.executable
-    assert check([python, "-c", "pass"])
+    assert check([python, "-S", "-c", "pass"])
     assert check([python, "-I", "-c", "pass"])
+    assert check([python, "-B", "-qS", "-c", "pass"])
+    # Startup hooks may run project code before the harmless `-c` code.
+    assert not check([python, "-c", "pass"])
+    assert not check([python, "-E", "-s", "-c", "pass"])
+    assert not check([python, "-c", "pass", "-S"])
+    assert not check([python, "-S", "-c", "import app"])
     assert not check([python, "-m", "app"])
     assert not check([python, "script.py"])
     assert not check([python, "-c"])
     assert not check([python])
     assert not check(["sh", "-c", "true"], executable="/bin/sh")
-    assert not check([python, "-c", "pass"], env={"PYTHONPATH": str(tmp_path)})
+    assert not check([python, "-S", "-c", "pass"], env={"PYTHONPATH": str(tmp_path)})
     # A command that does not exist runs nothing.
     assert check(["tmt-no-such-command"])
     tools = tmp_path / "bin"
@@ -706,7 +741,7 @@ def test_worker_reports_spawn_evidence(tmp_path: Path):
     """An audited child is described and classified in the worker response."""
     root = _project(
         tmp_path,
-        {"app.py": APP, "test_app.py": APP_TESTS + _spawner("pass")},
+        {"app.py": APP, "test_app.py": APP_TESTS + _spawner("pass", "-S")},
     )
     from targeted_mutation_python.workspace import Workspace
 
@@ -719,5 +754,5 @@ def test_worker_reports_spawn_evidence(tmp_path: Path):
     assert trial.spawns_inert
     assert not trial.spawned_globally
     ((command, test),) = trial.spawned_commands
-    assert command == f"{Path(sys.executable).name} -c"
+    assert command == Path(sys.executable).name
     assert test == "test_app.py::test_child"

@@ -11,14 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from targeted_mutation_python import worker
+from targeted_mutation_python import campaign, worker
 from targeted_mutation_python.campaign import (
     Campaign,
     Options,
     error_reason,
     trial_status,
 )
-from targeted_mutation_python.runner import Trial
+from targeted_mutation_python.runner import Runner, Trial
 from targeted_mutation_python.scope import select
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -217,6 +217,43 @@ def test_child_process_imports_snapshot_despite_editable_install(
     assert {r["status"] for r in results} == {"killed"}
 
 
+@pytest.mark.parametrize("trace", [False, True], ids=["plain", "trace"])
+def test_child_process_prefers_external_pythonpath_over_snapshot(
+    editable_project, tmp_path: Path, trace: bool
+):
+    """Search order in a child: user PYTHONPATH, snapshot, editable ``.pth``."""
+    root, python = editable_project
+    (root / "src/settings.py").write_text("NAME = 'project'\n", encoding="utf-8")
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "settings.py").write_text("NAME = 'override'\n", encoding="utf-8")
+    test_file = root / "tests/test_shop.py"
+    test_file.write_text(
+        test_file.read_text(encoding="utf-8")
+        + "def test_override():\n"
+        "    code = 'import settings; print(settings.NAME)'\n"
+        "    out = subprocess.run(\n"
+        "        [sys.executable, '-c', code],\n"
+        "        cwd='/', check=True, capture_output=True, text=True,\n"
+        "    ).stdout.strip()\n"
+        "    assert out == 'override'\n",
+        encoding="utf-8",
+    )
+    command = [
+        python, "-m", "targeted_mutation_python", "analyze",
+        "--root", str(root), "src/shop.py", "--format", "json",
+    ]
+    if trace:
+        command.append("--trace-subprocesses")
+    env = {**os.environ, "PYTHONPATH": str(override)}
+    proc = subprocess.run(command, cwd="/", env=env, capture_output=True, text=True)
+    # The baseline passes only with the override; mutants die only in the snapshot.
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    results = json.loads(proc.stdout)["results"]
+    assert results
+    assert {r["status"] for r in results} == {"killed"}
+
+
 def test_export_import_paths_order_and_remapping(tmp_path: Path, monkeypatch):
     original = (tmp_path / "original").resolve()
     snapshot = (tmp_path / "snapshot").resolve()
@@ -234,7 +271,16 @@ def test_export_import_paths_order_and_remapping(tmp_path: Path, monkeypatch):
         "PYTHONPATH", os.pathsep.join([hook, str(original / "src"), other])
     )
     worker.export_import_paths(snapshot, original, keep_first=True)
-    assert os.environ["PYTHONPATH"].split(os.pathsep) == [hook, *project, other]
+    assert os.environ["PYTHONPATH"].split(os.pathsep) == [
+        hook, str(snapshot / "src"), other, str(snapshot), str(snapshot / "lib"),
+    ]
+
+    # Overrides listed before (or without) a project entry stay in front of it.
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([other, "", str(original / "lib")]))
+    worker.export_import_paths(snapshot, original, keep_first=False)
+    assert os.environ["PYTHONPATH"].split(os.pathsep) == [
+        other, "", str(snapshot / "lib"), str(snapshot), str(snapshot / "src"),
+    ]
 
     monkeypatch.delenv("PYTHONPATH")
     worker.export_import_paths(snapshot, original, keep_first=False)
@@ -366,6 +412,96 @@ def test_collection_failure_without_activation_stays_error(tmp_path: Path):
     assert report.results
     assert {r.status for r in report.results} == {"error"}
     assert report.exit_code == 3
+
+
+def _record_trial_args(monkeypatch) -> list[tuple[str, ...]]:
+    calls: list[tuple[str, ...]] = []
+    execute = Runner.execute
+
+    def recorded(self, *args, **kwargs):
+        if kwargs.get("edit") is not None:
+            calls.append(tuple(kwargs.get("args") or ()))
+        return execute(self, *args, **kwargs)
+
+    monkeypatch.setattr(Runner, "execute", recorded)
+    return calls
+
+
+# A selected node ID in a module that fails to import is "not found", so pytest exits
+# with 4. When whole files are requested instead, the same failure exits with 1.
+WHOLE_FILES = (
+    "def pytest_configure(config):\n"
+    "    config.args[:] = [arg.partition('::')[0] for arg in config.args]\n"
+)
+exit_codes = pytest.mark.parametrize(
+    "plugin", [{}, {"conftest.py": WHOLE_FILES}], ids=["exit-4", "exit-1"]
+)
+
+
+@exit_codes
+@pytest.mark.parametrize("mode", ["deterministic", "audit"])
+def test_subset_only_collection_failure_is_not_killed(
+    tmp_path: Path, monkeypatch, mode: str, plugin: dict[str, str]
+):
+    # test_b.py calls the target at import time only when test_a.py is left out.
+    root = _project(
+        tmp_path,
+        {
+            "app.py": "def limit(x):\n    return x >= 10\n",
+            "state.py": "ready = False\n",
+            "test_a.py": (
+                "import state\nstate.ready = True\ndef test_other():\n    pass\n"
+            ),
+            "test_b.py": (
+                "import state\n"
+                "from app import limit\n"
+                "if not state.ready and not limit(10):\n"
+                "    raise RuntimeError('not ready')\n"
+                "def test_limit():\n"
+                "    assert limit(20) and not limit(1)\n"
+                "    limit(10)\n"
+            ),
+            **plugin,
+        },
+    )
+    calls = _record_trial_args(monkeypatch)
+    report = _run(root, mode)
+    # The boundary value is reached but never asserted by the full suite.
+    assert _statuses(report)[(2, "x >= 10", "(x > 10)")] == "assertion-gap"
+    assert report.exit_code == 2
+    assert any("test_b.py::test_limit" in args for args in calls)
+
+
+@exit_codes
+def test_collection_failure_confirmed_on_full_suite_is_killed(
+    tmp_path: Path, monkeypatch, plugin: dict[str, str]
+):
+    root = _project(
+        tmp_path,
+        {
+            "app.py": "def limit(x):\n    return x >= 10\n",
+            "test_a.py": "def test_other():\n    pass\n",
+            "test_b.py": (
+                "from app import limit\n"
+                "if not limit(10) or limit(9):\n"
+                "    raise RuntimeError('wrong limit')\n"
+                "def test_limit():\n"
+                "    assert limit(10)\n"
+            ),
+            **plugin,
+        },
+    )
+    # Import-time coverage normally disables narrowing here, so force the subset.
+    subset = ("test_b.py::test_limit",)
+    monkeypatch.setattr(campaign, "_affected_tests", lambda *args: subset)
+    calls = _record_trial_args(monkeypatch)
+    report = _run(root, "deterministic")
+    assert report.results
+    assert {r.status for r in report.results} == {"killed"}
+    assert report.exit_code == 0
+    narrowed = [args for args in calls if subset[0] in args]
+    assert len(narrowed) == len(report.results)
+    assert len(calls) == 2 * len(narrowed)
 
 
 @pytest.mark.parametrize(

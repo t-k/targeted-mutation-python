@@ -1176,8 +1176,14 @@ def _is_inert_popen(audit_args, project_root: Path) -> bool:
             index = 1
             while index < len(argv) and _INERT_PYTHON_FLAGS.fullmatch(argv[index]):
                 index += 1
+            # Before running the code, an ordinary child executes sitecustomize,
+            # usercustomize and .pth files, possibly from the snapshot. -S skips them.
+            # -I still runs those of site-packages, but it ignores PYTHONPATH, through
+            # which the snapshot is exported to children.
+            isolated = any("S" in flag or "I" in flag for flag in argv[1:index])
             return (
-                index + 1 < len(argv)
+                isolated
+                and index + 1 < len(argv)
                 and argv[index] == "-c"
                 and _is_inert_python_code(argv[index + 1])
             )
@@ -1957,9 +1963,10 @@ def export_import_paths(root, original, keep_first):
     """Make Python children started by tests import the snapshot as well.
 
     Editable installs put the original tree on a child's ``sys.path``, which would
-    silently run unmutated code there. PYTHONPATH precedes site-packages, so repeat
-    this worker's project entries in it. ``keep_first`` preserves the leading entry
-    that holds the subprocess tracing hook.
+    silently run unmutated code there. PYTHONPATH precedes site-packages, so append
+    this worker's project entries to it. Inherited entries keep their order, with
+    those in the original tree replaced in place, so user overrides still win.
+    ``keep_first`` preserves the leading entry that holds the subprocess tracing hook.
     """
     prefix = Path(sys.prefix).resolve()
 
@@ -1981,12 +1988,14 @@ def export_import_paths(root, original, keep_first):
         for path in map(snapshot_path, sys.path)
         if path is not None and path.exists()
     ]
-    rest = [
-        entry
+    remapped = [
+        # An empty entry means the child's own working directory.
+        str(snapshot_path(entry) or entry) if entry else entry
         for entry in inherited[len(head) :]
-        if not entry or snapshot_path(entry) is None
     ]
-    os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*head, *project, *rest]))
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        dict.fromkeys([*head, *remapped, *project])
+    )
 
 
 def _exception_lines(longrepr):
