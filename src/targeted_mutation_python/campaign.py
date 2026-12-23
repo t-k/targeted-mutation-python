@@ -15,6 +15,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from time import monotonic
 
@@ -575,9 +576,37 @@ def classify(route, observation, run, applied):
     return "source-survivor"
 
 
+def _invalid_slots_failure(trial: Trial) -> bool:
+    message = (
+        trial.first_failure.get("message", "")
+        if isinstance(trial.first_failure, dict)
+        else ""
+    )
+    return "__slots__ must be identifiers" in f"{message}\n{trial.detail}"
+
+
+def _killed_during_collection(trial: Trial) -> bool:
+    """Whether the executed mutation made pytest collection itself fail.
+
+    pytest exits with 2 after a collection error, or with 1 under ``-x`` or
+    ``--continue-on-collection-errors``. Exit codes alone are ambiguous (an
+    interrupt is also 2), so a failed collection report that follows activation
+    is required. Invalid ``__slots__`` names stay non-viable, not killed.
+    """
+    return (
+        trial.code in (1, 2)
+        and trial.active
+        and trial.collection_failed_after_activation
+        and not trial.transport_error
+        and not _invalid_slots_failure(trial)
+    )
+
+
 def trial_status(trial: Trial, baseline: Trial) -> str:
     if trial.timed_out:
         return "timeout"
+    if _killed_during_collection(trial):
+        return "failed"
     if trial.code not in (0, 1) or trial.collected != baseline.collected:
         return "invalid"
     if trial.code == 0:
@@ -634,7 +663,49 @@ def _with_failfast(args: tuple[str, ...]) -> tuple[str, ...]:
     return ("-x", *args)
 
 
-def _affected_tests(edit: Edit, baseline: Trial) -> tuple[str, ...] | None:
+@lru_cache(maxsize=16)
+def _statement_spans(path: Path, root: Path):
+    """Return (first, last) positions of all statements, outer ones first, and lines."""
+    source = load_source(path, root)
+    spans = []
+    for node in ast.walk(ast.parse(source.text)):
+        if isinstance(node, ast.stmt):
+            first = min(
+                (item.lineno, item.col_offset)
+                for item in (node, *getattr(node, "decorator_list", ()))
+            )
+            spans.append((first, (node.end_lineno, node.end_col_offset)))
+    return tuple(spans), tuple(source.lines)
+
+
+def _statement_lines(edit: Edit, root: Path) -> range | None:
+    """Return the lines of the innermost statement containing ``edit``.
+
+    CPython folds multi-line constants and reports only some of the statement's
+    lines, so a missing line event does not prove that the edit was not executed.
+    An edit in a function body resolves to a statement of that body, never to the
+    ``def`` executed at import, so uncalled functions remain unreached. Returns
+    None when the statement cannot be determined.
+    """
+    try:
+        spans, lines = _statement_spans(root / edit.path, root)
+        start = (edit.line, len(lines[edit.line - 1][: edit.column - 1].encode()))
+        end = (
+            edit.end_line,
+            len(lines[edit.end_line - 1][: edit.end_column - 1].encode()),
+        )
+    except (OSError, SyntaxError, ValueError, IndexError):
+        return None
+    innermost = None
+    for first, last in spans:
+        if first <= start and end <= last:
+            innermost = range(first[0], last[0] + 1)
+    return innermost
+
+
+def _affected_tests(
+    edit: Edit, baseline: Trial, runner: Runner
+) -> tuple[str, ...] | None:
     coverage = baseline.coverage
     if (
         not coverage
@@ -649,6 +720,13 @@ def _affected_tests(edit: Edit, baseline: Trial) -> tuple[str, ...] | None:
     if any(lineno in mod_lines for lineno in range(edit.line, edit.end_line + 1)):
         return None
     file_lines = coverage.get("lines", {}).get(edit.path, {})
+    statement = (
+        _statement_lines(edit, runner.workspace.seed)
+        if mod_lines or file_lines
+        else ()
+    )
+    if statement is None or not mod_lines.isdisjoint(statement):
+        return None
     hits: set[str] = set()
     for lineno in range(edit.line, edit.end_line + 1):
         hits.update(file_lines.get(str(lineno), ()))
@@ -669,6 +747,8 @@ def _affected_tests(edit: Edit, baseline: Trial) -> tuple[str, ...] | None:
             return None
         hits.update(baseline.spawned_tests)
     if not hits:
+        if any(str(lineno) in file_lines for lineno in statement):
+            return None
         # Avoid false unreached from constant folding inside an executed function/file:
         # only report 0-hit unreached when the file itself had no test-time line hits
         # or no executed code object starts on/before edit.line.
@@ -717,20 +797,16 @@ def error_reason(
 ) -> str:
     if trial.transport_error:
         reason = "trial worker transport failed"
-    elif trial.code not in (0, 1):
-        failure_msg = (
-            trial.first_failure.get("message", "")
-            if isinstance(trial.first_failure, dict)
-            else ""
+    elif _invalid_slots_failure(trial) and (
+        trial.code == 2
+        or (trial.code == 1 and trial.collection_failed_after_activation)
+    ):
+        reason = (
+            "mutation produced an invalid __slots__ name during pytest "
+            "collection (non-viable mutant)"
         )
-        combined = f"{failure_msg}\n{trial.detail}"
-        if trial.code == 2 and "__slots__ must be identifiers" in combined:
-            reason = (
-                "mutation produced an invalid __slots__ name during pytest "
-                "collection (non-viable mutant)"
-            )
-        else:
-            reason = f"pytest exited with code {trial.code}"
+    elif trial.code not in (0, 1):
+        reason = f"pytest exited with code {trial.code}"
     elif trial.collected != baseline.collected:
         sig_diff = describe_signature_diff(trial, baseline, limit=3)
         diff = sig_diff["summary"] if sig_diff is not None else ""
@@ -2596,7 +2672,7 @@ class Campaign:
             if obs_verdict in {"same", "changed"}:
                 observation = obs_verdict
         selected = (
-            _affected_tests(edit, baseline)
+            _affected_tests(edit, baseline, runner)
             if self.options.deterministic and not self.options.verify_survivors
             else None
         )

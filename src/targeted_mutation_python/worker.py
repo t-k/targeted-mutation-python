@@ -1221,6 +1221,7 @@ def _folded_constant_spans(source_text: str, target: tuple[int, int, int, int]):
         ast.UnaryOp,
         ast.BinOp,
         ast.Subscript,
+        ast.Slice,  # CPython 3.14 folds constant slices
     )
     tree = ast.parse(source_text)
     spans: set[tuple[int, int, int, int]] = set()
@@ -1297,6 +1298,53 @@ def _folded_ifexp_branch_span(
                 continue
         break
     return project_location(branch)
+
+
+def _enclosing_nop_spans(source_text: str, target: tuple[int, int, int, int]):
+    """Return spans of the nodes enclosing target within target's own scope.
+
+    A ``NOP`` left by a folded condition carries the span of an enclosing expression
+    or statement. Multi-line ``def`` statements also leave a ``NOP`` covering their
+    whole body in the *outer* code object, which runs at definition time. Stopping at
+    scope boundaries, and never accepting a definition's own span, keeps an uncalled
+    body from being reported as reached.
+    """
+    first, last = target[:2], target[2:]
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+    def encloses(node):
+        span = project_location(node)
+        return span[:2] <= first and last <= span[2:]
+
+    def enters_scope(node):
+        # Defaults, decorators and the first iterable are evaluated outside.
+        if isinstance(node, definitions):
+            return any(encloses(statement) for statement in node.body)
+        if isinstance(node, ast.Lambda):
+            return encloses(node.body)
+        return isinstance(node, comprehensions) and not encloses(
+            node.generators[0].iter
+        )
+
+    spans: set[tuple[int, int, int, int]] = set()
+
+    def walk(node):
+        if isinstance(node, (ast.expr, ast.stmt)):
+            if not encloses(node):
+                # Decorators precede the span of the definition they belong to.
+                for decorator in getattr(node, "decorator_list", ()):
+                    walk(decorator)
+                return
+            if enters_scope(node):
+                spans.clear()
+            elif not isinstance(node, definitions):
+                spans.add(project_location(node))
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    walk(ast.parse(source_text))
+    return frozenset(spans)
 
 
 def _folded_boolop_prev_span(
@@ -1437,6 +1485,11 @@ def physical_tracer(root, edit, taps):
     ifexp_branch = (
         _folded_ifexp_branch_span(source.text, target) if target is not None else None
     )
+    nop_spans = (
+        _enclosing_nop_spans(source.text, target)
+        if target is not None
+        else frozenset()
+    )
     boolop_prev = (
         _folded_boolop_prev_span(source.text, target) if target is not None else None
     )
@@ -1503,17 +1556,23 @@ def physical_tracer(root, edit, taps):
                     )
                     in folded_spans
                 }
-            if not matched:
+            if not matched and nop_spans:
                 # CPython 3.11+ folds constant `if`/`while` conditions into a NOP
                 # whose source span encloses the folded condition expression.
+                # NOPs of enclosing definitions run without entering their body.
                 matched = {
                     ins.offset
                     for ins in dis.get_instructions(code)
                     if ins.opname == "NOP"
                     and ins.positions.lineno is not None
                     and ins.positions.col_offset is not None
-                    and (ins.positions.lineno, ins.positions.col_offset) <= first
-                    and last <= (ins.positions.end_lineno, ins.positions.end_col_offset)
+                    and (
+                        ins.positions.lineno,
+                        ins.positions.col_offset,
+                        ins.positions.end_lineno,
+                        ins.positions.end_col_offset,
+                    )
+                    in nop_spans
                 }
             if not matched and ifexp_branch is not None:
                 # CPython folds constant `a if True else b` directly to the active branch.
@@ -1778,6 +1837,42 @@ def remap_paths(root, original):
     sys.path[:] = [str(root), str(root / "src"), *updated]
 
 
+def export_import_paths(root, original, keep_first):
+    """Make Python children started by tests import the snapshot as well.
+
+    Editable installs put the original tree on a child's ``sys.path``, which would
+    silently run unmutated code there. PYTHONPATH precedes site-packages, so repeat
+    this worker's project entries in it. ``keep_first`` preserves the leading entry
+    that holds the subprocess tracing hook.
+    """
+    prefix = Path(sys.prefix).resolve()
+
+    def snapshot_path(entry):
+        path = Path(entry).resolve()
+        if path.is_relative_to(prefix):
+            return None
+        if path.is_relative_to(root):
+            return path
+        if path.is_relative_to(original):
+            return root / path.relative_to(original)
+        return None
+
+    raw = os.environ.get("PYTHONPATH")
+    inherited = raw.split(os.pathsep) if raw else []
+    head = inherited[:1] if keep_first else []
+    project = [
+        str(path)
+        for path in map(snapshot_path, sys.path)
+        if path is not None and path.exists()
+    ]
+    rest = [
+        entry
+        for entry in inherited[len(head) :]
+        if not entry or snapshot_path(entry) is None
+    ]
+    os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*head, *project, *rest]))
+
+
 def _exception_lines(longrepr):
     # pytest marks the raised exception with "E   " lines. The message is cut
     # at 4000 characters, and long tracebacks (subprocess, deep helpers)
@@ -1812,6 +1907,9 @@ def main():
         startup_hooks = False
     root = Path.cwd()
     remap_paths(root, Path(request["original"]))
+    export_import_paths(
+        root, Path(request["original"]), keep_first=subproc_hits_path is not None
+    )
     taps = Taps()
     observations = {
         path: {tuple(loc): site for loc, site in sites}
@@ -2047,6 +2145,7 @@ def main():
             self.started = []
             self.outcomes = []
             self.failure_after_activation = False
+            self.collection_failed_after_activation = False
             self.tracing_lost = False
             self.first_failure = None
             self.first_activated_failure = None
@@ -2071,6 +2170,10 @@ def main():
 
         def pytest_collectreport(self, report):
             self._record_failure(report, "collect")
+            if report.failed:
+                _ingest_subproc_hits()
+                if taps.active:
+                    self.collection_failed_after_activation = True
 
         def pytest_collection_finish(self, session):
             self.collected = [item.nodeid for item in session.items]
@@ -2211,6 +2314,7 @@ def main():
         "active": taps.active,
         "activation_kind": taps.activation_kind,
         "failure_after_activation": plugin.failure_after_activation,
+        "collection_failed_after_activation": plugin.collection_failed_after_activation,
         "first_failure": plugin.first_failure,
         "first_activated_failure": plugin.first_activated_failure,
         "outside": sorted(set(outside)),

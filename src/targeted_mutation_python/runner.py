@@ -92,6 +92,7 @@ class Trial:
     cancelled: bool = False
     launched: bool = False
     activation_kind: str | None = None
+    collection_failed_after_activation: bool = False
 
     @property
     def signature(self):
@@ -1878,6 +1879,9 @@ class Runner:
                     chain_hits,
                     first_activated_failure=result.get("first_activated_failure"),
                     activation_kind=result.get("activation_kind"),
+                    collection_failed_after_activation=bool(
+                        result.get("collection_failed_after_activation", False)
+                    ),
                 )
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             if self.cancelled:
