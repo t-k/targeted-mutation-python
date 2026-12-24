@@ -102,6 +102,16 @@ class _TmtArgumentParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self._positional_flag_hints = dict(positional_flag_hints or {})
 
+    def _print_message(self, message: str, file=None) -> None:
+        if not message:
+            return
+        if file is None:
+            file = sys.stderr
+        if file is None:
+            return
+        file.write(message)
+        file.flush()
+
     def error(self, message: str):
         if message.startswith("unrecognized arguments:"):
             unknown_tokens = message.split(":", 1)[1].strip().split()
