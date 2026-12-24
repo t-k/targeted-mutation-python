@@ -18,7 +18,7 @@ import re
 import signal
 import sys
 import tempfile
-import tomllib
+import textwrap
 from dataclasses import replace
 from pathlib import Path
 
@@ -33,7 +33,9 @@ from .campaign import (
     Report,
     load_killed_entries,
 )
-from .discovery import KNOWN_RULE_FILTERS, safe_ast_dump
+from .config_file import ProjectConfig
+from .config_file import load as load_project_config
+from .discovery import KNOWN_RULE_FILTERS, KNOWN_RULES, PROFILE_RULES, safe_ast_dump
 from .forkserver import supported as forkserver_supported
 from .report import (
     clean,
@@ -137,6 +139,43 @@ def _non_empty_cli_path(flag: str):
     return parse
 
 
+def _profile_help() -> str:
+    """Describe the profiles and list the rules that --rule and --exclude-rule accept."""
+
+    def names(rules) -> str:
+        return textwrap.fill(
+            ", ".join(sorted(rules)),
+            78,
+            initial_indent="    ",
+            subsequent_indent="    ",
+            break_on_hyphens=False,
+        )
+
+    targeted = PROFILE_RULES["targeted"]
+    return "\n".join(
+        (
+            "profiles (--mutators):",
+            "  targeted      comparisons with observed thresholds, plus realistic edits of",
+            "                logic, arithmetic, min/max, ordering, slices, None checks and",
+            "                exceptions, run only where the tests evaluated the expression",
+            "  full          everything in targeted, plus literals, return values, deleted",
+            "                statements, constant conditions and further operator swaps",
+            "  source-only   the full catalogue without thresholds, by editing source copies",
+            "  conventional  only the boundary and negation of standalone comparisons",
+            "",
+            "comparisons only, with observed thresholds:",
+            "  --rule comparison-operator --rule comparison-threshold --rule comparison-margin",
+            "",
+            "rules in targeted and full:",
+            names(targeted),
+            "rules only in full:",
+            names(PROFILE_RULES["full"] - targeted),
+            "with --since and --undo-changes:",
+            names({"git-revert"}),
+        )
+    )
+
+
 def analysis_parser(prog: str | None = None):
     base_prog = prog or _CURRENT_PROG.get()
     sub_prog = base_prog if base_prog.endswith(" analyze") else f"{base_prog} analyze"
@@ -144,6 +183,8 @@ def analysis_parser(prog: str | None = None):
         prog=sub_prog,
         allow_abbrev=False,
         positional_flag_hints=_ANALYZE_POSITIONAL_FLAG_HINTS,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_profile_help(),
     )
     parser.add_argument(
         "paths", nargs="*", help="Python files or directories relative to the project"
@@ -179,17 +220,46 @@ def analysis_parser(prog: str | None = None):
         metavar="GLOB",
         help="override automatic exclusions to include matching paths in the temporary workspace",
     )
-    parser.add_argument("--exclude-rule", action="append", default=[])
+    parser.add_argument(
+        "--rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="run only the mutations of this rule (repeatable; see the rules below)",
+    )
+    parser.add_argument(
+        "--exclude-rule",
+        action="append",
+        default=[],
+        metavar="RULE",
+        help="leave out the mutations of this rule, after --rule (repeatable)",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
-        "--mutators", choices=["targeted", "full", "source-only", "conventional"]
-    )
-    group.add_argument("--full", dest="mutators", action="store_const", const="full")
-    group.add_argument(
-        "--source-only", dest="mutators", action="store_const", const="source-only"
+        "--mutators",
+        choices=["targeted", "full", "source-only", "conventional"],
+        help="which mutations to run (default: targeted; see the profiles below)",
     )
     group.add_argument(
-        "--conventional", dest="mutators", action="store_const", const="conventional"
+        "--full",
+        dest="mutators",
+        action="store_const",
+        const="full",
+        help="same as --mutators full",
+    )
+    group.add_argument(
+        "--source-only",
+        dest="mutators",
+        action="store_const",
+        const="source-only",
+        help="same as --mutators source-only",
+    )
+    group.add_argument(
+        "--conventional",
+        dest="mutators",
+        action="store_const",
+        const="conventional",
+        help="same as --mutators conventional",
     )
     parser.set_defaults(mutators="targeted")
     parser.add_argument(
@@ -357,27 +427,10 @@ def analysis_parser(prog: str | None = None):
     parser.add_argument(
         "--no-config",
         action="store_true",
-        help="ignore [tool.tmt] configuration in pyproject.toml",
+        help="ignore tmt.toml and [tool.tmt] in pyproject.toml",
     )
     parser.set_defaults(pytest_args=[])
     return parser
-
-
-def load_project_config(root: Path) -> dict:
-    pyproject = root / "pyproject.toml"
-    if not pyproject.is_file():
-        return {}
-    try:
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    except ValueError as error:  # invalid TOML or UTF-8; neither message names the file
-        raise ValueError(f"cannot parse {pyproject}: {error}") from error
-    tool = data.get("tool", {})
-    if not isinstance(tool, dict):
-        raise ValueError(f"[tool] in {pyproject} must be a table")
-    section = tool.get("tmt", {})
-    if not isinstance(section, dict):
-        raise ValueError(f"[tool.tmt] in {pyproject} must be a table")
-    return section
 
 
 def _cli_has_flag(cli_args: list[str], *flags: str) -> bool:
@@ -443,6 +496,7 @@ _CONFIG_LIST_FLAGS = {
     "exclude": ("--exclude",),
     "copy_exclude": ("--copy-exclude",),
     "copy_include": ("--copy-include",),
+    "rule": ("--rule",),
     "exclude_rule": ("--exclude-rule",),
     "test": ("--test",),
     "lines": ("--lines",),
@@ -488,6 +542,8 @@ def _config_list_problems(key: str, items: list[str]) -> list[str]:
     checked = [item for item in dict.fromkeys(items) if "\x00" not in item]
     if key == "exclude_rule":
         problems.extend(rule_filter_problems(checked))
+    if key == "rule":
+        problems.extend(rule_filter_problems(checked, KNOWN_RULES))
     if key == "lines":
         for item in checked:
             try:
@@ -567,22 +623,25 @@ def _parse_config_value(section_name: str, key: str, value: object) -> object:
     return Path(value) if key in {"baseline", "baseline_log"} else value
 
 
-def _parse_config(config: dict) -> dict[str, dict[str, object]]:
-    """Validate the whole [tool.tmt] section, keyed by runner name ("" for the shared table).
+def _parse_config(
+    config: dict, section: str = "[tool.tmt]", source: str = "pyproject.toml"
+) -> dict[str, dict[str, object]]:
+    """Validate the whole configuration section, keyed by runner name ("" for the shared table).
 
     Every problem is reported at once, including those in values overridden on the command
     line and in the table of the runner not in use, so a typo cannot stay hidden.
     """
     problems: list[str] = []
     parsed: dict[str, dict[str, object]] = {}
-    tables = [("", "[tool.tmt]", config)]
+    prefix = section.removesuffix("]")
+    tables = [("", section, config)]
     for runner in _CONFIG_RUNNER_TABLES:
         if runner not in config:
             continue
         if isinstance(config[runner], dict):
-            tables.append((runner, f"[tool.tmt.{runner}]", config[runner]))
+            tables.append((runner, f"{prefix}.{runner}]", config[runner]))
         else:
-            problems.append(f"[tool.tmt.{runner}] must be a table")
+            problems.append(f"{prefix}.{runner}] must be a table")
     for runner, section_name, table in tables:
         values = parsed[runner] = {}
         known_keys = set(_CONFIG_FLAGS)
@@ -593,7 +652,7 @@ def _parse_config(config: dict) -> dict[str, dict[str, object]]:
         for key, value in table.items():
             if key not in known_keys:
                 suggestion = difflib.get_close_matches(
-                    key, sorted(known_keys), n=1, cutoff=0.6
+                    key, sorted(known_keys), n=1, cutoff=0.65
                 )
                 hint = f" — did you mean {suggestion[0]!r}?" if suggestion else ""
                 problems.append(f"unknown key {key!r} in {section_name}{hint}")
@@ -604,20 +663,37 @@ def _parse_config(config: dict) -> dict[str, dict[str, object]]:
                     problems.append(str(error))
     if problems:
         raise ValueError(
-            f"invalid pyproject.toml configuration (version {_version()}): "
+            f"invalid {source} configuration (version {_version()}): "
             + "; ".join(problems)
         )
     return parsed
 
 
+def _resolve_config_paths(key: str, value: object, base: Path | None) -> object:
+    """Make file-valued settings of a ``tmt.toml`` relative to its directory."""
+    if base is None:
+        return value
+    if key in {"baseline", "baseline_log"}:
+        return base / value
+    if key == "skip_killed_from":
+        return [base / item for item in value]
+    return value
+
+
 def apply_project_config(
     options: argparse.Namespace,
-    config: dict,
+    config: dict | ProjectConfig,
     cli_args: list[str],
     *,
     cli_pytest_args_supplied: bool = False,
 ) -> None:
-    parsed = _parse_config(config)
+    if isinstance(config, dict):
+        config = ProjectConfig(config)
+    parsed = _parse_config(
+        config.values,
+        config.section,
+        "pyproject.toml" if config.base is None else str(config.path),
+    )
     cli_paths_supplied = bool(options.paths)
 
     def cli_supplied(key: str) -> bool:
@@ -630,7 +706,7 @@ def apply_project_config(
     def apply(values: dict[str, object]) -> None:
         for key, value in values.items():
             if not cli_supplied(key):
-                setattr(options, key, value)
+                setattr(options, key, _resolve_config_paths(key, value, config.base))
 
     apply(parsed[""])
     fell_back = (
@@ -644,7 +720,7 @@ def apply_project_config(
     # The effective runner's table may set quiet, so decide on the notice after applying it.
     if fell_back and not options.quiet:
         print(
-            "targeted-mutation-python: [tool.tmt].runner = 'forkserver' is "
+            f"targeted-mutation-python: {config.section}.runner = 'forkserver' is "
             "supported on Linux only; falling back to 'spawn'",
             file=sys.stderr,
         )
@@ -723,18 +799,43 @@ def atomic_text(path, text):
             temporary.unlink(missing_ok=True)
 
 
-def rule_filter_problems(rules: list[str] | tuple[str, ...]) -> list[str]:
+def rule_filter_problems(
+    rules: list[str] | tuple[str, ...], accepted: frozenset[str] = KNOWN_RULE_FILTERS
+) -> list[str]:
     """Describe every unknown rule name, with the closest known rule when there is one."""
-    known = sorted(KNOWN_RULE_FILTERS)
+    known = sorted(accepted)
     problems = []
     for rule in rules:
-        if rule in KNOWN_RULE_FILTERS:
+        if rule in accepted:
             continue
         suggestion = difflib.get_close_matches(rule, known, n=1, cutoff=0.6)
         if suggestion:
             problems.append(f"Unknown rule {rule!r}. Did you mean {suggestion[0]!r}?")
         else:
             problems.append(f"Unknown rule {rule!r}. Valid rules: {', '.join(known)}")
+    return problems
+
+
+def rule_selection_problems(
+    rules: list[str], profile: str, undo_changes: bool
+) -> list[str]:
+    """Describe every --rule that is unknown or that the selected profile never produces."""
+    if problems := rule_filter_problems(rules, KNOWN_RULES):
+        return problems
+    problems = []
+    for rule in rules:
+        if rule == "git-revert":
+            if not undo_changes:
+                problems.append("--rule git-revert requires --since and --undo-changes")
+        elif rule not in PROFILE_RULES[profile]:
+            available = " or ".join(
+                f"--mutators {name}"
+                for name in ("targeted", "full", "source-only")
+                if rule in PROFILE_RULES[name]
+            )
+            problems.append(
+                f"rule {rule!r} is not part of the {profile!r} profile; use {available}"
+            )
     return problems
 
 
@@ -944,12 +1045,19 @@ def run_analyze(arguments):
         parser.error("--root must be a directory")
     if not options.no_config:
         config = load_project_config(options.root.resolve())
-        if config:
+        # A configuration must not be able to hide that it is in use.
+        announced = config.base is not None and not options.quiet
+        if config.values:
             apply_project_config(
                 options,
                 config,
                 arguments,
                 cli_pytest_args_supplied=cli_pytest_args_supplied,
+            )
+        if announced:
+            print(
+                f"targeted-mutation-python: using configuration {clean(str(config.path))}",
+                file=sys.stderr,
             )
     if problems := _blank_option_problems(options):
         parser.error("; ".join(problems))
@@ -1010,6 +1118,10 @@ def run_analyze(arguments):
         validate_rule_filters(options.exclude_rule)
     except ValueError as error:
         parser.error(str(error))
+    if problems := rule_selection_problems(
+        options.rule, options.mutators, options.undo_changes
+    ):
+        parser.error("; ".join(problems))
     try:
         index, count = _parse_shard(options.shard)
     except ValueError:
@@ -1128,6 +1240,7 @@ def run_analyze(arguments):
                 audit=options.audit,
                 test_args=test_args,
                 shard=(index, count),
+                rules=tuple(options.rule),
                 excluded_rules=tuple(options.exclude_rule),
                 only_ids=tuple(options.only_ids),
                 skip_killed_paths=effective_skip_killed_paths,

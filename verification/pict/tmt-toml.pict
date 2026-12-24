@@ -1,0 +1,8 @@
+# Where settings come from and which mistakes in tmt.toml must stop the run
+Location: none, root, config_dir, both, parent_in_repo, parent_outside_repo
+Content: python, other_tool_only, invalid_other_tool, unknown_section, key_outside, not_a_table, unknown_key, bad_value, empty_python
+Pyproject: absent, tool_tmt
+Quiet: off, on
+NoConfig: no, yes
+
+IF [Location] = "none" THEN [Content] = "python";

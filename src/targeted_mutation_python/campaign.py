@@ -98,6 +98,7 @@ class Options:
     audit: bool = False
     test_args: tuple[str, ...] = ()
     shard: tuple[int, int] = (0, 1)
+    rules: tuple[str, ...] = ()
     excluded_rules: tuple[str, ...] = ()
     only_ids: tuple[str, ...] = ()
     skip_killed_ids: frozenset[str] = frozenset()
@@ -1308,6 +1309,34 @@ class Campaign:
         self.options = options
         self.progress = progress
         self.notice = notice
+        # Sites whose evaluation the instrumented baseline recorded.
+        self._reach_probed: frozenset[str] = frozenset()
+
+    def _rule_excluded(self, edit: Edit) -> bool:
+        return edit.rule in self.options.excluded_rules or (
+            edit.rule == "string-literal"
+            and edit.message_literal
+            and "string-literal:messages" in self.options.excluded_rules
+        )
+
+    def _rule_selected(self, edit: Edit) -> bool:
+        """--rule selects first, then --exclude-rule removes."""
+        return (
+            not self.options.rules or edit.rule in self.options.rules
+        ) and not self._rule_excluded(edit)
+
+    def _observes_reach(self, site) -> bool:
+        """Whether the baseline records if ``site`` was evaluated.
+
+        The operands of arithmetic inside a comparison are observed by a tap that needs
+        the bare expression in deterministic mode. What it records is copied to the reach
+        observations after the baseline, for the edits that do not use the operands.
+        """
+        return (
+            site.broad
+            and not site.probe
+            and not (self.options.deterministic and site.compare_arith_ctx is not None)
+        )
 
     def _has_any_production_changes(self) -> bool:
         if not self.options.since:
@@ -1450,16 +1479,12 @@ class Campaign:
         sites_by_path: dict[str, list] = {}
         for site in sites:
             sites_by_path.setdefault(site.source.path, []).append(site)
-        exclude_messages = "string-literal:messages" in self.options.excluded_rules
         active_by_path: dict[str, list] = {}
         excluded_by_path: dict[str, list] = {}
         for edit in all_edits:
-            is_excluded = edit.rule in self.options.excluded_rules or (
-                exclude_messages
-                and edit.rule == "string-literal"
-                and edit.message_literal
-            )
-            if is_excluded:
+            # A directive for a rule that --rule leaves out is still needed in other runs,
+            # so its edits count as active here.
+            if self._rule_excluded(edit):
                 excluded_by_path.setdefault(edit.path, []).append(edit)
             else:
                 active_by_path.setdefault(edit.path, []).append(edit)
@@ -1496,17 +1521,7 @@ class Campaign:
         return frozenset(entries), self.options.skip_killed_ids, warnings
 
     def _profile_file_candidates(self, all_edits) -> dict[str, int]:
-        exclude_messages = "string-literal:messages" in self.options.excluded_rules
-        active_edits = [
-            edit
-            for edit in all_edits
-            if edit.rule not in self.options.excluded_rules
-            and not (
-                exclude_messages
-                and edit.rule == "string-literal"
-                and edit.message_literal
-            )
-        ]
+        active_edits = [edit for edit in all_edits if self._rule_selected(edit)]
         return _count_file_candidates(self.selection.paths, active_edits)
 
     def _edits_with_skipped(
@@ -1526,7 +1541,6 @@ class Campaign:
             if all_edits is None
             else all_edits
         )
-        exclude_messages = "string-literal:messages" in self.options.excluded_rules
         only_ids = frozenset(self.options.only_ids)
         eff_skip_ids = (
             frozenset()
@@ -1537,12 +1551,7 @@ class Campaign:
         filtered = [
             edit
             for edit in edits
-            if edit.rule not in self.options.excluded_rules
-            and not (
-                exclude_messages
-                and edit.rule == "string-literal"
-                and edit.message_literal
-            )
+            if self._rule_selected(edit)
             and (not only_ids or edit.id in only_ids)
             and int(edit.id, 16) % count == index
         ]
@@ -1583,10 +1592,10 @@ class Campaign:
     def _dynamic_edits_possible(self, sites) -> bool:
         if self.options.profile == "conventional":
             return False
-        if (
-            "comparison-threshold" in self.options.excluded_rules
-            and "comparison-margin" in self.options.excluded_rules
-        ):
+        dynamic = {"comparison-threshold", "comparison-margin"}
+        if self.options.rules:
+            dynamic &= set(self.options.rules)
+        if not dynamic - set(self.options.excluded_rules):
             return False
         return any(
             site.probe
@@ -1853,6 +1862,10 @@ class Campaign:
                     ]
                     if site.probe:
                         observe.setdefault(site.source.path, []).append((loc, site.id))
+                    if self._observes_reach(site):
+                        extra_observe.setdefault(site.source.path, []).append(
+                            {"kind": "reach", "loc": loc, "site": site.reach_id}
+                        )
                     if not self.options.deterministic:
                         continue
                     if site.pure_condition:
@@ -1918,6 +1931,9 @@ class Campaign:
                                     "is_left": is_left,
                                 }
                             )
+                self._reach_probed = frozenset(
+                    site.reach_id for site in sites if self._observes_reach(site)
+                )
                 probe_timeout = initial_timeout
                 runner.timeout = probe_timeout
                 probe_started = monotonic()
@@ -1984,6 +2000,14 @@ class Campaign:
                     spawned_commands=tuple(
                         dict.fromkeys(baseline.spawned_commands + probe.spawned_commands)
                     ),
+                )
+                # The tap that observes arithmetic replaces the reach tap of its expression, so
+                # every edit of that expression counts as evaluated when it recorded one.
+                probe.extra_observations.update(
+                    (site.reach_id, True)
+                    for site in sites
+                    if site.compare_arith_ctx is not None
+                    and f"{site.id}:arith" in probe.extra_observations
                 )
                 all_edits = self._unfiltered_edits(
                     sites, probe.observations, workspace.seed, previous
@@ -2789,10 +2813,18 @@ class Campaign:
             if self.options.deterministic and not self.options.verify_survivors
             else None
         )
+        # A verdict other than `unreached` is based on a recorded evaluation, even when it
+        # is `unknown`. Coverage misses code in threads that started without `threading`.
+        evaluated = edit.reach_id in (extra_observations or {}) or (
+            can_use_obs and obs_verdict != "unreached"
+        )
+        if evaluated and selected == ():
+            selected = None
         line_covered = selected is not None and len(selected) > 0
         unreached_probe = (
             route == "probe"
             and obs_verdict == "unreached"
+            and not evaluated
             and (not line_covered or edit.obs_kind == "chain-literal")
             and bool(baseline.collected)
             and not baseline.spawned
@@ -2803,13 +2835,25 @@ class Campaign:
             selected is not None
             and len(selected) == 0
             and not baseline.spawned
-            and obs_verdict not in {"same", "changed"}
         )
-        if selected is not None and len(selected) == 0 and obs_verdict in {"same", "changed"}:
-            selected = None
+        # The default profile runs its operator edits through the overlay, and only where
+        # the instrumented baseline evaluated the expression.
+        broad = self.options.profile == "targeted" and edit.broad
+        unevaluated = (
+            broad
+            and edit.reach_id in self._reach_probed
+            and edit.reach_id not in (extra_observations or {})
+            and bool(baseline.collected)
+            and spawns_clear
+            and not baseline.bypassed
+            and not baseline.startup_hooks
+        )
         pruned_unreached = (
-            (unreached_probe or unreached_by_coverage)
-            and self.options.deterministic
+            (
+                unevaluated
+                or (unreached_probe or unreached_by_coverage)
+                and self.options.deterministic
+            )
             and not self.options.verify_survivors
             and not force_replay
         )
@@ -2827,17 +2871,18 @@ class Campaign:
         elif pruned:
             status, evidence, detail = "input-gap", "observed", ""
         else:
+            overlay = broad or (
+                self.options.deterministic
+                and route == "probe"
+                and self.options.profile != "source-only"
+                and edit.is_expression
+                and edit.obs_kind
+                not in {"bool-operand", "bool-operator", "chain-op", "condition-const"}
+            )
             storage = (
-                "physical"
-                if not self.options.deterministic
-                or baseline.spawned
-                or baseline.bypassed
-                or route == "source"
-                or self.options.profile == "source-only"
-                or not edit.is_expression
-                or edit.obs_kind
-                in {"bool-operand", "bool-operator", "chain-op", "condition-const"}
-                else "overlay"
+                "overlay"
+                if overlay and not baseline.spawned and not baseline.bypassed
+                else "physical"
             )
             filtered_flags = (
                 _filter_pytest_flags(self.options.test_args)
@@ -2855,15 +2900,41 @@ class Campaign:
             else:
                 trial_args = self.options.test_args
                 expected_baseline = baseline
-            exec_kwargs = {"edit": edit}
-            if trial_args != self.options.test_args:
-                exec_kwargs["args"] = trial_args
-            if storage == "physical" and self.options.trace_subprocesses:
-                exec_kwargs["trace_subprocesses"] = True
-            trial = runner.execute(storage, **exec_kwargs)
-            if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
-                probe_runs += storage == "overlay"
-                source_runs += storage == "physical"
+
+            def run_trial(args: tuple[str, ...]) -> Trial:
+                """Run the edit, on disk if the overlay cannot represent what happened.
+
+                Children read the file on disk. With an overlay that is the original code,
+                so neither a result nor a timeout says anything about the edit.
+                """
+                nonlocal storage, probe_runs, source_runs
+                while True:
+                    kwargs = {"edit": edit}
+                    if args != self.options.test_args:
+                        kwargs["args"] = args
+                    if storage == "physical" and self.options.trace_subprocesses:
+                        kwargs["trace_subprocesses"] = True
+                    trial = runner.execute(storage, **kwargs)
+                    cancelled = getattr(trial, "cancelled", False)
+                    if not cancelled or getattr(trial, "launched", False):
+                        probe_runs += storage == "overlay"
+                        source_runs += storage == "physical"
+                    if (
+                        storage == "physical"
+                        or cancelled
+                        or trial.transport_error
+                        or not (
+                            trial.spawned
+                            or trial.bypassed
+                            or not trial.timed_out
+                            and not trial.active
+                            and trial.code in (0, 2, None)
+                        )
+                    ):
+                        return trial
+                    storage = "physical"
+
+            trial = run_trial(trial_args)
             if getattr(trial, "cancelled", False):
                 return (
                     Result(
@@ -2878,37 +2949,6 @@ class Campaign:
                     False,
                     False,
                 )
-            if (
-                storage == "overlay"
-                and not trial.transport_error
-                and not trial.timed_out
-                and (
-                    trial.spawned
-                    or trial.bypassed
-                    or not trial.active
-                    and trial.code in (0, 2, None)
-                )
-            ):
-                storage = "physical"
-                if self.options.trace_subprocesses:
-                    exec_kwargs["trace_subprocesses"] = True
-                trial = runner.execute(storage, **exec_kwargs)
-                if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
-                    source_runs += 1
-                if getattr(trial, "cancelled", False):
-                    return (
-                        Result(
-                            edit,
-                            "not-evaluated",
-                            "interrupted",
-                            detail="interrupted during evaluation",
-                            suppression=edit.ignore,
-                        ),
-                        probe_runs,
-                        source_runs,
-                        False,
-                        False,
-                    )
             if observation_lost(trial):
                 observation = "unknown"
                 sample = None
@@ -2925,16 +2965,7 @@ class Campaign:
                 and not trial.transport_error
                 and trial.collection_failed_after_activation
             ):
-                full_args = _with_failfast(self.options.test_args)
-                full_kwargs = {"edit": edit}
-                if full_args != self.options.test_args:
-                    full_kwargs["args"] = full_args
-                if storage == "physical" and self.options.trace_subprocesses:
-                    full_kwargs["trace_subprocesses"] = True
-                trial = runner.execute(storage, **full_kwargs)
-                if not getattr(trial, "cancelled", False) or getattr(trial, "launched", False):
-                    probe_runs += storage == "overlay"
-                    source_runs += storage == "physical"
+                trial = run_trial(_with_failfast(self.options.test_args))
                 if getattr(trial, "cancelled", False):
                     return (
                         Result(

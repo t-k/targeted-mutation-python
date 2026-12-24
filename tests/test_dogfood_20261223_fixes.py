@@ -387,7 +387,14 @@ def test_collection_failure_after_activation_is_killed(tmp_path: Path, mode: str
         },
     )
     report = _run(root, mode)
-    assert report.results
+    # No test uses the decorator incorrectly, so its `raise` is never reached.
+    statuses = _statuses(report)
+    raised = statuses.pop((4, "raise TypeError('usage')", "pass"))
+    assert raised == "unreached"
+    assert statuses
+    assert set(statuses.values()) == {"killed"}
+    comparisons = ("comparison-operator", "comparison-threshold")
+    report = _run(root, mode, rules=comparisons)
     assert {r.status for r in report.results} == {"killed"}
     assert report.exit_code == 0
 

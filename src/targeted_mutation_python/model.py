@@ -677,6 +677,10 @@ class Edit:
     ignore_aliases: tuple[str, ...] = ()
     likely_equivalent: dict | None = None
     added_only: bool = False
+    # An operator edit that the default profile runs through the import overlay.
+    broad: bool = False
+    # Observation key that records whether the mutated expression was evaluated.
+    reach_id: str | None = None
 
     def apply(self, text: str) -> str:
         if text[self.start : self.end] != self.expression:

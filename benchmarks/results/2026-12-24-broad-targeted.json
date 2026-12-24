@@ -1,0 +1,198 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.12.13",
+  "reference": "b61f8d375edc264e05a0e8538eb8c105e415c2e1",
+  "rounds": 2,
+  "jobs": 4,
+  "faults": 20,
+  "modes": {
+    "reference targeted": {
+      "wall_seconds": [
+        22.369,
+        12.201
+      ],
+      "cpu_seconds": [
+        8.06,
+        7.42
+      ],
+      "median_wall_seconds": 17.285,
+      "median_cpu_seconds": 7.74,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 19,
+        "killed": 7,
+        "survived": 12,
+        "unreached": 0,
+        "mutants_run": 19,
+        "mutation_replays": 0,
+        "source_runs": 19,
+        "avoided": 0
+      },
+      "faults_found": 6,
+      "faults_missed": [
+        " or user.get(\"blocked\")",
+        "line[\"price\"] * line[\"quantity\"]",
+        "cents * percent // 100",
+        "[base + 1]",
+        "(number - 1) * size",
+        "min(cents, limit)",
+        ", reverse=True",
+        "ordered[:limit]",
+        "start : start + size",
+        "if line.get(\"cancelled\", False):",
+        "stock.get(sku, 0)",
+        "(KeyError, ValueError)",
+        "raise ValueError(\"quantity must be positive\")",
+        "\"open\""
+      ]
+    },
+    "reference targeted --deterministic": {
+      "wall_seconds": [
+        13.137,
+        6.393
+      ],
+      "cpu_seconds": [
+        3.78,
+        3.67
+      ],
+      "median_wall_seconds": 9.765,
+      "median_cpu_seconds": 3.725,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 19,
+        "killed": 7,
+        "survived": 12,
+        "unreached": 0,
+        "mutants_run": 19,
+        "mutation_replays": 7,
+        "source_runs": 0,
+        "avoided": 12
+      },
+      "faults_found": 6,
+      "faults_missed": [
+        " or user.get(\"blocked\")",
+        "line[\"price\"] * line[\"quantity\"]",
+        "cents * percent // 100",
+        "[base + 1]",
+        "(number - 1) * size",
+        "min(cents, limit)",
+        ", reverse=True",
+        "ordered[:limit]",
+        "start : start + size",
+        "if line.get(\"cancelled\", False):",
+        "stock.get(sku, 0)",
+        "(KeyError, ValueError)",
+        "raise ValueError(\"quantity must be positive\")",
+        "\"open\""
+      ]
+    },
+    "targeted": {
+      "wall_seconds": [
+        54.303,
+        34.347
+      ],
+      "cpu_seconds": [
+        28.27,
+        27.5
+      ],
+      "median_wall_seconds": 44.325,
+      "median_cpu_seconds": 27.885,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 77,
+        "killed": 41,
+        "survived": 36,
+        "unreached": 0,
+        "mutants_run": 77,
+        "mutation_replays": 58,
+        "source_runs": 19,
+        "avoided": 0
+      },
+      "faults_found": 17,
+      "faults_missed": [
+        "(number - 1) * size",
+        "raise ValueError(\"quantity must be positive\")",
+        "\"open\""
+      ]
+    },
+    "targeted --deterministic": {
+      "wall_seconds": [
+        56.392,
+        33.405
+      ],
+      "cpu_seconds": [
+        29.56,
+        29.61
+      ],
+      "median_wall_seconds": 44.899,
+      "median_cpu_seconds": 29.585,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 77,
+        "killed": 41,
+        "survived": 36,
+        "unreached": 0,
+        "mutants_run": 77,
+        "mutation_replays": 83,
+        "source_runs": 0,
+        "avoided": 15
+      },
+      "faults_found": 17,
+      "faults_missed": [
+        "(number - 1) * size",
+        "raise ValueError(\"quantity must be positive\")",
+        "\"open\""
+      ]
+    },
+    "full": {
+      "wall_seconds": [
+        97.821,
+        63.866
+      ],
+      "cpu_seconds": [
+        79.32,
+        79.32
+      ],
+      "median_wall_seconds": 80.843,
+      "median_cpu_seconds": 79.32,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 245,
+        "killed": 177,
+        "survived": 67,
+        "unreached": 1,
+        "mutants_run": 244,
+        "mutation_replays": 0,
+        "source_runs": 245,
+        "avoided": 0
+      },
+      "faults_found": 20,
+      "faults_missed": []
+    },
+    "full --deterministic": {
+      "wall_seconds": [
+        107.455,
+        65.362
+      ],
+      "cpu_seconds": [
+        87.5,
+        84.34
+      ],
+      "median_wall_seconds": 86.408,
+      "median_cpu_seconds": 85.92,
+      "verdicts_repeat": true,
+      "counts": {
+        "candidates": 245,
+        "killed": 177,
+        "survived": 67,
+        "unreached": 1,
+        "mutants_run": 244,
+        "mutation_replays": 15,
+        "source_runs": 260,
+        "avoided": 18
+      },
+      "faults_found": 20,
+      "faults_missed": []
+    }
+  }
+}

@@ -552,7 +552,7 @@ SAMPLE_VALUES = {
     "mutators": "full", "jobs": 7, "sample_prior_killed": 3, "timeout": 11, "baseline_timeout": 12,
     "kill_grace": 13, "after_abnormal_exit": ["a", "b"], "after_failed_trial": ["c"],
     "runner": "forkserver", "format": "sarif", "baseline": "b.json", "baseline_log": "b.log",
-    "since": "HEAD~1", "shard": "1/3", "exclude_rule": ["return-value"],
+    "since": "HEAD~1", "shard": "1/3", "exclude_rule": ["return-value"], "rule": ["comparison-operator"],
     "skip_killed_from": ["prior.json"], "lines": ["src/shipping.py:2"],
 }
 CONVERTED_VALUES = {

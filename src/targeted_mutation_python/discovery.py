@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import broad as broad_rules
 from .model import (
     ORDERED,
     Edit,
@@ -70,9 +71,40 @@ KNOWN_RULES = frozenset(
         "string-literal",
         "return-value",
         "call-substitution",
+        "condition-negation",
+        "none-truthiness",
+        "fallback-removal",
+        "sort-order",
+        "slice-boundary",
+        "exception-raise",
+        "exception-handler",
         "git-revert",
     }
 )
+_COMPARISON_RULES = frozenset({"comparison-operator", "comparison-threshold", "comparison-margin"})
+# Rules that each profile can produce. `git-revert` needs --undo-changes instead of a profile.
+PROFILE_RULES = {
+    "conventional": frozenset({"comparison-operator"}),
+    "targeted": _COMPARISON_RULES
+    | {
+        "arithmetic-operator",
+        "augassign-operator",
+        "rounding-order",
+        "boolean-operator",
+        "boolean-operand",
+        "unary-operator",
+        "condition-negation",
+        "call-substitution",
+        "sort-order",
+        "slice-boundary",
+        "integer-step",
+        "fallback-removal",
+        "exception-raise",
+        "exception-handler",
+    },
+    "full": KNOWN_RULES - {"git-revert"},
+    "source-only": KNOWN_RULES - {"git-revert", "comparison-threshold", "comparison-margin"},
+}
 KNOWN_RULE_FILTERS = KNOWN_RULES | frozenset({"string-literal:messages"})
 
 
@@ -353,6 +385,13 @@ class Site:
     message_literal: bool = False
     boundary_equiv_reason: str | None = None
     is_math_rounding_call: bool = False
+    broad: bool = False
+    context: broad_rules.NodeContext = broad_rules.DEFAULT
+    in_message: bool = False
+
+    @property
+    def reach_id(self) -> str:
+        return f"{self.id}:reach"
 
     @property
     def expression(self) -> str:
@@ -436,6 +475,7 @@ class Site:
         **fields,
     ) -> Edit:
         fields.setdefault("is_expression", self.is_expression)
+        fields.setdefault("reach_id", self.reach_id)
         new_op = fields.get("new_op") or op_hint
         if new_op is None and fields.get("obs_kind") == "chain-op":
             payload = fields.get("obs_payload")
@@ -962,6 +1002,19 @@ def is_pure_condition_ast(node: ast.AST) -> bool:
     return False
 
 
+def _short_circuits(node: ast.AST) -> bool:
+    """Whether observing the value of ``node`` could test the truth of a part of it twice.
+
+    The condition ``a < b < c`` tests each comparison once. When it is passed to a tap as
+    a value, the comparison that decides is the result, whose truth is then tested again.
+    """
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _short_circuits(node.operand)
+    return isinstance(node, (ast.BoolOp, ast.IfExp)) or (
+        isinstance(node, ast.Compare) and len(node.ops) > 1
+    )
+
+
 def _is_zero_literal(node: ast.AST | None) -> bool:
     return node is not None and numeric_literal(node) == 0
 
@@ -1191,7 +1244,9 @@ def discover(source: Source, profile: str) -> list[Site]:
     ignored_directives, _ = suppressions_detailed(source)
     sites = []
     occurrences: Counter = Counter()
-    observe_full = profile == "full"
+    contexts = broad_rules.collect_contexts(tree)
+    message_parts: set[int] = set()
+    observe_full = profile in {"full", "targeted"}
     literal_ctx_by_node: dict[int, tuple] = {}
     arith_ctx_by_node: dict[int, tuple] = {}
 
@@ -1327,14 +1382,17 @@ def discover(source: Source, profile: str) -> list[Site]:
         condition = isinstance(parent, (ast.If, ast.IfExp)) and parent.test is node
         while_condition = isinstance(parent, ast.While) and parent.test is node
         full = profile in {"full", "source-only"}
+        context = contexts.get(id(node), broad_rules.DEFAULT)
+        if message_context and not isinstance(parent, ast.Raise):
+            # Everything that a message is computed from is part of the message.
+            message_parts.update(id(child) for child in ast.walk(node))
         same_line_as_parent = (
             parent is not None
             and getattr(parent, "lineno", None) == getattr(node, "lineno", None)
         )
-        is_augassign = full and isinstance(node, ast.AugAssign) and not same_line_as_parent
+        is_augassign = isinstance(node, ast.AugAssign) and not same_line_as_parent
         deletable_stmt = (
-            full
-            and isinstance(parent, STATEMENT_CONTAINERS)
+            isinstance(parent, STATEMENT_CONTAINERS)
             and not same_line_as_parent
             and (
                 (
@@ -1345,29 +1403,38 @@ def discover(source: Source, profile: str) -> list[Site]:
             )
         )
         is_expression = not isinstance(node, ast.stmt)
+        # Every profile counts occurrences over the same nodes, so that a mutation has the
+        # same ID in all of them.
         selectable = (
-            probe
-            or is_augassign
+            is_augassign
             or deletable_stmt
-            or (
-                full
-                and (
-                    isinstance(
-                        node,
-                        (
-                            ast.Compare,
-                            ast.BinOp,
-                            ast.BoolOp,
-                            ast.UnaryOp,
-                            ast.Constant,
-                            ast.Call,
-                        ),
-                    )
-                    or (isinstance(parent, ast.Return) and parent.value is node)
-                    or condition
-                    or while_condition
-                )
+            or isinstance(
+                node,
+                (
+                    ast.Compare,
+                    ast.BinOp,
+                    ast.BoolOp,
+                    ast.UnaryOp,
+                    ast.Constant,
+                    ast.Call,
+                ),
             )
+            or (isinstance(parent, ast.Return) and parent.value is node)
+            or condition
+            or while_condition
+        )
+        # Nodes that only matter because of where they are have their own numbering, which
+        # keeps the IDs of the nodes above independent of these rules.
+        position = (
+            "raise"
+            if isinstance(node, ast.Raise) and not same_line_as_parent
+            else "slice"
+            if context.slice_bound is not None
+            else "handler"
+            if context.handler_type
+            else "condition"
+            if context.comprehension_condition
+            else None
         )
         # Docstrings, annotations, __slots__ names and f-string internals are not runtime mutation targets.
         if isinstance(node, ast.Constant) and (
@@ -1375,11 +1442,20 @@ def discover(source: Source, profile: str) -> list[Site]:
             or (in_slots and isinstance(node.value, str))
         ):
             selectable = False
-        if selectable:
-            key = (".".join(scope), safe_ast_dump(node))
+            position = None
+        if selectable or position is not None:
+            dumped = safe_ast_dump(node)
+            key = (
+                ".".join(scope),
+                dumped if selectable else f"{position}:{dumped}",
+            )
             instance = occurrences[key]
             occurrences[key] += 1
-        if selectable and not in_main_guard:
+        if (
+            (selectable or position is not None)
+            and (probe or profile != "conventional")
+            and not in_main_guard
+        ):
             if isinstance(parent, ast.Return) and parent.value is node:
                 node._tmt_return = True
             start, column = source.location(node.lineno, node.col_offset)
@@ -1431,14 +1507,14 @@ def discover(source: Source, profile: str) -> list[Site]:
                 observe_full
                 and isinstance(node, ast.BoolOp)
                 and not isinstance(parent, ast.BoolOp)
-                and not any(isinstance(v, ast.BoolOp) for v in node.values)
+                and not any(_short_circuits(v) for v in node.values)
             )
             pure_condition = (
                 observe_full
                 and (condition or while_condition)
-                and not isinstance(node, ast.BoolOp)
-                and not (isinstance(node, ast.Compare) and len(node.ops) > 1)
+                and not _short_circuits(node)
                 and is_pure_condition_ast(node)
+                and profile == "full"
             )
             if probe and observe_full:
                 register_single_compare_children(node, site_id)
@@ -1449,8 +1525,7 @@ def discover(source: Source, profile: str) -> list[Site]:
                 and isinstance(node, ast.Constant)
                 and isinstance(node.value, (str, bytes))
             )
-            sites.append(
-                Site(
+            site = Site(
                     site_id,
                     source,
                     node,
@@ -1480,8 +1555,19 @@ def discover(source: Source, profile: str) -> list[Site]:
                     is_math_rounding_call=_is_math_rounding_call(
                         node, math_modules, math_rounding_names, shadowed
                     ),
-                )
+                    broad=profile == "targeted",
+                    context=context,
+                    in_message=message_context or id(node) in message_parts,
             )
+            if (
+                probe
+                or (selectable and profile != "targeted")
+                or (
+                    broad_rules.may_have_targeted_edit(node, context, condition)
+                    and proposals(site)
+                )
+            ):
+                sites.append(site)
         skip_main_guard_test = _is_main_guard(node, parent)
         is_slots_assign = _is_slots_assignment(node, in_class_body)
         for name, value in ast.iter_fields(node):
@@ -1730,8 +1816,17 @@ def proposals(site: Site, observation: Observation | None = None) -> list[Edit]:
                 edits.append(edit)
         if site.probe and observation is not None and op in ORDERED:
             edits.extend(targeted_proposals(site, op, observation))
+        if site.broad and not site.probe:
+            # Membership, identity and chained comparisons join the default profile here.
+            edits = (
+                [replace(edit, broad=True) for edit in edits]
+                if broad_rules.targeted_comparison(site.context, site.in_message)
+                else []
+            )
     if site.full:
         edits.extend(source_proposals(site))
+    elif site.broad:
+        edits.extend(edit for edit in source_proposals(site) if edit.broad)
     return _merge_same_replacement(edits)
 
 
@@ -1839,8 +1934,105 @@ def _literal_obs_fields(
     return {}
 
 
+def _annotate_likely_equivalent(edit: Edit, reason: str, note: str) -> Edit:
+    return replace(
+        edit,
+        likely_equivalent={
+            "reason": reason,
+            "ignore_hint": format_ignore_hint(edit, note),
+        },
+    )
+
+
+def _positional_proposals(site: Site) -> list[Edit]:
+    """Mutations of conditions, slices, orderings, fallbacks and exceptions.
+
+    All of them belong to the default profile, except for ``none-truthiness``: most
+    objects are always true, so treating them as a condition often changes nothing.
+    """
+    node = site.node
+    context = site.context
+    edits = []
+
+    def add(rule: str, replacement: ast.expr, *, broad: bool = True, **fields) -> None:
+        edits.append(site.edit(rule, f"({safe_unparse(replacement)})", broad=broad, **fields))
+
+    quiet = not broad_rules.targeted_comparison(context, site.in_message)
+    if isinstance(node, ast.Raise):
+        edits.append(
+            site.edit(
+                "exception-raise",
+                "pass",
+                is_expression=False,
+                ignore_form="pass",
+                # Without the exception a `while` loop may never end.
+                broad=not (context.in_while or quiet),
+            )
+        )
+        return edits
+    if not isinstance(node, ast.expr) or context.annotation:
+        return edits
+    if (site.condition or context.comprehension_condition) and broad_rules.negatable_condition(
+        node
+    ):
+        add(
+            "condition-negation",
+            ast.UnaryOp(ast.Not(), node),
+            broad=not quiet,
+            ignore_form="not",
+        )
+    if context.handler_type:
+        for dropped, remaining in broad_rules.handler_changes(node):
+            add("exception-handler", remaining, broad=not quiet, ignore_form=dropped)
+    for bound in broad_rules.shifted_bounds(node, context):
+        add("slice-boundary", bound, broad=not quiet)
+    if isinstance(node, ast.Call):
+        ordered = broad_rules.sort_order_change(node)
+        if ordered is not None:
+            in_place_sort = (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "sort"
+            )
+            order_free = context.order_free and not in_place_sort
+            add(
+                "sort-order",
+                ordered,
+                broad=not quiet and not order_free,
+                ignore_form="reverse",
+            )
+            if order_free:
+                edits[-1] = _annotate_likely_equivalent(
+                    edits[-1], "the caller does not depend on the order", "order is irrelevant"
+                )
+        shortened = broad_rules.without_fallback(node)
+        if shortened is not None:
+            add(
+                "fallback-removal",
+                shortened,
+                broad=not quiet,
+                ignore_form="fallback",
+            )
+    if (
+        site.in_bool_context
+        and isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value is None
+    ):
+        add(
+            "none-truthiness",
+            node.left
+            if isinstance(node.ops[0], ast.IsNot)
+            else ast.UnaryOp(ast.Not(), node.left),
+            broad=False,
+            ignore_form="truthiness",
+        )
+    return edits
+
+
 def source_proposals(site: Site) -> list[Edit]:
     node = site.node
+    context = site.context
     edits = []
 
     def add(rule: str, replacement: ast.expr, **fields) -> None:
@@ -1859,8 +2051,13 @@ def source_proposals(site: Site) -> list[Edit]:
                     is_expression=False,
                     ignore_form=aug_sym,
                     aliases=(sym,) if sym else (),
+                    broad=broad_rules.targeted_arithmetic(
+                        node.op, op, node.target, node.value, context, site.in_message
+                    ),
                 )
             )
+            if reason := broad_rules.identity_reason(type(node.op), op, node.value):
+                edits[-1] = _annotate_likely_equivalent(edits[-1], reason, "same value")
     if site.deletable_stmt:
         edits.append(
             site.edit(
@@ -1887,8 +2084,13 @@ def source_proposals(site: Site) -> list[Edit]:
                 "arithmetic-operator",
                 ast.BinOp(left=node.left, op=op(), right=node.right),
                 ignore_form=sym,
+                broad=broad_rules.targeted_arithmetic(
+                    node.op, op, node.left, node.right, context, site.in_message
+                ),
                 **fields,
             )
+            if reason := broad_rules.identity_reason(type(node.op), op, node.right):
+                edits[-1] = _annotate_likely_equivalent(edits[-1], reason, "same value")
         if isinstance(node.op, (ast.Div, ast.FloorDiv)) and isinstance(
             node.left, ast.BinOp
         ):
@@ -1901,10 +2103,14 @@ def source_proposals(site: Site) -> list[Edit]:
                     add(
                         "rounding-order",
                         ast.BinOp(left=divided, op=ast.Mult(), right=right),
+                        # True division only changes the last bits of a float.
+                        broad=isinstance(node.op, ast.FloorDiv)
+                        and broad_rules.targeted_rounding(node, context, site.in_message),
                     )
     elif isinstance(node, ast.BoolOp):
         swap = ast.Or() if isinstance(node.op, ast.And) else ast.And()
         is_and = isinstance(node.op, ast.And)
+        targeted = broad_rules.targeted_logic(node, context, site.in_message)
         swap_fields = (
             {
                 "obs_site_id": f"{site.id}:bool",
@@ -1922,6 +2128,7 @@ def source_proposals(site: Site) -> list[Edit]:
             "boolean-operator",
             ast.BoolOp(op=swap, values=node.values),
             ignore_form="or" if is_and else "and",
+            broad=targeted,
             **swap_fields,
         )
         for index in range(len(node.values)):
@@ -1946,11 +2153,13 @@ def source_proposals(site: Site) -> list[Edit]:
                 terms[0] if len(terms) == 1 else ast.BoolOp(op=node.op, values=terms),
                 dropped_term=safe_unparse(dropped),
                 term_lines=(dropped.lineno, dropped.end_lineno),
+                broad=targeted,
                 **drop_fields,
             )
     elif isinstance(node, ast.UnaryOp):
         lit_ctx = site.compare_literal_ctx
         arith_ctx = site.compare_arith_ctx
+        targeted = broad_rules.targeted_unary(node, context, site.in_message)
         if isinstance(node.op, (ast.Not, ast.Invert)):
             fields = (
                 {
@@ -1968,6 +2177,7 @@ def source_proposals(site: Site) -> list[Edit]:
                 "unary-operator",
                 node.operand,
                 aliases=(op_alias, f"remove-{op_alias}"),
+                broad=targeted,
                 **fields,
             )
         else:
@@ -1998,6 +2208,7 @@ def source_proposals(site: Site) -> list[Edit]:
                 "unary-operator",
                 ast.UnaryOp(op=op, operand=node.operand),
                 ignore_form=op_sym,
+                broad=targeted,
                 **fields,
             )
     elif isinstance(node, ast.Constant):
@@ -2008,6 +2219,9 @@ def source_proposals(site: Site) -> list[Edit]:
                 add(
                     "integer-step",
                     ast.Constant(new_val),
+                    broad=broad_rules.targeted_slice_literal(
+                        value, delta, context, site.in_message
+                    ),
                     **_literal_obs_fields(site.compare_literal_ctx, new_val),
                 )
         elif type(value) is float:
@@ -2072,6 +2286,8 @@ def source_proposals(site: Site) -> list[Edit]:
                     f"({safe_unparse(replacement_node)})",
                     ignore_form=swapped_call_name,
                     aliases=(swapped_short_name,) if swapped_short_name else (),
+                    broad=swapped_short_name in broad_rules.TARGETED_CALLS
+                    and broad_rules.targeted_comparison(context, site.in_message),
                 )
                 if (
                     site.is_math_rounding_call
@@ -2117,4 +2333,5 @@ def source_proposals(site: Site) -> list[Edit]:
     if getattr(node, "_tmt_return", False):
         for value in (None, True, False, 0):
             add("return-value", ast.Constant(value))
+    edits.extend(_positional_proposals(site))
     return edits

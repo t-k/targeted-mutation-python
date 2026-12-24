@@ -55,3 +55,31 @@ Reports matched after excluding the forkserver-only run counter. The timings des
 ```sh
 python benchmarks/forkserver.py --rounds 3
 ```
+
+## Profiles: cost and seeded bugs
+
+The fixture is an order service of three modules with 14 tests. The tests pass and reach almost all code, but miss 20 seeded bugs in comparisons, logic, arithmetic, min/max, order, slices, conditions, fallbacks, exceptions and literals; the script checks first that they really miss each one. A profile finds a bug when it reports a gap on the line of the bug. Reference is commit `b61f8d3` (0.12.2 plus strict configuration), whose default profile covers comparisons only. CPython 3.12.13, pytest 9.2.0, macOS arm64, 4 workers, medians of two alternating runs.
+
+| Mode | Candidates | Gaps | Bugs found | CPU time | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference `targeted` | 19 | 12 | 6 of 20 | 7.7 s | 17.3 s |
+| Reference `targeted --deterministic` | 19 | 12 | 6 of 20 | 3.7 s | 9.8 s |
+| **`targeted`** | 77 | 36 | 17 of 20 | 27.9 s | 44.3 s |
+| `targeted --deterministic` | 77 | 36 | 17 of 20 | 29.6 s | 44.9 s |
+| `full` | 245 | 67 | 20 of 20 | 79.3 s | 80.8 s |
+| `full --deterministic` | 245 | 67 | 20 of 20 | 85.9 s | 86.4 s |
+
+The default profile needs about a third of the CPU time of `full` and misses three bugs: a dropped factor in `(number - 1) * size`, a different exception type, and a string literal. Verdicts were identical in both runs of every mode.
+
+What to keep in mind:
+
+- The fixture and the bugs were written for this project. One rule (`slice-boundary` for sums such as `x[a : a + n]`) was extended after an early run showed that no profile found that bug, so the numbers illustrate the profiles and do not predict results elsewhere.
+- Other programs were running on the machine. CPU time varied by at most 9% between runs, wall time by up to a factor of two.
+- An overlay trial costs about as much CPU time as a source replay here, because starting Python and pytest dominates both. The default profile is faster than `full` because it runs fewer, more selective edits. It also starts no trial for code that the tests do not evaluate, but this fixture has almost no such code.
+- On suites this small, `--deterministic` does not pay off beyond comparisons: survivors of the selected tests are confirmed on the whole suite.
+
+See the [recorded results](results/2026-12-24-broad-targeted.json).
+
+```sh
+python benchmarks/broad_targeted.py --reference b61f8d3 --rounds 2 --jobs 4 --output profiles.json
+```

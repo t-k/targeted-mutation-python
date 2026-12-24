@@ -598,6 +598,24 @@ def _is_finite_number(value: object) -> bool:
         return False
 
 
+def _reported_doubts(progress_path: Path | None) -> dict[str, bool]:
+    """Whether a trial without a response started children or bypassed the import hook."""
+    events = set()
+    if progress_path is not None:
+        try:
+            lines = progress_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                events.add(entry.get("e"))
+    return {name: name in events for name in ("spawned", "bypassed")}
+
+
 def _parse_baseline_progress(
     progress_path: Path,
     now_wall: float,
@@ -1754,6 +1772,7 @@ class Runner:
                         log_saved=log_saved,
                         log_save_error=log_save_error,
                         baseline_progress=baseline_progress,
+                        **_reported_doubts(progress_path),
                     )
                 if status or not response.exists():
                     if self.cancelled:
@@ -1798,6 +1817,7 @@ class Runner:
                         log_truncated=log_truncated,
                         log_saved=log_saved,
                         log_save_error=log_save_error,
+                        **_reported_doubts(progress_path),
                     )
                 result = json.loads(response.read_text())
                 if route in {"physical", "overlay"} and result.get("code") not in (0, None):
@@ -1841,7 +1861,9 @@ class Runner:
                 extra_obs = {}
                 for key, payload in raw_extra.items():
                     kind = payload.get("kind")
-                    if kind == "condition":
+                    if kind == "reach":
+                        extra_obs[key] = True
+                    elif kind == "condition":
                         extra_obs[key] = ConditionObservation(
                             hits=payload["hits"],
                             unknown=payload["unknown"],

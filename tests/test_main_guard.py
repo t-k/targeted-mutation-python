@@ -115,7 +115,7 @@ def test_main_guard_pict_matrix(
         "main_eq_name",
     }
     no_guard_candidates = expected_skip or (
-        form == "chained_eq" and profile in {"targeted", "conventional"}
+        form == "chained_eq" and profile == "conventional"
     )
     if no_guard_candidates:
         assert guard_sites == [], f"expected no sites on guard line, got {guard_sites}"

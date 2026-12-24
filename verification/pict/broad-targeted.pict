@@ -1,0 +1,6 @@
+# Operator edits of the default profile: verdicts must follow reach and assertions, whatever runs the trial
+Rule: logical_operator, logical_operand, remove_not, none_check, membership, chained, arithmetic, augassign, rounding, minmax, sort_order, slice_name, slice_literal, condition_negation, fallback, raise, handler
+# function_only: the function ran, but the mutated code on that line or branch did not
+Reach: evaluated, function_only, never
+Assertion: strong, weak
+Mode: default, deterministic, audit, verify_survivors

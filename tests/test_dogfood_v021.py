@@ -597,7 +597,16 @@ def test_codex_review_regressions(tmp_path):
         "    assert out == 'False'\n",
         encoding="utf-8",
     )
-    res_sc = run_cli(sc_root, "--lines", "src/quote.py:3", "--trace-subprocesses", "--format", "json")
+    res_sc = run_cli(
+        sc_root,
+        "--lines",
+        "src/quote.py:3",
+        "--trace-subprocesses",
+        "--rule",
+        "comparison-operator",
+        "--format",
+        "json",
+    )
     # Short-circuited comparison never executed in the traced child -> accurately classified as unreached (never source-survivor)
     assert res_sc.returncode == 0, res_sc.stdout + res_sc.stderr
     sc_results = json.loads(res_sc.stdout)["results"]

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import contextvars
 import dis
+import functools
 import importlib.abc
 import importlib.machinery
+import io
 import json
+import linecache
 import os
 import re
 import sys
@@ -61,6 +65,7 @@ class Taps:
         self.arith_observations = {}
         self.arith_pending = {}
         self.arith_pending_by_site = {}
+        self.reached = set()
         self.active = False
         self.activation_kind = None
         self.on_activate = None
@@ -410,6 +415,10 @@ class Taps:
                 obs.unknown = True
         return value
 
+    def reach(self, site):
+        # Adding to a set is atomic, and only whether the site ran at all matters.
+        self.reached.add(site)
+
     def hit(self):
         notify = None
         with self.lock:
@@ -553,6 +562,8 @@ class Taps:
                     "unknown": obs.unknown,
                     "changed_ops": obs.changed_ops,
                 }
+            for key in sorted(self.reached):
+                extra[key] = {"kind": "reach"}
             return extra
 
     def output_chain_hits(self):
@@ -580,10 +591,20 @@ def scalar_literal(node: ast.expr) -> bool:
 
 
 class Instrument(ast.NodeTransformer):
-    def __init__(self, name, observations, target, extra_observations=None):
+    """Wrap observed and mutated nodes in taps.
+
+    ``target`` is the span of a replaced expression. ``statement`` is the start of a
+    replaced statement, whose tap runs right before it.
+    """
+
+    def __init__(
+        self, name, observations, target, extra_observations=None, statement=None
+    ):
         self.name = name
         self.observations = observations
         self.target = target
+        self.statement = statement
+        self.reach_by_loc = {}
         self.found = False
         self.cond_by_loc = {}
         self.bool_by_loc = {}
@@ -607,6 +628,8 @@ class Instrument(ast.NodeTransformer):
                 self.arith_by_compare_loc.setdefault(
                     tuple(spec["compare_loc"]), []
                 ).append(spec)
+            elif kind == "reach":
+                self.reach_by_loc[loc] = spec["site"]
 
     def callback(self, method, *args):
         return ast.Call(
@@ -619,7 +642,25 @@ class Instrument(ast.NodeTransformer):
             keywords=[],
         )
 
+    def _is_check(self, node: ast.expr) -> bool:
+        """Whether ``node`` is a check that an enclosing expression added to an operand."""
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == self.name
+            and node.func.attr.startswith(("cond_check_", "bool_check_"))
+        )
+
     def _wrap_condition_checks(self, node: ast.expr, site: str, mode: str) -> ast.expr:
+        """Check the operands whose use could run code, depending on how they are used.
+
+        In the mode ``identity`` only the object itself matters, but the parts of a
+        compound operand such as ``(a or b) is c`` are still tested or compared.
+        """
+        if self._is_check(node):
+            node.args[-1] = self._wrap_condition_checks(node.args[-1], site, mode)
+            return node
         if isinstance(node, ast.Constant):
             return node
         if isinstance(node, ast.Name):
@@ -641,16 +682,18 @@ class Instrument(ast.NodeTransformer):
             return node
         if isinstance(node, ast.BoolOp):
             child_mode = mode if mode in {"scalar", "ordered"} else "truthy"
+            *tested, last = node.values
             node.values = [
-                self._wrap_condition_checks(value, site, child_mode)
-                for value in node.values
+                *(self._wrap_condition_checks(value, site, child_mode) for value in tested),
+                # The truth of the last operand is not tested here, only by the consumer.
+                self._wrap_condition_checks(last, site, mode),
             ]
             return node
         if isinstance(node, ast.Compare):
             ops = node.ops
             if all(isinstance(op, (ast.Is, ast.IsNot)) for op in ops):
-                return node
-            if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in ops):
+                operand_mode = "identity"
+            elif any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in ops):
                 operand_mode = "ordered"
             else:
                 operand_mode = "scalar"
@@ -670,6 +713,12 @@ class Instrument(ast.NodeTransformer):
     def _wrap_bool_term_checks(
         self, node: ast.expr, site: str, index: int, arity: int, mode: str
     ) -> ast.expr:
+        """Like ``_wrap_condition_checks``, for operand ``index`` of an and/or."""
+        if self._is_check(node):
+            node.args[-1] = self._wrap_bool_term_checks(
+                node.args[-1], site, index, arity, mode
+            )
+            return node
         if isinstance(node, ast.Constant):
             return node
         if isinstance(node, ast.Name):
@@ -700,17 +749,21 @@ class Instrument(ast.NodeTransformer):
             return node
         if isinstance(node, ast.BoolOp):
             child_mode = mode if mode in {"scalar", "ordered"} else "truthy"
+            *tested, last = node.values
             node.values = [
-                self._wrap_bool_term_checks(v, site, index, arity, child_mode)
-                for v in node.values
+                *(
+                    self._wrap_bool_term_checks(v, site, index, arity, child_mode)
+                    for v in tested
+                ),
+                self._wrap_bool_term_checks(last, site, index, arity, mode),
             ]
             return node
         if isinstance(node, ast.Compare):
             ops = node.ops
-            if all(isinstance(op, (ast.Is, ast.IsNot)) for op in ops):
-                return node
             operand_mode = (
-                "ordered"
+                "identity"
+                if all(isinstance(op, (ast.Is, ast.IsNot)) for op in ops)
+                else "ordered"
                 if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in ops)
                 else "scalar"
             )
@@ -746,10 +799,17 @@ class Instrument(ast.NodeTransformer):
             self.callback("cond_exit", ast.Constant(site), inner), test
         )
 
+    def _visit_block(self, block):
+        visited = []
+        for statement in block:
+            result = self.visit(statement)
+            visited.extend(result if isinstance(result, list) else [result])
+        return visited
+
     def visit_If(self, node):
         node.test = self._wrap_condition_test(node.test)
-        node.body = [self.visit(stmt) for stmt in node.body]
-        node.orelse = [self.visit(stmt) for stmt in node.orelse]
+        node.body = self._visit_block(node.body)
+        node.orelse = self._visit_block(node.orelse)
         return node
 
     def visit_IfExp(self, node):
@@ -760,8 +820,8 @@ class Instrument(ast.NodeTransformer):
 
     def visit_While(self, node):
         node.test = self._wrap_condition_test(node.test)
-        node.body = [self.visit(stmt) for stmt in node.body]
-        node.orelse = [self.visit(stmt) for stmt in node.orelse]
+        node.body = self._visit_block(node.body)
+        node.orelse = self._visit_block(node.orelse)
         return node
 
     def visit_BoolOp(self, node):
@@ -998,21 +1058,67 @@ class Instrument(ast.NodeTransformer):
             return node
         return node
 
-    def visit(self, node):
-        replacement = super().visit(node)
-        if (
-            self.target is not None
-            and isinstance(node, ast.expr)
-            and project_location(node) == self.target
-        ):
-            self.found = True
-            sequence = ast.Tuple(
-                elts=[self.callback("hit"), replacement], ctx=ast.Load()
-            )
+    def _tapped(self, node, replacement, callback):
+        """Run ``callback`` right before the expression or statement ``replacement``."""
+        if isinstance(node, ast.stmt):
+            return [ast.copy_location(ast.Expr(callback), node), replacement]
+
+        def wrapped(expression):
+            sequence = ast.Tuple(elts=[callback, expression], ctx=ast.Load())
             return ast.copy_location(
                 ast.Subscript(value=sequence, slice=ast.Constant(1), ctx=ast.Load()),
                 node,
             )
+
+        # `if a and b:` tests each operand once, but testing `(tap(), a and b)[1]` would
+        # test the operand that decides twice. Such an expression is evaluated exactly
+        # when its first operand is, so the tap goes there.
+        inner, attach = replacement, None
+        while True:
+            if isinstance(inner, ast.BoolOp):
+                parent, inner = inner, inner.values[0]
+                attach = functools.partial(parent.values.__setitem__, 0)
+            elif isinstance(inner, ast.UnaryOp) and isinstance(inner.op, ast.Not):
+                parent, inner = inner, inner.operand
+                attach = functools.partial(setattr, parent, "operand")
+            elif isinstance(inner, ast.IfExp):
+                parent, inner = inner, inner.test
+                attach = functools.partial(setattr, parent, "test")
+            elif isinstance(inner, ast.Compare) and len(inner.ops) > 1:
+                parent, inner = inner, inner.left
+                attach = functools.partial(setattr, parent, "left")
+            else:
+                break
+        if attach is None:
+            return wrapped(replacement)
+        attach(wrapped(inner))
+        return replacement
+
+    def visit(self, node):
+        replacement = super().visit(node)
+        if not hasattr(node, "lineno"):  # a tap, or a node without a position
+            return replacement
+        if isinstance(node, ast.stmt):
+            tapped = (
+                self.statement is not None
+                and (node.lineno, node.col_offset) == self.statement
+            )
+        else:
+            tapped = (
+                self.target is not None
+                and isinstance(node, ast.expr)
+                and project_location(node) == self.target
+            )
+        if tapped:
+            self.found = True
+            return self._tapped(node, replacement, self.callback("hit"))
+        if self.reach_by_loc and isinstance(node, (ast.stmt, ast.expr)):
+            # A site is tapped once, although wrappers around it share its location.
+            site = self.reach_by_loc.pop(project_location(node), None)
+            if site is not None:
+                return self._tapped(
+                    node, replacement, self.callback("reach", ast.Constant(site))
+                )
         return replacement
 
 
@@ -1034,6 +1140,74 @@ SAFE_NON_PYTHON_BINARIES = frozenset(
 SAFE_GIT_SUBCOMMANDS = frozenset(
     {"init", "add", "commit", "status", "diff", "rev-parse", "ls-files", "show", "log"}
 )
+
+
+_RESOURCE_TRACKER = re.compile(
+    r"from multiprocessing\.resource_tracker import main;main\(\d+\)"
+)
+
+
+def _is_resource_tracker(argv, tracing_hook: str | None = None) -> bool:
+    """Whether ``argv`` starts the resource tracker, which only runs the standard library.
+
+    Everything has to be as the standard library writes it. The module name alone also
+    appears in a fork server that preloads the module, and in paths. ``tracing_hook`` is
+    the directory of our own startup module, which runs no project code.
+    """
+    import site
+    from subprocess import _args_from_interpreter_flags
+
+    command = [os.fsdecode(item) for item in argv]
+    expected = [sys.executable, *_args_from_interpreter_flags(), "-c"]
+    if command[:-1] != expected or not _RESOURCE_TRACKER.fullmatch(command[-1]):
+        return False
+    if sys.flags.no_site:  # the child gets -S as well and runs no startup module
+        return True
+    # Python runs these modules at startup, from PYTHONPATH, which includes the project,
+    # or from the directories that the child finds by itself.
+    raw = os.environ.get("PYTHONPATH")
+    entries = [*(raw.split(os.pathsep) if raw else ()), *sys.path, *site.getsitepackages()]
+    if site.ENABLE_USER_SITE:
+        entries.append(site.getusersitepackages())
+    entries = [item for item in dict.fromkeys(entries) if item != tracing_hook]
+    return not any(
+        importlib.machinery.PathFinder.find_spec(name, entries)
+        for name in ("sitecustomize", "usercustomize")
+    )
+
+
+def report_unaudited_children(record_spawn, tracing_hook: str | None = None):
+    """Report child processes and interpreters that raise no audit event.
+
+    The `spawn` and `forkserver` start methods of multiprocessing call ``fork_exec``
+    directly. From Python 3.13 on, creating a subinterpreter is not audited either.
+    """
+    import _posixsubprocess
+    import subprocess  # noqa: F401 - keeps the original function, as Popen is audited
+
+    fork_exec = _posixsubprocess.fork_exec
+
+    @functools.wraps(fork_exec)
+    def reported_fork_exec(*args):
+        if not _is_resource_tracker(args[0], tracing_hook):
+            record_spawn("multiprocessing")
+        return fork_exec(*args)
+
+    _posixsubprocess.fork_exec = reported_fork_exec
+    if sys.version_info < (3, 13):
+        return
+    try:
+        import _interpreters
+    except ImportError:
+        return
+    create = _interpreters.create
+
+    @functools.wraps(create)
+    def reported_create(*args, **kwargs):
+        record_spawn("subinterpreter")
+        return create(*args, **kwargs)
+
+    _interpreters.create = reported_create
 
 
 def _is_benign_non_python_popen(audit_args, project_root: Path) -> bool:
@@ -1868,29 +2042,61 @@ class Loader(importlib.machinery.SourceFileLoader):
         module.__dict__[self.runtime_name] = self.taps
         super().exec_module(module)
 
-    def get_code(self, fullname):
+    def _text(self):
+        """Return the source text with the edit, as a physical edit leaves it on disk."""
         text = self.source.text
-        target = None
+        if not self.edit:
+            return text
+        start, end = self.edit["start"], self.edit["end"]
+        if text[start:end] != self.edit["expression"]:
+            raise ValueError("mutation source does not match snapshot")
+        return text[:start] + self.edit["replacement"] + text[end:]
+
+    def get_source(self, fullname):
+        self.get_filename(fullname)  # refuses other modules, like the original method
+        return self._text()
+
+    def _show_edit_in_linecache(self, text):
+        """Make `inspect.getsource` and tracebacks show the code that runs.
+
+        They look at the disk only when the size or time of the file changes. Everything
+        else that opens the file is noticed by the audit hook.
+        """
+        lines = io.StringIO(text).readlines() or ["\n"]
+        if not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        status = os.stat(self.path)
+        linecache.cache[self.path] = (status.st_size, status.st_mtime, lines, self.path)
+
+    def get_code(self, fullname):
+        text = self._text()
+        target = statement = None
         if self.edit:
-            start, end = self.edit["start"], self.edit["end"]
-            if text[start:end] != self.edit["expression"]:
-                raise ValueError("mutation source does not match snapshot")
-            replacement = self.edit["replacement"]
-            text = text[:start] + replacement + text[end:]
+            self._show_edit_in_linecache(text)
             if self.edit["is_expression"]:
                 target = expression_span(self.edit, self.source)
+            else:
+                line = self.source.lines[self.edit["line"] - 1]
+                statement = (
+                    self.edit["line"],
+                    len(line[: self.edit["column"] - 1].encode()),
+                )
         tree = ast.parse(text, filename=self.path)
         instrument = Instrument(
             self.runtime_name,
             self.observations,
             target,
             extra_observations=self.extra_observations,
+            statement=statement,
         )
         tree = ast.fix_missing_locations(instrument.visit(tree))
         if self.edit and not instrument.found:
-            raise ValueError("could not locate replaced expression")
+            raise ValueError("could not locate the mutated code")
         code = compile(tree, self.path, "exec", dont_inherit=True)
         self.taps.instrumented_codes[id(code)] = code
+        # `runpy.run_module` and others run the code in a namespace that `exec_module`
+        # did not prepare. Names that are missing there are looked up in the built-ins.
+        setattr(builtins, self.runtime_name, self.taps)
         return code
 
 
@@ -2054,6 +2260,24 @@ def main():
         index = sys.meta_path.index(importlib.machinery.PathFinder)
         sys.meta_path[index] = overlay
 
+    progress_handle = (
+        progress_path.open("a", encoding="utf-8") if progress_path is not None else None
+    )
+    # Reentrant, because an audit hook may report from within any other code.
+    progress_lock = threading.RLock()
+
+    def _emit_progress_event(payload):
+        if progress_handle is None:
+            return
+        with progress_lock:
+            if progress_handle.closed:
+                return
+            try:
+                progress_handle.write(json.dumps(payload) + "\n")
+                progress_handle.flush()
+            except (OSError, RuntimeError):
+                pass
+
     spawned = False
     spawned_globally = False
     spawned_tests = set()
@@ -2073,8 +2297,11 @@ def main():
         str((root / name).resolve())
         for name in set(observations) | set(extra_observations)
     }
+    edited_path = None
     if request["route"] == "overlay":
-        observed_paths.add(str((root / edit["path"]).resolve()))
+        edited_path = str((root / edit["path"]).resolve())
+        observed_paths.add(edited_path)
+    collecting = True
 
     def _is_direct_traced_python_popen(audit_args) -> bool:
         if not audit_args or len(audit_args) < 2:
@@ -2114,6 +2341,9 @@ def main():
     ):
         nonlocal spawned, spawned_globally, spawn_count, all_spawns_direct_python
         nonlocal spawns_inert
+        if not spawned:
+            # Before the child starts: a trial that hangs on it writes no response.
+            _emit_progress_event({"e": "spawned"})
         spawned = True
         spawns_inert = spawns_inert and inert
         spawn_count += 1
@@ -2143,8 +2373,35 @@ def main():
             frame = frame.f_back
         return False
 
+    def _reads_edited_file(name) -> bool:
+        """Whether project code opens the edited file, which has the original text on disk.
+
+        Between and after the tests only pytest and its plugins run, such as pytest-cov,
+        whose report needs the source of every file.
+        """
+        if not (collecting or taps.current_test or taps.context.get()):
+            return False
+        try:
+            name = os.fsdecode(name)
+            if os.path.realpath(name) != edited_path:
+                return False
+        except (OSError, TypeError, ValueError):  # for example a file descriptor
+            return False
+        frame = sys._getframe(2)
+        for _ in range(6):
+            if frame is None:
+                break
+            if frame.f_code is load_source.__code__:  # our own import hook
+                return False
+            frame = frame.f_back
+        return True
+
     def audit(event, args):
         nonlocal bypassed
+        if event == "open" and edited_path is not None and not bypassed:
+            if _reads_edited_file(args[0]):
+                _emit_progress_event({"e": "bypassed"})
+                bypassed = True
         if event == "exec" and observed_paths:
             code = args[0]
             co_name = code.co_filename
@@ -2157,6 +2414,8 @@ def main():
                 except OSError:
                     matched = False
             if matched and taps.instrumented_codes.get(id(code)) is not code:
+                if not bypassed:
+                    _emit_progress_event({"e": "bypassed"})
                 bypassed = True
         if event == "subprocess.Popen":
             if not _is_benign_non_python_popen(args, root):
@@ -2173,10 +2432,15 @@ def main():
             "os.forkpty",
             "os.system",
             "os.exec",
+            "cpython.PyInterpreterState_New",
         }:
             record_spawn(event)
 
     sys.addaudithook(audit)
+    report_unaudited_children(
+        record_spawn,
+        os.environ["PYTHONPATH"].split(os.pathsep)[0] if subproc_hits_path else None,
+    )
 
     import pytest
 
@@ -2254,23 +2518,6 @@ def main():
                 elif scope is None:
                     taps.activated_globally = True
 
-    progress_handle = (
-        progress_path.open("a", encoding="utf-8") if progress_path is not None else None
-    )
-    progress_lock = threading.Lock()
-
-    def _emit_progress_event(payload):
-        if progress_handle is None:
-            return
-        with progress_lock:
-            if progress_handle.closed:
-                return
-            try:
-                progress_handle.write(json.dumps(payload) + "\n")
-                progress_handle.flush()
-            except OSError:
-                pass
-
     if progress_handle is not None:
         taps.on_activate = lambda: _emit_progress_event(
             {"e": "activated", "mono": orig_monotonic()}
@@ -2313,6 +2560,8 @@ def main():
                     self.collection_failed_after_activation = True
 
         def pytest_collection_finish(self, session):
+            nonlocal collecting
+            collecting = False
             self.collected = [item.nodeid for item in session.items]
             _emit_progress_event({"e": "collected", "n": len(self.collected)})
 

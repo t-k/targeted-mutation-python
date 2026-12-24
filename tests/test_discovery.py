@@ -65,7 +65,14 @@ def f(a, b):
         "integer-step",
         "return-value",
     } <= rules
-    assert not discover(source, "targeted")
+    assert not discover(source, "conventional")
+    # Logic and chained comparisons are in the default profile; returned numbers are not.
+    assert {p.rule for s in discover(source, "targeted") for p in proposals(s)} == {
+        "arithmetic-operator",
+        "boolean-operand",
+        "boolean-operator",
+        "comparison-operator",
+    }
     for s in sites:
         for mutant in proposals(s):
             compile(mutant.apply(source.text), "m.py", "exec")
