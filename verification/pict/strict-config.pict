@@ -1,0 +1,8 @@
+# Strict [tool.tmt] validation: every problem fails with exit 1, whatever --quiet or CLI overrides say
+Problem: none, unknown_shared, unknown_spawn, unknown_forkserver, wrong_type, out_of_range, bad_choice, bad_lines_shared, bad_lines_spawn, bad_lines_forkserver, blank_lines_shared, blank_lines_spawn, blank_lines_forkserver, mixed_types_forkserver
+Quiet: off, cli, config
+CliOverride: no, yes
+NoConfig: no, yes
+
+# Only a problem in a known key can be overridden by its CLI flag
+IF [Problem] IN {"none", "unknown_shared", "unknown_spawn", "unknown_forkserver"} THEN [CliOverride] = "no";

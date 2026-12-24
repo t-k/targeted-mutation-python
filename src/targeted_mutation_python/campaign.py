@@ -179,6 +179,21 @@ class Report:
     weakened_note: str | None = None
     dispatched_total: int = 0
     dispatched_evaluated: int = 0
+    fail_on_gaps: bool = True
+
+    @property
+    def has_remaining_gaps(self) -> bool:
+        """Whether any gap counts toward the gate, even when fail_on_gaps is off."""
+        return any(
+            result.status in GAPS
+            and not result.suppression
+            and not (
+                self.ignore_likely_equivalent
+                and result.edit.likely_equivalent is not None
+                and result.status != "weakened-test"
+            )
+            for result in self.results
+        )
 
     @property
     def exit_code(self):
@@ -188,17 +203,7 @@ class Report:
             return 130
         if any(r.status in INCOMPLETE for r in self.results):
             return 3
-        for result in self.results:
-            if result.status not in GAPS or result.suppression:
-                continue
-            if (
-                self.ignore_likely_equivalent
-                and result.edit.likely_equivalent is not None
-                and result.status != "weakened-test"
-            ):
-                continue
-            return 2
-        return 0
+        return 2 if self.fail_on_gaps and self.has_remaining_gaps else 0
 
 
 NO_TESTS_COLLECTED_HINT = (

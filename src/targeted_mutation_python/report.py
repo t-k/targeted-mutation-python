@@ -394,6 +394,18 @@ def sarif(report, root):
                 "properties": properties,
             }
         )
+    invocation: dict = {
+        "executionSuccessful": report.exit_code not in {1, 3, 130}
+    }
+    if report.empty_reason:
+        # Without this an empty run looks the same as one that found no gaps.
+        invocation["toolExecutionNotifications"] = [
+            {
+                "level": "error" if report.exit_code else "note",
+                "descriptor": {"id": "empty-run"},
+                "message": {"text": _sarif_escape_message(clean(report.empty_reason))},
+            }
+        ]
     return {
         "$schema": "https://schemastore.azurewebsites.net/schemas/json/sarif-2.1.0-rtm.5.json",
         "version": "2.1.0",
@@ -405,7 +417,7 @@ def sarif(report, root):
                         "rules": list(rules.values()),
                     }
                 },
-                "invocations": [{"executionSuccessful": report.exit_code not in {3, 130}}],
+                "invocations": [invocation],
                 "columnKind": "utf16CodeUnits",
                 "results": entries,
             }

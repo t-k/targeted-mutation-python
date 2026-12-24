@@ -224,6 +224,18 @@ def _relative_to_root(
     raise ValueError(f"{kind} {raw_entry!r} is outside --root ({root}) and does not exist")
 
 
+def parse_line_selector(selector: str) -> tuple[str, int, int]:
+    """Split FILE:LINE[-END] and check the range, without looking at the file."""
+    match = re.fullmatch(r"(.+):(\d+)(?:-(\d+))?", selector)
+    if not match or not match[1].strip():
+        raise ValueError(f"expected FILE:LINE[-END], got {selector!r}")
+    name, low, high = match.groups()
+    first, last = int(low), int(high or low)
+    if not 1 <= first <= last:
+        raise ValueError(f"invalid line range: {selector!r}")
+    return name, first, last
+
+
 def select(
     root: Path,
     entries: list[str],
@@ -234,13 +246,7 @@ def select(
     root = root.resolve()
     requested: dict[str, list[tuple[int, int]]] = {}
     for selector in lines:
-        match = re.fullmatch(r"(.+):(\d+)(?:-(\d+))?", selector)
-        if not match:
-            raise ValueError(f"expected FILE:LINE[-END], got {selector!r}")
-        name, low, high = match.groups()
-        first, last = int(low), int(high or low)
-        if not 1 <= first <= last:
-            raise ValueError(f"invalid line range: {selector!r}")
+        name, first, last = parse_line_selector(selector)
         target = (root / name).resolve()
         rel = _relative_to_root(target, root, name, kind="line selector path")
         if not target.is_file():

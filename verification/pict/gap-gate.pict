@@ -1,0 +1,7 @@
+# unreached_weakened is a gap no current test reaches, so --fail-on-empty must not mistake it for an empty run
+# --fail-on-gaps / --no-fail-on-gaps only changes the exit code of complete runs with remaining gaps
+Outcome: clean, gap, suppressed_gap, likely_equivalent_gap, unreached_weakened, suppressed_unreached_weakened, incomplete, interrupted, error, empty
+ConfigGate: unset, true, false
+CliGate: unset, fail, no_fail
+IgnoreLikely: no, yes
+FailOnEmpty: no, yes

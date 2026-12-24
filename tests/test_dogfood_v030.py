@@ -34,8 +34,8 @@ def _write_project(root: Path, src_code: str, test_code: str, extra_toml: str = 
     (root / "test_app.py").write_text(test_code, encoding="utf-8")
 
 
-# DF30-1: Unknown [tool.tmt] config keys warn with tool name and version.
-def test_unknown_config_key_warns_with_version_and_suggestion(tmp_path, capsys):
+# DF30-1: Unknown [tool.tmt] config keys fail with the tool version, even under --quiet.
+def test_unknown_config_key_fails_with_version_and_suggestion(tmp_path, capsys):
     _write_project(
         tmp_path,
         "def f(x):\n    return x >= 5\n",
@@ -43,18 +43,18 @@ def test_unknown_config_key_warns_with_version_and_suggestion(tmp_path, capsys):
         extra_toml="\n[tool.tmt]\nexclude_rules = ['return-value']\nfuture_knob = true\n",
     )
     code = cli.main(["analyze", "--root", str(tmp_path), "--list"])
-    assert code == 0
+    assert code == 1
     captured = capsys.readouterr()
-    assert f"targeted-mutation-python {cli._version()}" in captured.err
-    assert "unknown key 'exclude_rules' in [tool.tmt] (ignored)" in captured.err
+    assert f"version {cli._version()}" in captured.err
+    assert "unknown key 'exclude_rules' in [tool.tmt]" in captured.err
     assert "did you mean 'exclude_rule'?" in captured.err
-    assert "unknown key 'future_knob' in [tool.tmt] (ignored)" in captured.err
+    assert "unknown key 'future_knob' in [tool.tmt]" in captured.err
 
-    # --quiet suppresses unknown config key warnings
+    # --quiet does not hide the error or let the run continue
     code_q = cli.main(["analyze", "--root", str(tmp_path), "--list", "--quiet"])
-    assert code_q == 0
+    assert code_q == 1
     captured_q = capsys.readouterr()
-    assert "unknown key" not in captured_q.err
+    assert "unknown key 'exclude_rules' in [tool.tmt]" in captured_q.err
 
 
 # DF30-2: --baseline-timeout and [tool.tmt].baseline_timeout
