@@ -1,0 +1,5 @@
+Option: junitxml, junit-xml, basetemp, log-file
+Source: cli, ini, env, override, plugin
+Protected: checkpoint, output, baseline-log
+Relation: same, parent, child, symlink, ancestor, external-link
+IF [Option] <> "basetemp" THEN [Relation] NOT IN {"ancestor", "external-link"};

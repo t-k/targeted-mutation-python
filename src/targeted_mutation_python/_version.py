@@ -7,4 +7,4 @@ def tool_version() -> str:
     try:
         return version("targeted-mutation")
     except PackageNotFoundError:
-        return "0.13.0"
+        return "0.14.0"

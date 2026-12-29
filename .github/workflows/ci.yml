@@ -113,9 +113,23 @@ jobs:
             curl --fail --silent --show-error --location --retry 3 --output "$jar" "$asset"
           fi
           printf '%s  %s\n' "$sha256" "$jar" | sha256sum -c -
-          for model in Campaign WorkerWait ForkServer; do
+          for model in Campaign WorkerWait ForkServer Dispatch Subset; do
             java -XX:+UseParallelGC -Xmx512m -cp "$jar" tlc2.TLC -workers 1 -cleanup \
               -config "verification/tla/${model}.cfg" "verification/tla/${model}.tla"
+          done
+          for case in Dispatch-unbounded:Bounded Dispatch-unguarded:NoLateStart Dispatch-shared:NoTempConflict \
+                      Dispatch-hook:NoStartDuringHook Dispatch-peer:NoContaminatedResult \
+                      Subset-duplicate:OneReplay Subset-timeout:NoFalseKill Subset-failure:NoFalseKill Subset-dirty:CleanStart \
+                      Subset-cache:SoundResume; do
+            log="$RUNNER_TEMP/${case%:*}.log"
+            status=0
+            java -XX:+UseParallelGC -Xmx512m -cp "$jar" tlc2.TLC -workers 1 -cleanup \
+              -metadir "$RUNNER_TEMP/${case%:*}" \
+              -config "verification/tla/${case%:*}.cfg" "verification/tla/${case%%-*}.tla" \
+              > "$log" 2>&1 || status=$?
+            cat "$log"
+            test "$status" -eq 12
+            grep -F "Invariant ${case#*:} is violated" "$log"
           done
 
   lockfile:

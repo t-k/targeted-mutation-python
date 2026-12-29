@@ -829,15 +829,8 @@ def test_run_forked_treats_natural_exit_during_timeout_race_as_not_timed_out():
             yield self._srv
 
     srv = _RacyServer()
-    runner = object.__new__(Runner)
+    runner = Runner(None, 1.0, ())
     runner.forkservers = _FakePool(srv)
-    runner.lock = __import__("threading").Lock()
-    runner.cancelled = False
-    runner.active_forkservers = set()
-    runner._thread_local = __import__("threading").local()
-    runner.forkserver_runs = 0
-    runner.timeout = 1.0
-    runner.kill_grace = 2.0
     runner._record_timeout = mock.MagicMock()
 
     status, timed_out = runner._run_forked(

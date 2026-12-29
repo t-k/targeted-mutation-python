@@ -12,14 +12,14 @@ import re
 import shlex
 import shutil
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from time import monotonic
 
-from .checkpoint import Checkpoint, identity
+from .checkpoint import Checkpoint, identity, valid_witness
 from .discovery import (
     BINARY,
     COMPARE,
@@ -68,7 +68,7 @@ def validate_checkpoint_result(result: dict) -> bool:
         and type(result.get("detail", "")) is str
         and type(result.get("has_sample", True)) is bool
         and (test is None or type(test) is str)
-        and (witness is None or type(witness) is dict)
+        and valid_witness(witness)
     )
 
 
@@ -202,6 +202,8 @@ class Report:
             return self.exit_code_override
         if self.interrupted:
             return 130
+        if self.empty_reason == NO_ID_MATCH:
+            return 1
         if any(r.status in INCOMPLETE for r in self.results):
             return 3
         return 2 if self.fail_on_gaps and self.has_remaining_gaps else 0
@@ -626,41 +628,6 @@ def trial_status(trial: Trial, baseline: Trial) -> str:
     return "failed"
 
 
-def _filter_pytest_flags(args: tuple[str, ...]) -> list[str] | None:
-    """Keep known pytest option flags while dropping positional test selectors and -k.
-
-    Returns None when unknown option forms make safe reconstruction ambiguous.
-    """
-    flags: list[str] = []
-    simple_flags = {"-q", "-v", "-vv", "-s", "-x", "--exitfirst", "--no-header", "--tb=short", "--tb=line", "--tb=no"}
-    value_flags = {"-o", "-m", "-c", "-p", "--rootdir", "--confcutdir", "--basetemp", "--tb", "--maxfail"}
-    drop_with_value = {"-k"}
-    index = 0
-    while index < len(args):
-        token = args[index]
-        if token in drop_with_value:
-            index += 2
-            continue
-        if token.startswith("-k="):
-            index += 1
-            continue
-        if token in simple_flags or (token.startswith("--") and "=" in token):
-            flags.append(token)
-            index += 1
-            continue
-        if token in value_flags:
-            if index + 1 >= len(args):
-                return None
-            flags.extend([token, args[index + 1]])
-            index += 2
-            continue
-        if token.startswith("-"):
-            return None
-        # Positional test selector; drop because selected node IDs replace it.
-        index += 1
-    return flags
-
-
 def _with_failfast(args: tuple[str, ...]) -> tuple[str, ...]:
     if any(
         token in {"-x", "--exitfirst"} or token.startswith("--maxfail")
@@ -848,14 +815,21 @@ def _affected_tests(
     return tuple(node for node in baseline.collected if node in hits)
 
 
-def _subset_baseline(baseline: Trial, selected: tuple[str, ...]) -> Trial:
-    allowed = set(selected)
-    return replace(
-        baseline,
-        collected=selected,
-        started=tuple(n for n in baseline.started if n in allowed),
-        outcomes=tuple(o for o in baseline.outcomes if o[0] in allowed),
-    )
+def _bounded_jobs(pending, submit, jobs, workers):
+    """Keep unfinished work visible to the caller for interruption recovery."""
+    pending = iter(pending)
+    while True:
+        while len(jobs) < workers * 4:
+            item = next(pending, None)
+            if item is None:
+                break
+            jobs[submit(item)] = item
+        if not jobs:
+            return
+        ready, _ = wait(jobs, return_when=FIRST_COMPLETED)
+        for future in ready:
+            yield future
+            del jobs[future]
 
 
 def _covered_in_baseline(edit: Edit | None, baseline: Trial) -> bool | None:
@@ -879,6 +853,8 @@ def error_reason(
     edit: Edit | None = None,
     trace_subprocesses: bool = False,
 ) -> str:
+    if trial.blocked:
+        return trial.detail
     if trial.transport_error:
         reason = "trial worker transport failed"
     elif _invalid_slots_failure(trial) and (
@@ -1610,6 +1586,20 @@ class Campaign:
         sources = frozenset(self.selection.paths if self.options.undo_changes else ())
         return previous_files(self.root, self.options.since, sources, include_tests)
 
+    def _empty_reason(self, sites, skipped_killed=0):
+        if skipped_killed:
+            return (
+                f"all {skipped_killed} mutation candidate(s) were already killed "
+                "in --skip-killed-from"
+            )
+        if self.options.only_ids:
+            return NO_ID_MATCH
+        if not self.selection.paths:
+            return "no Python (.py) source files matched the selected scope"
+        if not sites and not self.options.undo_changes:
+            return "no mutation sites in the selected scope"
+        return "no mutation candidates matched after filtering"
+
     def list(self):
         skip_entries, skip_ids, prior_warnings = self._resolve_skip_killed(self.root)
         sites = self._sites(self.root)
@@ -1635,21 +1625,7 @@ class Campaign:
             skip_entries=skip_entries,
             skip_ids=skip_ids,
         )
-        empty_reason = None
-        if not edits:
-            if not self.selection.paths:
-                empty_reason = "no Python (.py) source files matched the selected scope"
-            elif not sites and not self.options.undo_changes:
-                empty_reason = "no mutation sites in the selected scope"
-            elif skipped_killed:
-                empty_reason = (
-                    f"all {skipped_killed} mutation candidate(s) were already killed "
-                    "in --skip-killed-from"
-                )
-            elif self.options.only_ids:
-                empty_reason = NO_ID_MATCH
-            else:
-                empty_reason = "no mutation candidates matched after filtering"
+        empty_reason = None if edits else self._empty_reason(sites, skipped_killed)
         return Report(
             [
                 Result(edit, "listed", "static", suppression=edit.ignore)
@@ -1691,7 +1667,16 @@ class Campaign:
                 workspace = Workspace(
                     self.root,
                     Path(directory),
-                    self.options.output_files,
+                    tuple(
+                        path.resolve()
+                        for path in (
+                            *self.options.output_files,
+                            self.options.checkpoint,
+                            self.options.baseline_log,
+                            *self.options.skip_killed_paths,
+                        )
+                        if path is not None
+                    ),
                     self.options.copy_exclude,
                     self.options.copy_include,
                 )
@@ -1729,11 +1714,7 @@ class Campaign:
                     report.ignore_warnings = self._ignore_warnings(
                         workspace.seed, sites, []
                     )
-                    report.empty_reason = (
-                        "no Python (.py) source files matched the selected scope"
-                        if not self.selection.paths
-                        else "no mutation sites in the selected scope"
-                    )
+                    report.empty_reason = self._empty_reason(sites)
                     report.file_candidates = _count_file_candidates(
                         self.selection.paths, ()
                     )
@@ -1803,9 +1784,9 @@ class Campaign:
                     else self.options.timeout
                 )
                 prechecked_older = None
-                keep_only_sampled_unchanged = False
+                restrict_unchanged = False
                 if tests_changed and self.options.since and unchanged_site_ids:
-                    older_runner, has_shared_basetemp = self._prepare_previous_runner(
+                    older_runner = self._prepare_previous_runner(
                         workspace, previous, timeout=trial_timeout, resources=resources
                     )
                     older_baseline = older_runner.execute()
@@ -1828,10 +1809,12 @@ class Campaign:
                             f"skipped weakened-test checks (previous tests since "
                             f"{self.options.since} did not pass against current code)"
                         )
-                        if self.options.sample_prior_killed > 0 and (
-                            skip_ids or skip_entries
+                        # Keep the unchanged sites through ID matching, including
+                        # IDs proposed only after observing the current suite.
+                        if self.options.only_ids or (
+                            self.options.sample_prior_killed > 0 and (skip_ids or skip_entries)
                         ):
-                            keep_only_sampled_unchanged = True
+                            restrict_unchanged = True
                             report.sites = len(changed_sites)
                         else:
                             sites = changed_sites
@@ -1840,15 +1823,13 @@ class Campaign:
                             if not sites and (
                                 not self.options.undo_changes or not self.selection.paths
                             ):
-                                report.empty_reason = (
-                                    "no mutation sites in the selected scope"
-                                )
+                                report.empty_reason = self._empty_reason(sites)
                                 return report
                     else:
                         prechecked_older = (
                             older_runner,
                             older_baseline,
-                            has_shared_basetemp,
+                            older_baseline.shared_basetemp,
                         )
                 observe = {}
                 extra_observe = {}
@@ -2031,15 +2012,7 @@ class Campaign:
                 )
                 report.file_candidates = self._profile_file_candidates(all_edits)
                 if not mutants:
-                    if skipped_killed:
-                        report.empty_reason = (
-                            f"all {skipped_killed} mutation candidate(s) were already killed "
-                            "in --skip-killed-from"
-                        )
-                    elif self.options.only_ids:
-                        report.empty_reason = NO_ID_MATCH
-                    else:
-                        report.empty_reason = "no mutation candidates matched after filtering"
+                    report.empty_reason = self._empty_reason(sites, skipped_killed)
                     return report
                 unchanged_edit_ids = {
                     edit.id
@@ -2051,12 +2024,13 @@ class Campaign:
                     unchanged_edit_ids |= {
                         edit.id for edit in mutants if edit.site_id in unchanged_site_ids
                     }
-                if keep_only_sampled_unchanged and unchanged_edit_ids:
+                if restrict_unchanged and unchanged_edit_ids:
                     mutants = [
                         edit
                         for edit in mutants
                         if edit.id not in unchanged_edit_ids
                         or edit.id in sampled_prior_ids
+                        or edit.id in self.options.only_ids
                     ]
                     unchanged_edit_ids = set()
                     report.file_digests = compute_file_digests(
@@ -2148,26 +2122,6 @@ class Campaign:
                             f"{self.options.since} (pass --no-weakened-tests to check "
                             "changed lines only)"
                         )
-                    if self.notice is not None and not self.options.quiet:
-                        resumed_count = (
-                            sum(
-                                1
-                                for edit in mutants
-                                if edit.id not in sampled_prior_ids
-                                and edit.id in checkpoint.records
-                            )
-                            if checkpoint
-                            else 0
-                        )
-                        pending_count = len(mutants) - resumed_count
-                        eta_notice = format_initial_eta_notice(
-                            pending_count,
-                            baseline_elapsed,
-                            self.options.jobs,
-                            resumed=resumed_count,
-                        )
-                        if eta_notice is not None:
-                            self.notice(eta_notice)
                     self._dispatch(
                         mutants,
                         probe.observations,
@@ -2177,6 +2131,7 @@ class Campaign:
                         checkpoint,
                         probe.extra_observations,
                         probe.chain_hits,
+                        baseline_elapsed=baseline_elapsed,
                         bypass_checkpoint_ids=sampled_prior_ids,
                         unchanged_edit_ids=frozenset(unchanged_edit_ids),
                     )
@@ -2190,6 +2145,7 @@ class Campaign:
                             has_source_changes=has_source_changes,
                             timeout=runner.timeout,
                             prechecked=prechecked_older,
+                            hook_error=runner.failed_trial_hook_error,
                         )
                     else:
                         if prechecked_older is not None:
@@ -2246,10 +2202,12 @@ class Campaign:
         extra_observations=None,
         chain_hits=None,
         *,
+        baseline_elapsed: float | None = None,
         bypass_checkpoint_ids: frozenset[str] = frozenset(),
         unchanged_edit_ids: frozenset[str] = frozenset(),
     ):
-        pool = ThreadPoolExecutor(max_workers=self.options.jobs)
+        workers = self._worker_count(self.options.jobs, baseline.shared_basetemp)
+        pool = ThreadPoolExecutor(max_workers=workers)
         pool_closed = False
         jobs = {}
         completed = {}
@@ -2267,19 +2225,31 @@ class Campaign:
         weakened_killed = 0
         weakened_gaps = 0
         weakened_incomplete = 0
-        progress_accepts_breakdown = False
+        progress_accepts_breakdown = progress_accepts_eta = False
         if self.progress is not None:
             try:
-                sig = inspect.signature(self.progress)
-                progress_accepts_breakdown = (
-                    "breakdown" in sig.parameters
-                    or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    )
-                )
+                params = inspect.signature(self.progress).parameters
             except (TypeError, ValueError):
-                progress_accepts_breakdown = False
+                params = {}
+            kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            progress_accepts_breakdown = kwargs or "breakdown" in params
+            progress_accepts_eta = kwargs or "eta_seconds" in params
+
+        def _submit(index):
+            edit = mutants[index]
+            return pool.submit(
+                self._evaluate,
+                edit,
+                observations.get(edit.site_id),
+                runner,
+                baseline,
+                observations,
+                extra_observations,
+                chain_hits,
+                force_replay=edit.id in bypass_checkpoint_ids,
+            )
 
         def _record_outcome(idx, outcome, probe_runs, source_runs, pruned, audited):
             nonlocal done, killed_so_far, gaps_so_far, incomplete_so_far
@@ -2341,11 +2311,12 @@ class Campaign:
                 )
 
         try:
-            for index, edit in enumerate(mutants):
-                obs = observations.get(edit.site_id)
+            # Restore cached verdicts before dispatch so progress and interruption
+            # include even those beyond the current submission window.
+            for index, edit in enumerate(mutants if checkpoint else ()):
                 cached = (
                     checkpoint.records.get(edit.id)
-                    if checkpoint and edit.id not in bypass_checkpoint_ids
+                    if edit.id not in bypass_checkpoint_ids
                     else None
                 )
                 if cached is not None:
@@ -2369,20 +2340,6 @@ class Campaign:
                         suppression=edit.ignore,
                     )
                     report.resumed += 1
-                else:
-                    jobs[
-                        pool.submit(
-                            self._evaluate,
-                            edit,
-                            obs,
-                            runner,
-                            baseline,
-                            observations,
-                            extra_observations,
-                            chain_hits,
-                            force_replay=edit.id in bypass_checkpoint_ids,
-                        )
-                    ] = index
             total = len(mutants)
             done = len(completed)
             killed_so_far = sum(r.status == "killed" for r in completed.values())
@@ -2410,8 +2367,21 @@ class Campaign:
             weakened_killed = killed_so_far - scoped_killed
             weakened_gaps = gaps_so_far - scoped_gaps
             weakened_incomplete = incomplete_so_far - scoped_incomplete
+            if (
+                baseline_elapsed is not None
+                and self.notice is not None
+                and not self.options.quiet
+            ):
+                notice = format_initial_eta_notice(
+                    total - done, baseline_elapsed, workers, resumed=done
+                )
+                if notice is not None:
+                    self.notice(notice)
             last_report = monotonic()
-            for future in as_completed(jobs):
+            last_done = done
+            rate = None
+            pending = (i for i in range(len(mutants)) if i not in completed)
+            for future in _bounded_jobs(pending, _submit, jobs, workers):
                 outcome, probe_runs, source_runs, pruned, audited = future.result()
                 _record_outcome(
                     jobs[future], outcome, probe_runs, source_runs, pruned, audited
@@ -2422,30 +2392,39 @@ class Campaign:
                     and not self.options.quiet
                     and (now - last_report >= 2.0)
                 ):
+                    progress_kwargs = {}
+                    if progress_accepts_eta:
+                        # Sample aggregate completions over the reporting interval.
+                        # The initial count already includes every resumed verdict.
+                        sample_rate = (done - last_done) / (now - last_report)
+                        rate = (
+                            sample_rate
+                            if rate is None
+                            else 0.7 * rate + 0.3 * sample_rate
+                        )
+                        progress_kwargs["eta_seconds"] = (total - done) / rate
                     if weakened_total > 0 and progress_accepts_breakdown:
-                        self.progress(
-                            done,
-                            total,
-                            killed_so_far,
-                            gaps_so_far,
-                            incomplete_so_far,
-                            breakdown={
-                                "scoped_done": scoped_done,
-                                "scoped_total": scoped_total,
-                                "scoped_killed": scoped_killed,
-                                "scoped_gaps": scoped_gaps,
-                                "scoped_incomplete": scoped_incomplete,
-                                "weakened_done": weakened_done,
-                                "weakened_total": weakened_total,
-                                "weakened_killed": weakened_killed,
-                                "weakened_gaps": weakened_gaps,
-                                "weakened_incomplete": weakened_incomplete,
-                            },
-                        )
-                    else:
-                        self.progress(
-                            done, total, killed_so_far, gaps_so_far, incomplete_so_far
-                        )
+                        progress_kwargs["breakdown"] = {
+                            "scoped_done": scoped_done,
+                            "scoped_total": scoped_total,
+                            "scoped_killed": scoped_killed,
+                            "scoped_gaps": scoped_gaps,
+                            "scoped_incomplete": scoped_incomplete,
+                            "weakened_done": weakened_done,
+                            "weakened_total": weakened_total,
+                            "weakened_killed": weakened_killed,
+                            "weakened_gaps": weakened_gaps,
+                            "weakened_incomplete": weakened_incomplete,
+                        }
+                    self.progress(
+                        done,
+                        total,
+                        killed_so_far,
+                        gaps_so_far,
+                        incomplete_so_far,
+                        **progress_kwargs,
+                    )
+                    last_done = done
                     last_report = now
             report.results = [completed[i] for i in range(len(mutants))]
         except KeyboardInterrupt:
@@ -2497,10 +2476,10 @@ class Campaign:
         *,
         timeout: float,
         resources: ExitStack | None = None,
-    ) -> tuple[Runner, bool]:
+    ) -> Runner:
         storage = workspace.storage / "previous"
         storage.mkdir(exist_ok=True)
-        older = Workspace(workspace.root, storage)
+        older = Workspace(workspace.root, storage, workspace.excluded)
         if older.seed.exists():
             shutil.rmtree(older.seed)
         shutil.copytree(workspace.seed, older.seed, symlinks=True)
@@ -2538,23 +2517,16 @@ class Campaign:
         )
         if resources is not None:
             resources.callback(older_runner.close)
-        has_shared_basetemp = any(
-            token == "--basetemp" or token.startswith("--basetemp=")
-            for token in self.options.test_args
-        ) or "--basetemp" in os.environ.get("PYTEST_ADDOPTS", "")
-        if not has_shared_basetemp:
-            for cfg_name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
-                cfg_path = workspace.root / cfg_name
-                if cfg_path.is_file():
-                    try:
-                        if "--basetemp" in cfg_path.read_text(
-                            encoding="utf-8", errors="ignore"
-                        ):
-                            has_shared_basetemp = True
-                            break
-                    except OSError:
-                        pass
-        return older_runner, has_shared_basetemp
+        return older_runner
+
+    def _worker_count(self, workers, shared_basetemp):
+        if workers > 1 and shared_basetemp:
+            self._notify(
+                f"using jobs 1 because pytest --basetemp={shared_basetemp} "
+                "is shared outside the trial snapshot"
+            )
+            return 1
+        return workers
 
     def _weakened(
         self,
@@ -2566,7 +2538,17 @@ class Campaign:
         has_source_changes=True,
         timeout=30.0,
         prechecked=None,
+        hook_error=None,
     ):
+        def _prior_verdict(current):
+            if current.prior_killed is None:
+                return None
+            return {
+                **current.prior_killed,
+                "current_status": current.status,
+                "current_evidence": current.evidence,
+            }
+
         candidates = [
             r
             for r in report.results
@@ -2574,7 +2556,23 @@ class Campaign:
             and r.edit.rule != "git-revert"
             and not r.suppression
         ]
-        if not candidates:
+        if hook_error is not None and candidates:
+            # The previous suite uses another Runner, possibly prechecked before
+            # dispatch. It must observe the current suite's cleanup failure too.
+            blocked_ids = {item.edit.id for item in candidates}
+            report.results = [
+                replace(
+                    item,
+                    status="error",
+                    evidence="previous-tests",
+                    prior_killed=_prior_verdict(item),
+                    detail=f"aborted after --after-failed-trial hook failed: {hook_error}",
+                )
+                if item.edit.id in blocked_ids
+                else item
+                for item in report.results
+            ]
+        if not candidates or hook_error is not None:
             if prechecked is not None:
                 older_runner, _, _ = prechecked
                 report.graceful_timeouts += older_runner.graceful_timeouts
@@ -2588,18 +2586,19 @@ class Campaign:
 
         owns_runner = prechecked is None
         if prechecked is None:
-            runner, has_shared_basetemp = self._prepare_previous_runner(
+            runner = self._prepare_previous_runner(
                 workspace, previous, timeout=timeout
             )
             baseline = None
         else:
-            runner, baseline, has_shared_basetemp = prechecked
+            runner, baseline, shared_basetemp = prechecked
 
         replacements = {}
         compared_ids: set[str] = set()
         try:
             if baseline is None:
                 baseline = runner.execute()
+                shared_basetemp = baseline.shared_basetemp
             if not baseline.passed:
                 incompatible = (
                     has_source_changes
@@ -2622,21 +2621,12 @@ class Campaign:
                         ]
                     return
                 for current in candidates:
-                    pk = (
-                        {
-                            **current.prior_killed,
-                            "current_status": current.status,
-                            "current_evidence": current.evidence,
-                        }
-                        if current.prior_killed is not None
-                        else None
-                    )
                     replacements[current.edit.id] = replace(
                         current,
                         status="error",
                         evidence="previous-tests",
                         detail=f"previous pytest baseline did not pass: {baseline.detail}",
-                        prior_killed=pk,
+                        prior_killed=_prior_verdict(current),
                     )
                 report.results = [replacements.get(r.edit.id, r) for r in report.results]
                 self._finalize_unchanged_results(report, unchanged_edit_ids)
@@ -2650,48 +2640,28 @@ class Campaign:
                 )
 
             def _record_weakened(current, trial):
-                report.source_runs += 1
+                report.source_runs += not trial.blocked or trial.launched
                 verdict = trial_status(trial, baseline)
                 if verdict == "failed":
-                    pk = (
-                        {
-                            **current.prior_killed,
-                            "current_status": current.status,
-                            "current_evidence": current.evidence,
-                        }
-                        if current.prior_killed is not None
-                        else None
-                    )
                     replacements[current.edit.id] = replace(
                         current,
                         status="weakened-test",
                         evidence="previous-tests",
-                        prior_killed=pk,
+                        prior_killed=_prior_verdict(current),
                         reached_by_current=(current.status != "unreached"),
                     )
                 elif verdict != "passed":
-                    pk = (
-                        {
-                            **current.prior_killed,
-                            "current_status": current.status,
-                            "current_evidence": current.evidence,
-                        }
-                        if current.prior_killed is not None
-                        else None
-                    )
                     replacements[current.edit.id] = replace(
                         current,
                         status="error",
                         evidence="previous-tests",
                         detail=trial.detail,
-                        prior_killed=pk,
+                        prior_killed=_prior_verdict(current),
                     )
                 compared_ids.add(current.edit.id)
 
-            workers = (
-                1
-                if has_shared_basetemp
-                else min(max(1, self.options.jobs), 4, len(candidates))
+            workers = self._worker_count(
+                min(max(1, self.options.jobs), 4, len(candidates)), shared_basetemp
             )
             if workers <= 1:
                 for current in candidates:
@@ -2701,8 +2671,10 @@ class Campaign:
                 pool = ThreadPoolExecutor(max_workers=workers)
                 pool_closed = False
                 try:
-                    futures = [pool.submit(_run_one, current) for current in candidates]
-                    for future in as_completed(futures):
+                    def _submit(current):
+                        return pool.submit(_run_one, current)
+
+                    for future in _bounded_jobs(candidates, _submit, {}, workers):
                         current, trial = future.result()
                         _record_weakened(current, trial)
                     pool.shutdown(wait=True)
@@ -2884,24 +2856,15 @@ class Campaign:
                 if overlay and not baseline.spawned and not baseline.bypassed
                 else "physical"
             )
-            filtered_flags = (
-                _filter_pytest_flags(self.options.test_args)
-                if selected is not None
-                and 0 < len(selected) < len(baseline.collected)
-                else None
+            # Coverage cannot establish test independence. Even a passing
+            # unmutated subset may omit state needed only by the mutant.
+            trial_args = (
+                _with_failfast(self.options.test_args)
+                if baseline.collected and not baseline.explicit_maxfail
+                else self.options.test_args
             )
-            use_subset = filtered_flags is not None
-            if use_subset:
-                trial_args = ("-x", *selected, *filtered_flags)
-                expected_baseline = _subset_baseline(baseline, selected)
-            elif baseline.collected:
-                trial_args = _with_failfast(self.options.test_args)
-                expected_baseline = baseline
-            else:
-                trial_args = self.options.test_args
-                expected_baseline = baseline
 
-            def run_trial(args: tuple[str, ...]) -> Trial:
+            def run_trial() -> Trial:
                 """Run the edit, on disk if the overlay cannot represent what happened.
 
                 Children read the file on disk. With an overlay that is the original code,
@@ -2910,11 +2873,13 @@ class Campaign:
                 nonlocal storage, probe_runs, source_runs
                 while True:
                     kwargs = {"edit": edit}
-                    if args != self.options.test_args:
-                        kwargs["args"] = args
+                    if trial_args != self.options.test_args:
+                        kwargs["args"] = trial_args
                     if storage == "physical" and self.options.trace_subprocesses:
                         kwargs["trace_subprocesses"] = True
                     trial = runner.execute(storage, **kwargs)
+                    if trial.blocked and not trial.launched:
+                        return trial
                     cancelled = getattr(trial, "cancelled", False)
                     if not cancelled or getattr(trial, "launched", False):
                         probe_runs += storage == "overlay"
@@ -2922,6 +2887,7 @@ class Campaign:
                     if (
                         storage == "physical"
                         or cancelled
+                        or trial.blocked
                         or trial.transport_error
                         or not (
                             trial.spawned
@@ -2934,7 +2900,7 @@ class Campaign:
                         return trial
                     storage = "physical"
 
-            trial = run_trial(trial_args)
+            trial = run_trial()
             if getattr(trial, "cancelled", False):
                 return (
                     Result(
@@ -2953,39 +2919,7 @@ class Campaign:
                 observation = "unknown"
                 sample = None
                 obs_test = None
-            run = trial_status(trial, expected_baseline)
-            # If a narrowed subset run survived, confirm on the full suite so
-            # cross-test shared-state assertions cannot be missed. A collection
-            # failure is confirmed too: modules left out of the subset may set up
-            # state that the selected ones need at import time. Its exit code is not
-            # checked, as pytest exits with 4 when a selected node ID is not found.
-            if use_subset and (
-                run == "passed"
-                or run != "timeout"
-                and not trial.transport_error
-                and trial.collection_failed_after_activation
-            ):
-                trial = run_trial(_with_failfast(self.options.test_args))
-                if getattr(trial, "cancelled", False):
-                    return (
-                        Result(
-                            edit,
-                            "not-evaluated",
-                            "interrupted",
-                            detail="interrupted during evaluation",
-                            suppression=edit.ignore,
-                        ),
-                        probe_runs,
-                        source_runs,
-                        False,
-                        False,
-                    )
-                expected_baseline = baseline
-                if observation_lost(trial):
-                    observation = "unknown"
-                    sample = None
-                    obs_test = None
-                run = trial_status(trial, expected_baseline)
+            run = trial_status(trial, baseline)
             subprocs_clear = (not baseline.spawned and not trial.spawned) or (
                 self.options.trace_subprocesses
                 and storage == "physical"
@@ -3011,7 +2945,7 @@ class Campaign:
                 if status == "error":
                     detail = error_reason(
                         trial,
-                        expected_baseline,
+                        baseline,
                         run,
                         edit=edit,
                         trace_subprocesses=self.options.trace_subprocesses,
@@ -3074,18 +3008,26 @@ class Campaign:
         audited = self.options.audit and (
             storage_needed(pruned, evidence, status)
             or (evidence == "timeout" and storage == "overlay")
-            or (
-                self.options.deterministic
-                and selected is not None
-                and len(selected) < len(baseline.collected)
-                and status in GAPS | {"killed", "unreached"}
-            )
         )
         if audited:
             audit_kwargs = {"edit": edit, "use_forkserver": False}
             if self.options.trace_subprocesses:
                 audit_kwargs["trace_subprocesses"] = True
             physical = runner.execute("physical", **audit_kwargs)
+            if physical.blocked:
+                return (
+                    Result(
+                        edit,
+                        "error",
+                        "source-replay",
+                        physical.detail,
+                        suppression=edit.ignore,
+                    ),
+                    probe_runs,
+                    source_runs,
+                    pruned,
+                    False,
+                )
             if getattr(physical, "cancelled", False):
                 return (
                     Result(
@@ -3198,6 +3140,11 @@ class Campaign:
                         audited,
                     )
                 if in_place is not None:
+                    if in_place["status"] == "error":
+                        outcome = replace(
+                            outcome, status="witness-error", detail=in_place["detail"]
+                        )
+                        break
                     witness = in_place
                     break
         return (

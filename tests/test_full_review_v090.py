@@ -265,7 +265,9 @@ def test_checkpoint_complete_garbage_header_is_still_corrupt(tmp_path):
 def test_validate_checkpoint_result_rejects_malformed_fields(result):
     assert validate_checkpoint_result(GOOD_RESULT)
     assert validate_checkpoint_result({"status": "unreached", "evidence": "static"})
-    assert validate_checkpoint_result({**GOOD_RESULT, "witness": {"assertion": "x"}})
+    assert validate_checkpoint_result(
+        {**GOOD_RESULT, "witness": {"status": "candidate", "assertion": "x"}}
+    )
     assert validate_checkpoint_result({**GOOD_RESULT, "test": "tests/t.py::test_x"})
     assert not validate_checkpoint_result(result)
 

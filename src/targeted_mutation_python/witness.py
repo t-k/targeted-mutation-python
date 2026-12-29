@@ -8,6 +8,10 @@ from pathlib import PurePosixPath
 from .discovery import load_source, numeric_literal
 from .model import OPERATORS
 
+# Each execution gets a fresh snapshot. Override PYTEST_ADDOPTS even when
+# building a new argument list without the campaign's CLI options.
+_WITNESS_ARGS = ("-o", "addopts=", "--tb=short", "--basetemp=.tmt-witness-tmp")
+
 
 def literal(value):
     if type(value) is int:
@@ -218,7 +222,7 @@ def verify(runner, result, witness):
         f"    {witness['assertion']}, {marker!r}\n"
     )
     extra = (name, text)
-    arguments = (name, "-o", "addopts=", "--tb=short")
+    arguments = (name, *_WITNESS_ARGS)
     original = runner.execute(extra_file=extra, args=arguments)
     if getattr(original, "cancelled", False):
         return {
@@ -334,7 +338,7 @@ def synthesize_in_test_assertion(runner, result, nodeid: str) -> dict | None:
     identifier = result.edit.id
     capture_tag = f"TMT_CAPTURE_{identifier}="
     marker = f"TMT_WITNESS_{identifier}"
-    arguments = (nodeid, "-s", "-o", "addopts=", "--tb=short")
+    arguments = (nodeid, "-s", *_WITNESS_ARGS)
     for stmt in bare_calls:
         start, _ = source.location(stmt.lineno, stmt.col_offset)
         end, _ = source.location(stmt.end_lineno, stmt.end_col_offset)
@@ -352,6 +356,8 @@ def synthesize_in_test_assertion(runner, result, nodeid: str) -> dict | None:
             args=arguments,
             use_forkserver=False,
         )
+        if cap_trial.blocked:
+            return {"status": "error", "detail": cap_trial.detail}
         if not cap_trial.passed or cap_trial.called_outcome(nodeid) != "passed":
             continue
         raw_repr = None
@@ -377,18 +383,22 @@ def synthesize_in_test_assertion(runner, result, nodeid: str) -> dict | None:
         )
         orig_check = runner.execute(
             override_file=(test_rel, checked_bytes),
-            args=(nodeid, "-o", "addopts=", "--tb=short"),
+            args=(nodeid, *_WITNESS_ARGS),
             use_forkserver=False,
         )
+        if orig_check.blocked:
+            return {"status": "error", "detail": orig_check.detail}
         if not orig_check.passed or orig_check.called_outcome(nodeid) != "passed":
             continue
         mut_check = runner.execute(
             "physical",
             edit=result.edit,
             override_file=(test_rel, checked_bytes),
-            args=(nodeid, "-o", "addopts=", "--tb=short"),
+            args=(nodeid, *_WITNESS_ARGS),
             use_forkserver=False,
         )
+        if mut_check.blocked:
+            return {"status": "error", "detail": mut_check.detail}
         if (
             mut_check.code == 1
             and mut_check.collected == orig_check.collected

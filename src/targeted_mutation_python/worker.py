@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
 import contextvars
@@ -2225,6 +2226,37 @@ def _exception_lines(longrepr):
     return [line[:500] for line in block]
 
 
+def _output_relative(path: Path, parent: Path) -> Path | None:
+    """Find a resolved ancestor even if the volume preserves different spellings."""
+    if path.is_relative_to(parent):
+        return path.relative_to(parent)
+    # Either output can be missing. Compare the existing prefix by identity,
+    # then check the remaining components relative to that common directory.
+    prefix = parent
+    while not prefix.exists() and prefix != prefix.parent:
+        prefix = prefix.parent
+    suffix = parent.relative_to(prefix)
+    for ancestor in (path, *path.parents):
+        if ancestor.exists() and prefix.samefile(ancestor):
+            relative = path.relative_to(ancestor)
+            if relative.is_relative_to(suffix):
+                return relative.relative_to(suffix)
+            # Missing components have no inode. Only fold their spelling
+            # when the existing directory also accepts a case alias.
+            size = len(suffix.parts)
+            head = Path(*relative.parts[:size])
+            if str(head).casefold() == str(suffix).casefold():
+                for directory in (prefix, *prefix.parents):
+                    swapped = directory.name.swapcase()
+                    if swapped != directory.name:
+                        alias = directory.with_name(swapped)
+                        if alias.exists() and directory.samefile(alias):
+                            return Path(*relative.parts[size:])
+                        break
+            break
+    return None
+
+
 def main():
     os.environ.pop("TMT_IN_WORKER", None)
     startup_hooks = bool({"sitecustomize", "usercustomize"} & sys.modules.keys())
@@ -2523,6 +2555,8 @@ def main():
             {"e": "activated", "mono": orig_monotonic()}
         )
 
+    output_flags = {"basetemp": "--basetemp", "xmlpath": "--junitxml", "log_file": "--log-file"}
+
     class Plugin:
         def __init__(self):
             self.collected = ()
@@ -2533,6 +2567,111 @@ def main():
             self.tracing_lost = False
             self.first_failure = None
             self.first_activated_failure = None
+            self.basetemp = None
+            self.output_conflict = None
+            self.explicit_maxfail = False
+
+        def _reject(self, message):
+            self.output_conflict = message
+            raise pytest.UsageError(message)
+
+        def _check_output(self, attr, value, config):
+            flag = output_flags[attr]
+            if attr == "log_file" and value is None and config and hasattr(config.option, attr):
+                value = config.getini("log_file") or None
+            if not value:
+                return value
+            original = Path(request["original"]).resolve()
+            expanded = os.path.expanduser(os.path.expandvars(value)) if attr == "xmlpath" else value
+            # Pytest uses abspath, deliberately preserving the last symlink.
+            # Only compare resolved paths. Never hand a link's target to rmtree.
+            raw = Path(os.path.abspath(expanded))
+            path = raw.resolve()
+            if attr == "basetemp":
+                if _output_relative(original, path) is not None:
+                    self._reject(f"pytest {flag}={raw} contains the original project {original}")
+                if _output_relative(root, path) is not None:
+                    self._reject(f"pytest {flag}={raw} contains the trial project {root}")
+            # TMPDIR may put the trial itself inside the original project.
+            relative = None if path.is_relative_to(root) else _output_relative(path, original)
+            destination = raw
+            if relative is not None:
+                destination = root / relative
+                path = destination.resolve()
+                if not path.is_relative_to(root) or path == root:
+                    self._reject(f"invalid project {flag}={raw}")
+                if attr == "xmlpath" and os.path.expandvars(str(destination)) != str(destination):
+                    self._reject("ambiguous project --junitxml expansion")
+                value = str(destination)
+            for name in request.get("protected_paths", ()):
+                protected = Path(name)
+                if (
+                    _output_relative(path, protected) is not None
+                    or _output_relative(protected, path) is not None
+                ):
+                    self._reject(f"pytest {flag}={path} conflicts with protected path {protected}")
+            if attr == "basetemp":
+                if raw.is_symlink() or destination.is_symlink():
+                    self._reject(f"pytest {flag}={raw} is a symlink")
+                self.basetemp = str(path)
+                if config and path.is_relative_to(root):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+            return value
+
+        def _check_outputs(self, options, config=None):
+            for attr in output_flags:
+                if hasattr(options, attr):
+                    value = getattr(options, attr)
+                    checked = self._check_output(attr, value, config)
+                    if checked != value:
+                        setattr(options, attr, checked)
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_cmdline_parse(self):
+            try:
+                config = yield
+            except pytest.UsageError as error:
+                # pytest 8/9 reject a JUnit directory during argument parsing,
+                # before initial conftests. Protect reports inside it too.
+                prefix = "--junitxml must be a filename, given: "
+                if str(error).startswith(prefix):
+                    self._check_outputs(types.SimpleNamespace(xmlpath=str(error)[len(prefix):]))
+                raise
+
+            # pytest_configure is historic and cannot be wrapped. A later
+            # configure hook can change a path immediately before logging opens
+            # it or JUnit captures it. Validate writes throughout configuration.
+            class CheckedOptions(argparse.Namespace):
+                def __setattr__(options, name, value):
+                    if name in output_flags:
+                        value = self._check_output(name, value, config)
+                    super().__setattr__(name, value)
+
+            config.option = CheckedOptions(**vars(config.option))
+            return config
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_load_initial_conftests(self, early_config, args):
+            # The merged argument list distinguishes explicit --maxfail=0
+            # from pytest's default, including ini and PYTEST_ADDOPTS.
+            self.explicit_maxfail = any(
+                token in {"-x", "--exitfirst", "--maxfail"} or token.startswith("--maxfail=")
+                for token in args
+            )
+            self._check_outputs(early_config.known_args_namespace, early_config)
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_configure(self, config):
+            self._check_outputs(config.option, config)
+            self.explicit_maxfail |= bool(config.option.maxfail)
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_sessionstart(self, session):
+            # A later option assignment may postdate creation of the factory.
+            factory = getattr(session.config, "_tmp_path_factory", None)
+            if factory is not None:
+                actual = factory._given_basetemp
+                self.basetemp = str(actual.resolve()) if actual is not None else None
 
         def _make_failure(self, report, default_when):
             longrepr = getattr(report, "longreprtext", "") or str(
@@ -2695,6 +2834,9 @@ def main():
     response = {
         "code": int(status),
         "collected": plugin.collected,
+        "basetemp": plugin.basetemp,
+        "explicit_maxfail": plugin.explicit_maxfail,
+        "output_conflict": plugin.output_conflict,
         "started": plugin.started,
         "outcomes": plugin.outcomes,
         "active": taps.active,

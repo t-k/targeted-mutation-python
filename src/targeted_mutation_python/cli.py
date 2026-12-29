@@ -31,6 +31,7 @@ from .campaign import (
     Campaign,
     Options,
     Report,
+    format_duration,
     load_killed_entries,
 )
 from .config_file import ProjectConfig
@@ -1024,7 +1025,13 @@ def format_progress_line(
     incomplete: int,
     *,
     breakdown: dict[str, int] | None = None,
+    eta_seconds: float | None = None,
 ) -> str:
+    eta = (
+        f" ETA ~{format_duration(eta_seconds)}"
+        if eta_seconds is not None and done < total
+        else ""
+    )
     if breakdown and breakdown.get("weakened_total", 0) > 0:
         return (
             f"targeted-mutation-python: {done}/{total} evaluated "
@@ -1033,11 +1040,11 @@ def format_progress_line(
             f"{breakdown['scoped_incomplete']} incomplete; "
             f"weakened-test checks {breakdown['weakened_done']}/{breakdown['weakened_total']}: "
             f"{breakdown['weakened_killed']} killed, {breakdown['weakened_gaps']} survived, "
-            f"{breakdown['weakened_incomplete']} incomplete)"
+            f"{breakdown['weakened_incomplete']} incomplete){eta}"
         )
     return (
         f"targeted-mutation-python: {done}/{total} evaluated "
-        f"({killed} killed, {gaps} gaps, {incomplete} incomplete)"
+        f"({killed} killed, {gaps} gaps, {incomplete} incomplete){eta}"
     )
 
 
@@ -1218,10 +1225,18 @@ def run_analyze(arguments):
             () if options.audit else skip_killed_paths
         )
 
-        def _emit_progress(done, total, killed, gaps, incomplete, *, breakdown=None):
+        def _emit_progress(
+            done, total, killed, gaps, incomplete, *, breakdown=None, eta_seconds=None
+        ):
             print(
                 format_progress_line(
-                    done, total, killed, gaps, incomplete, breakdown=breakdown
+                    done,
+                    total,
+                    killed,
+                    gaps,
+                    incomplete,
+                    breakdown=breakdown,
+                    eta_seconds=eta_seconds,
                 ),
                 file=sys.stderr,
                 flush=True,
@@ -1416,7 +1431,6 @@ def run_analyze(arguments):
                 )
     if report.empty_reason == NO_ID_MATCH:
         # A stale or mistyped ID must not look like a passing re-check.
-        report.exit_code_override = 1
         print(f"targeted-mutation-python: error: {NO_ID_MATCH}", file=sys.stderr)
     if options.write_baseline and report.exit_code not in {1, 3, 130}:
         baseline_dest = options.write_baseline

@@ -171,6 +171,25 @@ _HEADER_LEAD = b'{"schema":1,"identity":"'
 _HEADER_REST = re.compile(rb'[0-9a-f]*(?:"}?)?')
 
 
+def valid_witness(witness: object) -> bool:
+    """Accept both standalone suggestions and verified in-test assertions."""
+    if witness is None:
+        return True
+    return (
+        isinstance(witness, dict)
+        and witness.get("status") in ("candidate", "verified", "unverified")
+        and isinstance(witness.get("assertion"), str)
+        and bool(witness["assertion"].strip())
+        and all(
+            isinstance(witness.get(key, ""), str)
+            for key in ("detail", "import", "in_test")
+        )
+        and all(type(witness.get(key, False)) is bool for key in ("original", "mutant"))
+        and type(witness.get("in_test_line", 1)) is int
+        and witness.get("in_test_line", 1) > 0
+    )
+
+
 def _is_torn_header(line: bytes) -> bool:
     """Return whether an unterminated line is a cut-off checkpoint header."""
     if _HEADER_LEAD.startswith(line):

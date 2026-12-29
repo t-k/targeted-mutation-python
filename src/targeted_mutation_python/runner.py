@@ -96,6 +96,9 @@ class Trial:
     # True only if every recorded subprocess provably cannot run project code.
     spawns_inert: bool = False
     spawned_commands: tuple[tuple[str, str | None], ...] = ()
+    blocked: bool = False
+    shared_basetemp: str | None = None
+    explicit_maxfail: bool = False
 
     @property
     def signature(self):
@@ -152,6 +155,7 @@ _PYTEST_VALUE_OPTIONS = frozenset(
         "-W",
         "--basetemp",
         "--confcutdir",
+        "--config-file",
         "--deselect",
         "--ignore",
         "--ignore-glob",
@@ -188,24 +192,30 @@ def _remap_test_args(
 ) -> list[str]:
     original = original_root.resolve()
     remapped = []
-    value_expected = False
+
+    def remap_option(option, value):
+        if option == "--basetemp" and os.path.isabs(value):
+            # Preserve unsafe spellings until the worker checks the effective
+            # option, so an overridden value does not cause a false rejection.
+            raw = Path(os.path.abspath(value))
+            if raw.is_symlink() or raw == original:
+                return value
+        return _remap_into_snapshot(value, original, snapshot_project) or value
+
+    value_expected = None
     for arg in args:
         if value_expected:
             # The value of an option such as ``--junitxml PATH``: keep trials
             # inside the snapshot, and pass paths outside the project through.
-            value_expected = False
-            remapped.append(
-                _remap_into_snapshot(arg, original, snapshot_project) or arg
-            )
+            remapped.append(remap_option(value_expected, arg))
+            value_expected = None
             continue
         if arg.startswith("-"):
             name, eq, value = arg.partition("=")
             if eq:
-                moved = _remap_into_snapshot(value, original, snapshot_project)
-                if moved is not None:
-                    arg = f"{name}={moved}"
-            else:
-                value_expected = arg in _PYTEST_VALUE_OPTIONS
+                arg = f"{name}={remap_option(name, value)}"
+            elif arg in _PYTEST_VALUE_OPTIONS:
+                value_expected = arg
             remapped.append(arg)
             continue
         head, sep, tail = arg.partition("::")
@@ -1197,6 +1207,10 @@ def _run_spawned_env(sandbox, extra_env=None):
     return environment
 
 
+class _TrialBlocked(RuntimeError):
+    """The previous failed trial's cleanup did not complete successfully."""
+
+
 class Runner:
     def __init__(
         self,
@@ -1218,6 +1232,8 @@ class Runner:
         self.running = set()
         self.lock = threading.Lock()
         self._hook_lock = threading.Lock()
+        self._cleanup = threading.Condition(self.lock)
+        self._cleaning = False
         self._thread_local = threading.local()
         self.cancelled = False
         self.forkservers = None
@@ -1242,6 +1258,17 @@ class Runner:
                 self.abnormal_exit_hooks_failed += 1
             if len(self.hook_warnings) < 5:
                 self.hook_warnings.append(message)
+
+    def _check_start(self):
+        """Gate launches and peer results on the same lock as cleanup and cancel."""
+        while self._cleaning and not self.cancelled:
+            self._cleanup.wait()
+        if self.cancelled:
+            raise OSError("cancelled before worker execution")
+        if self.failed_trial_hook_error is not None:
+            raise _TrialBlocked(
+                f"aborted after --after-failed-trial hook failed: {self.failed_trial_hook_error}"
+            )
 
     def _run_hook(
         self,
@@ -1338,15 +1365,27 @@ class Runner:
         )
 
     def _run_failed_trial_hook(self, reason: str, status: int | None) -> None:
-        self._run_hook(
-            self.after_failed_trial,
-            "after_failed_trial",
-            {
-                "TMT_FAILED_TRIAL_REASON": reason,
-                "TMT_FAILED_TRIAL_STATUS": "" if status is None else str(status),
-            },
-            failed_trial=True,
-        )
+        if not self.after_failed_trial:
+            return
+        # Claim the completed verdict before resetting external state. Peers
+        # cannot launch or publish their results until the hook has settled.
+        with self._cleanup:
+            self._check_start()
+            self._cleaning = True
+        try:
+            self._run_hook(
+                self.after_failed_trial,
+                "after_failed_trial",
+                {
+                    "TMT_FAILED_TRIAL_REASON": reason,
+                    "TMT_FAILED_TRIAL_STATUS": "" if status is None else str(status),
+                },
+                failed_trial=True,
+            )
+        finally:
+            with self._cleanup:
+                self._cleaning = False
+                self._cleanup.notify_all()
 
     def _record_timeout(self, grace_expired: bool) -> None:
         with self.lock:
@@ -1405,8 +1444,7 @@ class Runner:
                 server.prepare(project, request, response, log)
                 try:
                     with self.lock:
-                        if self.cancelled:
-                            raise OSError("cancelled before worker execution")
+                        self._check_start()
                         self.active_forkservers.add(server)
                         server.go()
                         dispatched = True
@@ -1445,8 +1483,7 @@ class Runner:
         with log.open("wb") as stream:
             try:
                 with self.lock:
-                    if self.cancelled:
-                        raise OSError("cancelled before worker execution")
+                    self._check_start()
                     process = subprocess.Popen(
                         [
                             sys.executable,
@@ -1531,6 +1568,7 @@ class Runner:
     def cancel(self):
         with self.lock:
             self.cancelled = True
+            self._cleanup.notify_all()
             for server in self.active_forkservers:
                 server.interrupt()
             for pid in self.running:
@@ -1559,6 +1597,8 @@ class Runner:
             and not trace_subprocesses
         )
         try:
+            with self.lock:
+                self._check_start()
             with self.workspace.trial() as (sandbox, project):
                 source_path = project / edit.path if edit else None
                 if route == "physical" and edit:
@@ -1645,6 +1685,7 @@ class Runner:
                     json.dumps(
                         {
                             "original": str(self.workspace.root),
+                            "protected_paths": sorted(map(str, self.workspace.excluded)),
                             "observations": observations or {},
                             "extra_observations": extra_observations or {},
                             "edit": data,
@@ -1677,6 +1718,12 @@ class Runner:
                     status, timed_out = self._run_spawned(
                         sandbox, project, request, response, log, extra_env=extra_env
                     )
+                # Reject option conflicts before saving even the baseline log.
+                result = None
+                if not timed_out and not status and response.exists():
+                    result = json.loads(response.read_text())
+                    if conflict := result.get("output_conflict"):
+                        raise RuntimeError(conflict)
                 log_saved = False
                 log_save_error = None
                 if save_log is not None and log.exists():
@@ -1774,7 +1821,7 @@ class Runner:
                         baseline_progress=baseline_progress,
                         **_reported_doubts(progress_path),
                     )
-                if status or not response.exists():
+                if result is None:
                     if self.cancelled:
                         return Trial(
                             detail="interrupted",
@@ -1819,7 +1866,6 @@ class Runner:
                         log_save_error=log_save_error,
                         **_reported_doubts(progress_path),
                     )
-                result = json.loads(response.read_text())
                 if route in {"physical", "overlay"} and result.get("code") not in (0, None):
                     self._run_failed_trial_hook("failed", result.get("code"))
                     if self.cancelled:
@@ -1828,6 +1874,11 @@ class Runner:
                             cancelled=True,
                             launched=bool(getattr(self._thread_local, "launched", False)),
                         )
+                elif self.after_failed_trial:
+                    # This also covers baseline-style witness checks running
+                    # alongside a mutation whose cleanup may have failed.
+                    with self.lock:
+                        self._check_start()
                 if result["outside"]:
                     return Trial(
                         detail=f"project modules imported outside the snapshot: {result['outside']}",
@@ -1896,6 +1947,7 @@ class Runner:
                     key: (int(val[0]), bool(val[1]))
                     for key, val in raw_chain_hits.items()
                 }
+                basetemp = result.get("basetemp")
                 return Trial(
                     result["code"],
                     tuple(result["collected"]),
@@ -1925,6 +1977,12 @@ class Runner:
                     chain_hits,
                     first_activated_failure=result.get("first_activated_failure"),
                     activation_kind=result.get("activation_kind"),
+                    explicit_maxfail=result.get("explicit_maxfail", False),
+                    shared_basetemp=(
+                        basetemp
+                        if basetemp and not Path(basetemp).is_relative_to(sandbox)
+                        else None
+                    ),
                     collection_failed_after_activation=bool(
                         result.get("collection_failed_after_activation", False)
                     ),
@@ -1934,6 +1992,8 @@ class Runner:
                         for command, test in result.get("spawned_commands", ())
                     ),
                 )
+        except _TrialBlocked as error:
+            return Trial(detail=str(error), blocked=True, launched=self._thread_local.launched)
         except (OSError, SyntaxError, UnicodeError, ValueError) as error:
             if self.cancelled:
                 return Trial(

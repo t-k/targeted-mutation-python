@@ -1248,8 +1248,8 @@ def test_modules_run_by_runpy_are_observed(tmp_path):
     assert found["targeted"].items() <= found["source-only"].items()
 
 
-def test_child_that_only_the_full_rerun_starts_gets_the_edit(tmp_path):
-    """The selected test passes. The other one starts a child, which must run the edit."""
+def test_child_started_by_a_later_test_gets_the_edit(tmp_path):
+    """A test without direct coverage may still start a child that needs the edit."""
     child = "import sys; sys.path.insert(0, 'src'); import shipping; print(shipping.total(3, 1))"
     root = project(
         tmp_path,
@@ -1267,7 +1267,7 @@ def test_child_that_only_the_full_rerun_starts_gets_the_edit(tmp_path):
     options = Options(deterministic=True, trace_subprocesses=True)
     (result,) = (report := Campaign(root, select(root, [], []), options).run()).results
     assert (result.status, result.evidence) == ("killed", "source-replay")
-    assert (report.probe_replays, report.source_runs) == (2, 1)
+    assert (report.probe_replays, report.source_runs) == (1, 1)
 
 
 @pytest.mark.parametrize("start", ["subprocess", "spawn"])
@@ -1306,9 +1306,9 @@ def test_child_that_hangs_only_with_the_original_code_is_no_timeout(start, tmp_p
 @pytest.mark.parametrize("as_killed", [False, True])
 @pytest.mark.parametrize("timed_out", [False, True])
 @pytest.mark.parametrize("doubt", ["none", "spawned", "bypassed", "inactive"])
-@pytest.mark.parametrize("stage", ["whole", "narrowed", "rerun"])
+@pytest.mark.parametrize("partial_coverage", [False, True])
 def test_every_doubtful_overlay_trial_is_replayed_on_disk(
-    stage, doubt, timed_out, as_killed, tmp_path
+    partial_coverage, doubt, timed_out, as_killed, tmp_path
 ):
     root = project(tmp_path, "def total(a, b):\n    return a + b\n", "")
     source = load_source(root / "src" / "shipping.py", root)
@@ -1320,12 +1320,12 @@ def test_every_doubtful_overlay_trial_is_replayed_on_disk(
             code=0,
             collected=names,
             started=names,
-            outcomes=tuple((name, "call", "passed") for name in names),
+            outcomes=tuple((name, "setup", "passed") for name in names),
             active=True,
         )
 
     whole = passed(tests)
-    if stage != "whole":
+    if partial_coverage:
         whole.coverage = {"lines": {edit.path: {"2": ["test_a"]}}, "module_lines": {}}
     doubtful = {
         "none": {},
@@ -1339,12 +1339,11 @@ def test_every_doubtful_overlay_trial_is_replayed_on_disk(
         class workspace:
             seed = root
 
-        def execute(self, storage, *, edit, args=()):
-            narrowed = "test_a" in args
-            calls.append((storage, narrowed))
-            names = ("test_a",) if narrowed else tests
-            trial = passed(names)
-            if storage == "overlay" and narrowed == (stage == "narrowed"):
+        def execute(self, storage="baseline", *, edit=None, args=()):
+            assert args == ("-x",)
+            calls.append(storage)
+            trial = passed(tests)
+            if storage == "overlay":
                 if timed_out:
                     trial = Trial(active=True, timed_out=True)
                 for name, value in doubtful.items():
@@ -1352,28 +1351,15 @@ def test_every_doubtful_overlay_trial_is_replayed_on_disk(
             return trial
 
     campaign = Campaign(
-        root, None, Options(deterministic=stage != "whole", timeout_as_killed=as_killed)
+        root, None, Options(deterministic=partial_coverage, timeout_as_killed=as_killed)
     )
     reached = {edit.reach_id: True}
     result, probe_runs, source_runs, *_ = campaign._evaluate(
         edit, None, FakeRunner(), whole, {}, reached
     )
-    first = [("overlay", False)] if stage == "whole" else [("overlay", True)]
     replayed = doubt in {"spawned", "bypassed"} or doubt == "inactive" and not timed_out
-    if stage == "rerun":
-        expected = [*first, ("overlay", False)] + [("physical", False)] * replayed
-    elif stage == "narrowed":
-        expected = first + (
-            [("physical", True), ("physical", False)]
-            if replayed
-            else [("overlay", False)] * (not timed_out)
-        )
-    else:
-        expected = first + [("physical", False)] * replayed
-    assert calls == expected
-    assert (probe_runs, source_runs) == tuple(
-        sum(storage == name for storage, _ in calls) for name in ("overlay", "physical")
-    )
+    assert calls == ["overlay"] + ["physical"] * replayed
+    assert (probe_runs, source_runs) == (1, int(replayed))
     if timed_out and not replayed:
         expected_status = "killed" if as_killed and doubt == "none" else "timeout"
     else:

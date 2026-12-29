@@ -1,0 +1,4 @@
+Jobs: 1, 3
+Basetemp: none, separate, equals, env, config, relative, internal, custom, longconfig, override, longoverride, comment, internalenv, nestedtmp, excludedparent, plugin
+Resume: none, partial
+Interrupt: no, yes

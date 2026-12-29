@@ -476,7 +476,7 @@ def test_subset_only_collection_failure_is_not_killed(
     # The boundary value is reached but never asserted by the full suite.
     assert _statuses(report)[(2, "x >= 10", "(x > 10)")] == "assertion-gap"
     assert report.exit_code == 2
-    assert any("test_b.py::test_limit" in args for args in calls)
+    assert calls and all("test_b.py::test_limit" not in args for args in calls)
 
 
 @exit_codes
@@ -498,7 +498,7 @@ def test_collection_failure_confirmed_on_full_suite_is_killed(
             **plugin,
         },
     )
-    # Import-time coverage normally disables narrowing here, so force the subset.
+    # Even incomplete coverage must preserve collection of both modules.
     subset = ("test_b.py::test_limit",)
     monkeypatch.setattr(campaign, "_affected_tests", lambda *args: subset)
     calls = _record_trial_args(monkeypatch)
@@ -506,9 +506,7 @@ def test_collection_failure_confirmed_on_full_suite_is_killed(
     assert report.results
     assert {r.status for r in report.results} == {"killed"}
     assert report.exit_code == 0
-    narrowed = [args for args in calls if subset[0] in args]
-    assert len(narrowed) == len(report.results)
-    assert len(calls) == 2 * len(narrowed)
+    assert calls == [("-x",)] * len(report.results)
 
 
 @pytest.mark.parametrize(
